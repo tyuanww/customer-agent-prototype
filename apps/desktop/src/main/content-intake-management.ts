@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { hasUndeclaredFaqAcquisition } from '@customer-agent/content-intake';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
 import { isIntakeManagementCommand, type IntakeBatchListFailure, type IntakeManagementCommand, type IntakeManagementView, type IntakeRollbackCommand } from '../shared/content-intake-management';
 import { isIntakeUploadCommand } from '../shared/content-intake-upload';
@@ -125,6 +126,7 @@ export class ContentIntakeManagement {
     const canRead = !!this.selected && this.can('content-manage', this.selected.sourceId);
     const mutable = canRead && ['awaiting-evidence','ready'].includes(this.selected!.state);
     const canReview = mutable && this.can('review', this.selected!.sourceId);
+    const canConfirmSource = canRead && this.can('source-confirm', this.selected!.sourceId);
     const listFailure = this.batchListFailure;
     return structuredClone({ rollback: this.rollback.view(access), signedIn: session.signedIn, displayName: session.signedIn ? session.displayName ?? '已登录' : '未登录',
       authorized, validUntil: access?.validUntil ?? null,
@@ -136,7 +138,8 @@ export class ContentIntakeManagement {
       selected: canRead ? this.selected : null, material: canRead ? this.material : null,
       materialPage: canRead ? this.materialTrail.length : 0,
       canReview, quality: canReview ? this.quality.page(this.offset) : null, hasDraft: canReview && this.quality.hasDraft(),
-      canConfirmSource: canRead && this.can('source-confirm', this.selected!.sourceId),
+      canConfirmSource, ...(canConfirmSource && this.material && hasUndeclaredFaqAcquisition(this.material.materialHeader)
+        ? { requiresSourceAcquisition: true } : {}),
       canPublish: canRead && this.can('publish', this.selected!.sourceId),
       canRevise: mutable && this.can('import', this.selected!.sourceId) && !this.upload.closeRisk(),
       canCancel: mutable && this.can('candidate-cancel', this.selected!.sourceId),
@@ -295,9 +298,11 @@ export class ContentIntakeManagement {
               if (!this.can('source-confirm', selected.sourceId)) return reject('FORBIDDEN');
               if (!this.material) return reject('VALIDATION');
               const header = this.material.materialHeader;
+              const acquisition = hasUndeclaredFaqAcquisition(header) ? c.acquisition : header.sourceClaim.acquisition;
+              if (!acquisition || (c.acquisition && c.acquisition !== acquisition)) return reject('VALIDATION');
               this.workflowPending = { action: 'source-confirm', body: parseContractSchema('IntakeSourceConfirmation', { operationId, key,
                 expectedEvidenceVersion: selected.sourceEvidenceVersion, confirmedVersionKind: c.versionKind,
-                confirmedVersionValue: c.versionValue, reason: c.reason, acquisition: header.sourceClaim.acquisition, objectSha256: header.object.sha256 }) };
+                confirmedVersionValue: c.versionValue, reason: c.reason, acquisition, objectSha256: header.object.sha256 }) };
             } else if (c.action === 'publish') {
               if (!this.can('publish', selected.sourceId)) return reject('FORBIDDEN');
               if (selected.publicationPolicy !== 'direct-v1') throw new ProductHttpError('CONFLICT', 'MODE_CONFLICT');

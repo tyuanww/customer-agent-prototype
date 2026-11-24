@@ -2,6 +2,7 @@ import type { components } from '@customer-agent/contracts';
 import { exactKeys } from './product-session';
 import { isIntakeUploadCommand, type IntakeUploadCommand, type IntakeUploadView } from './content-intake-upload';
 type C = components['schemas'];
+export type IntakeSourceAcquisition = C['IntakeSourceConfirmation']['acquisition'];
 /** UI supplies intent only: no HTTP path, actor, candidate digest, grant or operation ID. */
 export type IntakeManagementCommand =
   | IntakeUploadCommand
@@ -12,7 +13,7 @@ export type IntakeManagementCommand =
   | { action: 'quality'; phase: 'initial' | 'expanded' }
   | { action: 'quality-page'; offset: number }
   | { action: 'check'; scriptId: string; defect: boolean; reason: string }
-  | { action: 'confirm-source'; versionKind: 'integer' | 'opaque'; versionValue: string; reason: string }
+  | { action: 'confirm-source'; versionKind: 'integer' | 'opaque'; versionValue: string; reason: string; acquisition?: IntakeSourceAcquisition }
   | { action: 'publish'; title: string; summary: string }
   | { action: 'freeze' | 'submit' | 'recover' | 'retry' | 'discard' | 'refresh-candidate' | 'request-review' | 'read-review' | 'refresh-review' | 'revise' | 'cancel-candidate' };
 export type QualityPage = {
@@ -51,6 +52,7 @@ export type IntakeManagementView = {
   materialPage: number;
   canReview: boolean; quality: QualityPage | null; hasDraft: boolean;
   canConfirmSource: boolean; canPublish: boolean; canRevise: boolean; canCancel: boolean;
+  requiresSourceAcquisition?: true;
   review: C['IntakeReview'] | null;
   /** Historical result only. The current candidate is always read separately. */
   workflowResult: { operationId: string; action: 'source-confirm' | 'review-request' | 'review-refresh' | 'publish' | 'cancel'; state: string; releaseId: string | null } | null;
@@ -84,11 +86,19 @@ export function isIntakeManagementCommand(raw: unknown): raw is IntakeManagement
   if (r.action === 'quality-page') return exactKeys(r, ['action','offset']) && Number.isSafeInteger(r.offset) && (r.offset as number) >= 0;
   if (r.action === 'check') return exactKeys(r, ['action','scriptId','defect','reason']) && typeof r.scriptId === 'string' && r.scriptId.length <= 128
     && typeof r.defect === 'boolean' && typeof r.reason === 'string' && [...r.reason].length <= 1000;
-  if (r.action === 'confirm-source') return exactKeys(r, ['action','versionKind','versionValue','reason'])
-    && (r.versionKind === 'integer' || r.versionKind === 'opaque') && text(r.versionValue, 128) && text(r.reason, 512)
-    && (r.versionKind !== 'integer' || /^(0|[1-9][0-9]{0,18})$/u.test(r.versionValue as string));
+  if (r.action === 'confirm-source') {
+    const hasAcquisition = Object.hasOwn(r, 'acquisition');
+    return (!hasAcquisition || isIntakeSourceAcquisition(r.acquisition))
+      && exactKeys(r, ['action','versionKind','versionValue','reason', ...(hasAcquisition ? ['acquisition'] : [])])
+      && (r.versionKind === 'integer' || r.versionKind === 'opaque') && text(r.versionValue, 128) && text(r.reason, 512)
+      && (r.versionKind !== 'integer' || /^(0|[1-9][0-9]{0,18})$/u.test(r.versionValue as string));
+  }
   if (r.action === 'publish') return exactKeys(r, ['action','title','summary']) && text(r.title, 256) && text(r.summary, 2048);
   return ['freeze','submit','recover','retry','discard','refresh-candidate','request-review','read-review','refresh-review','revise','cancel-candidate'].includes(r.action as string) && exactKeys(r, ['action']);
+}
+
+export function isIntakeSourceAcquisition(value: unknown): value is IntakeSourceAcquisition {
+  return value === 'feishu-export' || value === 'controlled-synthetic-export';
 }
 
 function text(value: unknown, max: number): value is string { return typeof value === 'string' && value.trim().length > 0 && [...value].length <= max; }

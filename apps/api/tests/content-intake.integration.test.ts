@@ -1345,6 +1345,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
       const source: C['IntakeSourceConfirmation'] = { operationId: 'sop-image-source', key: c.key, expectedEvidenceVersion: 0,
         confirmedVersionKind: 'opaque', confirmedVersionValue: 'synthetic-export-one', acquisition: 'controlled-synthetic-export',
         objectSha256: object.sha256, reason: '合成人工来源确认' };
+      const wrongAcquisition = await fetch(`${url}/source-confirmation`, {
+        method: 'POST', headers: { ...host.headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ ...source, operationId: 'sop-image-wrong-acquisition', acquisition: 'feishu-export' }),
+      });
+      expect(wrongAcquisition.status).toBe(409);
+      expect(parseContractSchema('IntakeError', await wrongAcquisition.json()).error.details.reason).toBe('SOURCE_MISMATCH');
       expect((await fetch(`${url}/source-confirmation`, { method: 'POST', headers: { ...host.headers, 'content-type': 'application/json' }, body: JSON.stringify(source) })).status).toBe(200);
       await httpQuality(host, c);
       const publish: C['IntakePublish'] = { operationId: 'sop-image-publish', key: c.key, baseReleaseId, sourceEvidenceVersion: 1, confirmed: true, title: '合成 SOP 发布', summary: '带图片' };

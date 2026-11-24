@@ -270,11 +270,15 @@ it('source and publication permissions are distinct from quality-review permissi
 });
 it('lost source confirmation replays its exact original body and never invents a receipt GET', async () => {
   const f = fixture();
+  Object.assign(f.data.material.materialHeader.sourceClaim, { versionKind: 'unknown', versionValue: null });
   try {
-    await f.select(); await f.main.command({ action: 'material', next: false });
+    await f.select();
+    expect(await f.main.command({ action: 'material', next: false })).toMatchObject({ requiresSourceAcquisition: true });
+    await expect(f.main.command(confirm)).rejects.toMatchObject({ code: 'VALIDATION' });
+    expect(f.request.mock.calls.some(c => c[2]?.body)).toBe(false);
     const original = f.request.getMockImplementation()!;
     f.request.mockImplementationOnce(async (...args) => { await original(...args); throw new ProductHttpError('UNAVAILABLE'); });
-    await expect(f.main.command(confirm)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await expect(f.main.command({ ...confirm, acquisition: 'feishu-export' })).rejects.toMatchObject({ code: 'UNAVAILABLE' });
     const pending = f.main.view().pending;
     expect(pending).toMatchObject({ action: 'source-confirm', recovery: 'retry' });
     expect(f.data.candidate.sourceEvidenceVersion).toBe(1);
@@ -284,6 +288,7 @@ it('lost source confirmation replays its exact original body and never invents a
     expect(f.main.view().pending).toBeNull();
     const writes = f.request.mock.calls.filter(c => c[2]?.body); expect(writes).toHaveLength(2);
     expect(writes[0][2]!.body).toEqual(writes[1][2]!.body);
+    expect(writes[0][2]!.body).toMatchObject({ acquisition: 'feishu-export', objectSha256: 'd'.repeat(64) });
     expect(f.data.candidate.sourceEvidenceVersion).toBe(1);
     expect(f.request.mock.calls.some(c => c[1].includes('/operations/'))).toBe(false);
   } finally { f.main.dispose(); }
@@ -367,7 +372,7 @@ it('quality drafts block workflow mutations and narrow commands reject identity,
     await f.main.command({ action: 'check', scriptId: f.data.samples[0].scriptId, defect: false, reason: '' });
     for (const c of [confirm, publish, { action: 'request-review' } as const, { action: 'refresh-review' } as const]) await expect(f.main.command(c)).rejects.toMatchObject({ code: 'CONFLICT' });
     for (const c of [{ ...confirm, objectSha256: 'f'.repeat(64) }, { ...publish, key: f.data.candidate.key }, { action: 'refresh-review', expectedEvidenceVersion: 99 },
-      { ...confirm, versionKind: 'integer', versionValue: '001' }, { ...publish, title: ' ' }]) expect(isIntakeManagementCommand(c)).toBe(false);
+      { ...confirm, versionKind: 'integer', versionValue: '001' }, { ...confirm, acquisition: 'unknown' }, { ...publish, title: ' ' }]) expect(isIntakeManagementCommand(c)).toBe(false);
   } finally { f.main.dispose(); }
 });
 

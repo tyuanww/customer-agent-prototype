@@ -203,6 +203,37 @@ async function count(client, sql, values) {
   return value;
 }
 
+async function assertIntakeRebindCoverage(client, releaseId, tenant) {
+  const { rows } = await client.query(`
+    SELECT EXISTS (
+      SELECT 1
+      FROM public.release_items item
+      JOIN content_intake.scopes scope ON scope.tenant_id = $2 AND scope.domain = item.category
+      JOIN content_intake.sources source ON source.scope_id = scope.scope_id AND source.mode = 'v2-preview'
+      JOIN content_intake.store_set_current active ON active.tenant_id = scope.tenant_id AND active.app_id = scope.app_id
+      JOIN content_intake.store_set_members member
+        ON (member.tenant_id, member.app_id, member.version) = (active.tenant_id, active.app_id, active.version)
+       AND (member.scope_id, member.source_id) = (scope.scope_id, source.source_id)
+      WHERE item.release_id = $1
+        AND (item.effective_to IS NULL OR item.effective_to > statement_timestamp())
+        AND public.content_questions_source_assets_are_active(item.questions_json)
+    ) AS present
+  `, [releaseId, tenant]);
+  // The old rows carry a domain but no intake scope or independently confirmed
+  // candidate identity. Coincident keys in the two publishers prove no mapping.
+  if (rows[0].present) {
+    fail('RELEASE_LINEAGE_INCOMPLETE', 'eligible legacy wording intersects the active intake source set');
+  }
+  try {
+    await client.query('SELECT content_intake.assert_family_catalog($1::text)', [releaseId]);
+  } catch (error) {
+    if (error?.code === 'ZA003' && error.message === 'SOURCE_MISMATCH') {
+      fail('RELEASE_LINEAGE_INCOMPLETE', 'intake lineage does not resolve to a valid release catalog');
+    }
+    throw error;
+  }
+}
+
 export async function inspectTenantSourceRebind(client, { releaseId, tenant }) {
   const current = await client.query(`
     SELECT
@@ -294,7 +325,7 @@ export async function inspectTenantSourceRebind(client, { releaseId, tenant }) {
      FROM public.release_items
      WHERE release_id = $1 AND review_mode <> 'single'`,
     [targetReleaseId]);
-  if (itemCount < 1 || nonSingleCount !== 0) {
+  if (nonSingleCount !== 0) {
     fail('RELEASE_ITEMS_INVALID', 'source-only rebind requires reviewed single-mode content');
   }
   const missingSourceCount = await count(client, `
@@ -350,6 +381,7 @@ export async function inspectTenantSourceRebind(client, { releaseId, tenant }) {
     fail('RELEASE_STATE_INVALID',
       'publication identity and revoked approvals require a domain-specific repair');
   }
+  await assertIntakeRebindCoverage(client, targetReleaseId, tenant);
 
   const maxSeq = Number((await client.query(
     'SELECT coalesce(max(release_seq), 0)::bigint AS value FROM public.content_releases',
@@ -626,6 +658,16 @@ export async function applyTenantSourceRebind(client, options) {
       fail('RELEASE_METADATA_REBIND_FAILED', 'catalog or announcement copy is incomplete');
     }
 
+    const copiedLineage = await count(client,
+      'SELECT count(*)::int AS count FROM content_intake.release_lineage WHERE release_id = $1',
+      [nextReleaseId]);
+    const copiedRollbackLineage = await count(client,
+      'SELECT count(*)::int AS count FROM content_intake.release_rollback_lineage WHERE release_id = $1',
+      [nextReleaseId]);
+    if (copiedLineage !== plan.lineageCount
+      || copiedRollbackLineage !== plan.rollbackLineageCount) {
+      fail('RELEASE_LINEAGE_REBIND_FAILED', 'release lineage copy is incomplete');
+    }
     await client.query(
       "UPDATE public.content_releases SET status = 'superseded' WHERE release_id = $1 AND status = 'published'",
       [plan.releaseId],
@@ -638,16 +680,6 @@ export async function applyTenantSourceRebind(client, options) {
     `, [plan.releaseId, nextReleaseId]);
     if (switched.rows[0]?.current_release_id !== nextReleaseId) {
       fail('CURRENT_RELEASE_SWITCH_FAILED', 'current release changed during tenant source rebind');
-    }
-    const copiedLineage = await count(client,
-      'SELECT count(*)::int AS count FROM content_intake.release_lineage WHERE release_id = $1',
-      [nextReleaseId]);
-    const copiedRollbackLineage = await count(client,
-      'SELECT count(*)::int AS count FROM content_intake.release_rollback_lineage WHERE release_id = $1',
-      [nextReleaseId]);
-    if (copiedLineage !== plan.lineageCount
-      || copiedRollbackLineage !== plan.rollbackLineageCount) {
-      fail('RELEASE_LINEAGE_REBIND_FAILED', 'release lineage copy is incomplete');
     }
 
     await client.query(`

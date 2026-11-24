@@ -8,7 +8,7 @@ import { clock } from './transaction.js';
 import { isContractValidationError, parseContractSchema, type components } from './contract-view.js';
 import { createParseRunner } from '@customer-agent/content-intake/runner';
 import { adoptPreviews, cancelPreviewsAtVersion, discardPreviewRow, previewFromBytes, stagePreviews } from './linked-preview.js';
-import { INTAKE_POLICY, CSV_POLICY_VERSION, CSV_STRUCTURE_SHA256, SOP_RESOURCE_FORMAT, SOP_TASK_FORMAT, SOP_TASK_SHEETS, SopTaskWorkbookFailure, failedParse, tryParseSopAsFaq, type ParseResult } from '@customer-agent/content-intake';
+import { INTAKE_POLICY, CSV_POLICY_VERSION, CSV_STRUCTURE_SHA256, SOP_RESOURCE_FORMAT, SOP_TASK_FORMAT, SOP_TASK_SHEETS, SopTaskWorkbookFailure, failedParse, sourceUsesSopWorkbook, tryParseSopAsFaq, type ParseResult } from '@customer-agent/content-intake';
 import type { AuthenticatedUser } from '../auth-service.js';
 import { authenticatedProductSession } from '../product-auth-service.js';
 import type { ContentObjectStore, ContentAttachmentStore, PersistedContentObject } from '../content-object-store.js';
@@ -18,7 +18,6 @@ import { authorize, changeGrant, createGrants, previewGrants, source } from './a
 import { cancelCandidate, cancellationReceipt, historicalCandidate, freezeParsed, getJob, readCandidate, receive } from './candidate.js';
 import { digest } from './material.js';
 import { sourceInputFormat } from './input-format.js';
-import { sourceUsesSopWorkbook } from './sop-source.js';
 import { freezeSopParsed, readSopInheritedAssets, sopContentVersion, type MediaItem } from './sop-freeze.js';
 import { createSopMediaLifecycle } from './sop-media.js';
 import { createReleasePreviewReader } from './sop-preview.js';

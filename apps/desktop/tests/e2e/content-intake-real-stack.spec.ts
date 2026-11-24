@@ -245,6 +245,8 @@ test('native FAQ upload, revision and cancellation preserve the confirmed releas
     await dashboard.getByRole('navigation', { name: '审核内容' }).getByRole('button', { name: '来源确认', exact: true }).click();
     await dashboard.getByRole('textbox', { name: '来源版本', exact: true }).fill(`synthetic-export-${version}`);
     await dashboard.getByRole('textbox', { name: '来源确认说明', exact: true }).fill('已人工核对本轮合成导出及三条材料');
+    await expect(dashboard.getByRole('button', { name: '确认来源版本', exact: true })).toBeDisabled();
+    await dashboard.getByRole('radio', { name: '受控合成导出', exact: true }).check();
     await dashboard.getByTestId('nav-overview').click();
     await expect(dashboard.getByTestId('dashboard-content')).toHaveAttribute('data-active-module', 'overview');
     await dashboard.getByTestId('nav-materials').click();
@@ -373,7 +375,7 @@ test('native FAQ upload, revision and cancellation preserve the confirmed releas
     await expect(shops).toBeEnabled();
     await expect(shops).toHaveValue('shop-a');
     await query.getByTestId('question-input').fill('洁面');
-    await query.getByTestId('search-button').click();
+    await query.getByTestId('question-input').press('Enter');
     await expect(query.getByTestId('answer-text-1')).toBeVisible();
     const answers = await query.locator('[data-testid^="answer-text-"]').allTextContents();
     expect(answers.sort()).toEqual(INTAKE_SYNTHETIC_FAQ.map(f => f.answer + revisionSuffix).sort());

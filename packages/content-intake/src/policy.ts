@@ -29,7 +29,8 @@ export type ParseContext = Readonly<{
 export const CSV_TEMPLATE_VERSION = 'faq-csv-v1';
 /** The registry template string for a SOP workbook (0038). The FAQ parser must
  * refuse it: a SOP workbook is parsed by the six-sheet reader, never as FAQ. */
-export const SOP_TEMPLATE_VERSION = 'sop-v1' as const;export const CSV_POLICY_VERSION = 'intake-csv-v1';
+export const SOP_TEMPLATE_VERSION = 'sop-v1' as const;
+export const CSV_POLICY_VERSION = 'intake-csv-v1';
 export const CSV_MAPPING_VERSION = 'faq-csv-columns-v1';
 export const CSV_HEADERS = [...SOURCE_HEADERS, ...FAQ_HEADERS, '问法编号', '问法', '问法状态'] as const;
 /** SHA256 of the ordered UTF-8 JSON header array, exactly as frozen by the source contract. */
@@ -40,6 +41,41 @@ export type SopContext = Omit<ParseContext, 'sheet' | 'templateVersion'> & { tem
 export type IntakeParseContext = ParseContext | CsvContext | SopContext
   | (Omit<ParseContext, 'sheet' | 'templateVersion'> & { templateVersion: 'sop-manual-authoring-v1.1' });
 export type IntakePolicyVersion = typeof INTAKE_POLICY.version | typeof CSV_POLICY_VERSION;
+
+type RegisteredSourceFormat = Readonly<{
+  scope: Readonly<{ domain: string }>;
+  templateVersion: string;
+  ruleVersion: string;
+  mappingVersion: string;
+}>;
+
+/** Legacy SOP registrations can use the FAQ encoding with a SOP marker. */
+export function sourceUsesSopWorkbook(source: RegisteredSourceFormat): boolean {
+  return source.scope.domain === 'sop'
+    || source.templateVersion === SOP_TEMPLATE_VERSION
+    || source.ruleVersion === 'sop-not-imported'
+    || source.mappingVersion === 'sop-not-imported';
+}
+
+/** Upload and receive carry no acquisition declaration. Preserve the required
+ * acquisition enum in the frozen digest encoding until a person confirms the source. */
+export const UNDECLARED_UPLOAD_SOURCE_CLAIM = Object.freeze({
+  versionKind: 'unknown', versionValue: null, acquisition: 'controlled-synthetic-export',
+});
+
+/** Ordinary FAQ acquisition is an independent confirmation fact. SOP and
+ * explicit material claims retain their registered acquisition. */
+export function hasUndeclaredFaqAcquisition(material: RegisteredSourceFormat & Readonly<{
+  canonicalEncodingVersion: string;
+  sourceClaim: Readonly<{ versionKind: string; versionValue: string | null; acquisition: string }>;
+}>): boolean {
+  return material.canonicalEncodingVersion === 'candidate-p1.1'
+    && !sourceUsesSopWorkbook(material)
+    && material.sourceClaim.versionKind === UNDECLARED_UPLOAD_SOURCE_CLAIM.versionKind
+    && material.sourceClaim.versionValue === UNDECLARED_UPLOAD_SOURCE_CLAIM.versionValue
+    && material.sourceClaim.acquisition === UNDECLARED_UPLOAD_SOURCE_CLAIM.acquisition;
+}
+
 export type Issue = Readonly<{ code: string; sheet: string; row: number; column: string; fix: string }>;
 export type FaqRow = Readonly<{
   id: string; title: string; body: string; state: '启用' | '停用'; values: readonly string[];

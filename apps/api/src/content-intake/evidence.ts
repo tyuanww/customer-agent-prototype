@@ -1,3 +1,4 @@
+import { hasUndeclaredFaqAcquisition } from '@customer-agent/content-intake';
 import { parseContractSchema, type components } from './contract-view.js';
 import type { AuthenticatedUser } from '../auth-service.js';
 import type { CanonicalJsonValue } from '../idempotency.js';
@@ -67,7 +68,19 @@ export function createIntakeEvidence(run: Run) {
           throw new IntakeRejection('SOURCE_MISMATCH');
         }
         if (view.sourceEvidenceVersion !== req.expectedEvidenceVersion) throw new IntakeRejection('SOURCE_MISMATCH');
-        if (material.object.sha256 !== req.objectSha256 || material.sourceClaim.acquisition !== req.acquisition) throw new IntakeRejection('SOURCE_MISMATCH');
+        const claim = material.sourceClaim;
+        if (material.object.sha256 !== req.objectSha256 || claim.fileSha256 !== req.objectSha256) {
+          throw new IntakeRejection('SOURCE_MISMATCH');
+        }
+        const undeclaredFaqAcquisition = hasUndeclaredFaqAcquisition(material);
+        if (!undeclaredFaqAcquisition && claim.acquisition !== req.acquisition) throw new IntakeRejection('SOURCE_MISMATCH');
+        if (undeclaredFaqAcquisition && view.sourceEvidenceVersion > 0) {
+          const existing = await client.query<Pick<C['IntakeSourceConfirmation'], 'acquisition'>>(`
+            SELECT acquisition FROM content_intake.source_confirmations
+            WHERE candidate_id=$1 AND candidate_version=$2 AND evidence_version=$3`,
+          [req.key.candidateId, req.key.version, view.sourceEvidenceVersion]);
+          if (existing.rows[0]?.acquisition !== req.acquisition) throw new IntakeRejection('SOURCE_MISMATCH');
+        }
         if (!req.reason.trim() || !req.confirmedVersionValue.trim()) throw new IntakeRejection('FILE_INVALID', 'VALIDATION');
         if (req.confirmedVersionKind === 'integer') {
           if (!/^(0|[1-9][0-9]{0,18})$/u.test(req.confirmedVersionValue)) throw new IntakeRejection('SOURCE_ORDER_UNKNOWN', 'VALIDATION');
