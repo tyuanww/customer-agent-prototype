@@ -201,8 +201,9 @@ export class ContentIntakePermissions {
           const capability=access.capabilities.find(c=>c.scope.sourceId===source.scope.sourceId);
           const reference=references.get(source.scope.sourceId);
           if(!capability || !reference)return reject();
-          const actions=capability.mayAllocate.filter(action=>grantableActions.has(action));
-          if(!actions.length)return [];
+          const grantable=capability.mayAllocate.filter(action=>grantableActions.has(action));
+          if(!grantable.length)return [];
+          const actions=grantable.filter(action=>capability.actions.includes(action));
           const prefix=reference.slice(0,12);
           const sop=isLegacySopIntakeSource(source);
           const faqFormat=sop ? undefined : FAQ_FORMAT_LABEL.get(source.templateVersion);

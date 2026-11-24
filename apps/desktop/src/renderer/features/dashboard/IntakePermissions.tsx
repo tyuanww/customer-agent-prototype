@@ -384,7 +384,7 @@ export function IntakePermissions({
       <span className="row" style={{display:'inline-flex',gap:8,marginBottom:8}}>
         {canViewGrantSettings && job==='grants' && (busy || view?.busy) && <DeskButton onClick={()=>void apply({action:'stop'})}>停止等待</DeskButton>}
         {canViewGrantSettings && job==='grants' && view && !grantAccess && !grantBlock
-          ? <DeskButton type="primary" style={{marginBottom:0}} disabled={disabled || !view.source} onClick={()=>setGrantOpen(true)}>新增授权</DeskButton>
+          ? <DeskButton type="primary" style={{marginBottom:0}} disabled={disabled || !view.source || offered.length === 0} onClick={()=>setGrantOpen(true)}>新增授权</DeskButton>
           : null}
         {canManageAccounts && job==='seats'
           ? <DeskButton type="primary" style={{marginBottom:0}} onClick={()=>setSeatCreateOpen(true)}>新建账号</DeskButton>
@@ -399,6 +399,7 @@ export function IntakePermissions({
           <Select<string> id="permissions-scope" aria-label="配置范围" disabled={disabled || !!view.preview} value={view.source ?? undefined} placeholder="请选择已有范围" virtual={false}
             options={view.sources.map(source => ({ value: source.selection, label: source.label }))} onChange={selection => { void apply({ action: 'source', selection }); }} />
           <DeskButton aria-label="刷新权限列表" disabled={disabled || !!view.preview} onClick={readAgain}>刷新</DeskButton></div>
+        {view.source && offered.length === 0 ? <p role="status">当前范围没有可授予的权限组合。</p> : null}
         <A11yTable<MemberRow> className="intake-permissions-members" aria-label="成员权限" pagination={false} rowKey="key" tableLayout="fixed" dataSource={memberRows} columns={memberColumns}
           locale={{ emptyText: <WorkbenchEmpty>{view.source ? '添加成员或授权后会出现在这里。' : '请选择配置范围。'}</WorkbenchEmpty> }} />
       </> : null}

@@ -180,7 +180,7 @@ describe('session notice projection', () => {
       wasSignedIn: false,
       previous: { kind: 'unsigned', text: SESSION_NOTICE_TEXT.unsigned },
     });
-    expect(success).toEqual({ kind: 'success', text: SESSION_NOTICE_TEXT.success });
+    expect(success).toEqual({ kind: 'success', text: '登录成功' });
     expect(sessionNoticeForResult({
       value: signedIn,
       source: 'status',

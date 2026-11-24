@@ -170,7 +170,8 @@ function DashboardWorkspace() {
   const jobKnown = sessionPhase === 'ready';
   const [contentSignedIn, setContentSignedIn] = useState<boolean | null>(null);
   const modernWorkbench = workbenchMode !== null && workbenchMode.kind !== 'legacy';
-  const sopStatus = modernWorkbench ? '尚未开放' : null;
+  const remoteSopEntry = workbenchMode?.kind === 'product-remote' && workbenchMode.manualSopEntry;
+  const sopStatus = modernWorkbench && !remoteSopEntry ? '尚未开放' : null;
   const showManualSopHint = modernWorkbench && workbenchMode.manualSopEntry === true && contentSignedIn === true;
   const [contentRole, setContentRole] = useState<DashboardContentRole | null>(null);
   const sessionEpoch = useRef(0);

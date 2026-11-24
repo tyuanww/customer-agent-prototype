@@ -184,6 +184,27 @@ function digestChip(sha256) {
   return { full: sha256, short: `${sha256.slice(0, 8)}…${sha256.slice(-8)}` };
 }
 
+// Keep this prerequisite next to the button, including for keyboard and screen reader users.
+const MAC_SETUP_DESCRIPTION = '<p class="platform-meta" id="mac-production-setup">首次连接正式环境前，请联系部署员下发连接配置。配置通过后，在软件中选择飞书登录。</p>';
+
+function addMacSetupInstructions(html) {
+  let next = replaceAfterId(html, 'panel-mac', /<a([^>]*\/releases\/download\/[^>]*)>/u, (tag, attributes) => {
+    const describedBy = /aria-describedby="([^"]*)"/u.exec(attributes);
+    if (describedBy?.[1].split(/\s+/u).includes('mac-production-setup')) return tag;
+    if (describedBy) {
+      const ids = [describedBy[1], 'mac-production-setup'].filter(Boolean).join(' ');
+      return tag.replace(describedBy[0], `aria-describedby="${ids}"`);
+    }
+    return `<a${attributes} aria-describedby="mac-production-setup">`;
+  }, 'macOS download link');
+  if (next.includes('id="mac-production-setup"')) {
+    return next.replace(/<p class="platform-meta" id="mac-production-setup">[^<]*<\/p>/u, MAC_SETUP_DESCRIPTION);
+  }
+  next = replaceAfterId(next, 'panel-mac', /<p class="platform-meta">[^<]*<\/p>/u,
+    (meta) => `${meta}\n                  ${MAC_SETUP_DESCRIPTION}`, 'macOS platform meta');
+  return next;
+}
+
 /** `index.html` carries the panels, hero size, checksum chips and the date. */
 export function renderIndex(html, manifest) {
   let next = applyReleaseIdentity(html, manifest, PUBLISHED_PLATFORMS);
@@ -218,7 +239,7 @@ export function renderIndex(html, manifest) {
       'platform meta size',
     );
   }
-  return next;
+  return addMacSetupInstructions(next);
 }
 
 /** `windows.html` is a one-line redirect: identity plus the version string. */

@@ -52,6 +52,7 @@ describe('frozen standard CSV parser', () => {
   });
   it('matches XLSX business rows and question identity/state while collapsing only exact duplicate FAQ fields', async () => {
     const row = faq(); row[7] = '停用';
+    row[8] = '2026-10-01T08:00:00.123+08:00';
     const csv = parseCsv(createCsvTemplate(context, [
       { faq: row, question: ['q-one', '合成问法一', '启用'] }, { faq: row, question: ['q-two', '合成问法二', '停用'] },
     ]), context);
@@ -90,6 +91,7 @@ describe('frozen standard CSV parser', () => {
   it.each([
     [0, 'EXAMPLE_01', 'INVALID_ID', 'F'], [7, 'unknown', 'INVALID_STATE', 'M'],
     [8, '2026-02-30T00:00:00Z', 'INVALID_TIME', 'N'], [10, 'wrong family', 'INVALID_FAMILY', 'P'],
+    [8, '2026-10-01T00:00:00.1234Z', 'INVALID_TIME', 'N'],
     [13, '必要图片', 'UNRESOLVED_MEDIA', 'S'], [14, 'true', 'BRAND_OVERRIDE', 'T'],
   ] as const)('reuses the workbook business rule for field %i', (index, value, code, col) => {
     const row = faq(); row[index] = value;
@@ -106,9 +108,9 @@ describe('frozen standard CSV parser', () => {
     expect(codes(createCsvTemplate(selected, [{ faq: row }]), selected)).toEqual(expect.arrayContaining(['EFFECTIVE_REQUIRED', 'EXPIRY_REQUIRED']));
     row[9] = '2099-01-01T00:00:00Z';
     expect(codes(createCsvTemplate(selected, [{ faq: row }]), selected)).toContain('EFFECTIVE_REQUIRED');
-    row[8] = '2028-02-29T12:00:00+08:00'; row[9] = '2028-03-01T00:00:00Z';
+    row[8] = '2028-02-29T12:00:00.1+08:00'; row[9] = '2028-02-29T04:00:00.12Z';
     expect(parseCsv(createCsvTemplate(selected, [{ faq: row }]), selected).ok).toBe(true);
-    row[9] = row[8]; expect(codes(createCsvTemplate(selected, [{ faq: row }]), selected)).toContain('INVALID_WINDOW');
+    row[9] = '2028-02-29T04:00:00.100Z'; expect(codes(createCsvTemplate(selected, [{ faq: row }]), selected)).toContain('INVALID_WINDOW');
   });
   it('checks the registered source on every record rather than trusting the first record', () => {
     const bytes = createCsvTemplate(context, records());

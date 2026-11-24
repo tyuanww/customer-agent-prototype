@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { Pg15Harness } from '../../packages/database/dist/testkit/index.js';
-import { applyDatabaseMigrations } from '../../packages/database/dist/index.js';
+import { applyDatabaseMigrations, applyMigrationPrefix } from '../../packages/database/dist/index.js';
 import { createGrants, changeGrant } from '../../apps/api/dist/content-intake/authority.js';
 import { principal } from '../../apps/api/dist/content-intake/transaction.js';
 import { bootstrapIssuerAuthority, parseArguments } from './bootstrap-issuer-authority.mjs';
@@ -80,6 +80,7 @@ async function fixture(work) {
 async function state(client) {
   return (await client.query(`SELECT
     (SELECT coalesce(jsonb_agg(to_jsonb(g) ORDER BY grant_id),'[]') FROM content_intake.grants g) AS grants,
+    (SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY grant_id,version),'[]') FROM content_intake.grant_history h) AS history,
     (SELECT jsonb_agg(to_jsonb(p) ORDER BY principal_id) FROM content_intake.principals p) AS principals,
     (SELECT jsonb_agg(to_jsonb(f) ORDER BY principal_id,facts_version) FROM content_intake.principal_facts f) AS facts`)).rows[0];
 }
@@ -99,7 +100,7 @@ function newFacts(values = {}, id = 'admin') {
       WHERE principal_id='${id}' RETURNING principal_id,current_facts_version
   ) INSERT INTO content_intake.principal_facts
     SELECT f.principal_id,m.current_facts_version,${values.departments ?? 'f.department_ids'},
-      ${values.job ?? 'f.job_id'},f.enabled,${values.checked ?? 'f.checked_at'},
+      ${values.job ?? 'f.job_id'},${values.enabled ?? 'f.enabled'},${values.checked ?? 'f.checked_at'},
       ${values.until ?? 'f.valid_until'},f.facts_digest
     FROM moved m JOIN content_intake.principal_facts f ON f.principal_id=m.principal_id
       AND f.facts_version=m.current_facts_version-1`;
@@ -112,6 +113,11 @@ test('requires explicit source/action/scope selections and finite input', () => 
     command.map(v => v === 'query' ? 'query,' : v),
     command.map(v => v === '1' ? 'Infinity' : v),
     command.map(v => v === 'source-one' ? '*' : v),
+    [...command, '--grant-ids', 'grant-one'],
+    [...command, '--repair-query-policy', '32:33'],
+    repairCommand('grant-one').map(v => v === '32:33' ? '31:33' : v),
+    repairCommand('grant-one,grant-one'),
+    repairCommand('grant-one,grant-two'),
   ]) assert.throws(() => parseArguments(args));
 });
 
@@ -215,15 +221,121 @@ test('an expired initial root is not replaced', () => fixture(async client => {
   await deniedUnchanged(client, command, /existing authority/);
 }));
 
-test('revoked or policy-stale roots are not renewed', () => fixture(async client => {
+const sourceCommand = (source, scope = 'scope-one') => command
+  .map(value => value === 'source-one' ? source : value === 'scope-one' ? scope : value);
+const repairCommand = (grantId, source = 'source-one', scope = 'scope-one') => [
+  ...sourceCommand(source, scope).slice(0, 8), '--repair-query-policy', '32:33',
+  '--grant-ids', grantId, '--reason', '测试审批：恢复已有查询根授权。',
+];
+
+async function createFirstSeat(client) {
+  return client.query(`SELECT * FROM backend_identity.create_seat(
+    'test_seat','首位客服','客服','tenant-test','app-test','dept-first-seat','admin')`);
+}
+
+test('the migration 91 database strands roots on policy 32 to 33 and the successor only repairs selected live roots', async () => {
+  const legacy = new Pg15Harness();
+  legacy.start();
+  const client = await legacy.connect(legacy.createDatabase('issuer_bootstrap_policy32').config);
+  try {
+    await applyMigrationPrefix(client, 91);
+    await seed(client);
+    await client.query('UPDATE content_intake.policy_versions SET version=32');
+    await bootstrapIssuerAuthority(client, command);
+    await bootstrapIssuerAuthority(client, sourceCommand('source-two'));
+    await client.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,
+      source_id,action,starts_at,expires_at,reason,steward_id,policy_version,store_set_version)
+      VALUES ('expired-query','business',$1,'admin','tenant-test','app-test','scope-other','source-other','query',
+        clock_timestamp()-interval '2 days',clock_timestamp()-interval '1 day','test expired','admin',32,1),
+      ('revoked-query','business',$1,'admin','tenant-test','app-test','scope-other','source-other','query',
+        clock_timestamp()-interval '2 days',clock_timestamp()+interval '1 day','test revoked','admin',32,1)`, [signer]);
+    await client.query(`UPDATE content_intake.grants SET version=2, revoked_at=clock_timestamp(),
+      last_change_reason='test revoke' WHERE grant_id='revoked-query'`);
+    assert.deepEqual(await allowed(client), ['source-one', 'source-two']);
+
+    await createFirstSeat(client);
+    assert.equal((await client.query('SELECT version FROM content_intake.policy_versions')).rows[0].version, '33');
+    const stale = await state(client);
+    assert.deepEqual(stale.grants.filter(g => g.kind === 'business').map(g => g.policy_version), [32, 32, 32, 32]);
+    assert.deepEqual(await allowed(client), []);
+    await deniedUnchanged(client, command, /existing authority/);
+
+    const upgraded = await applyDatabaseMigrations(client);
+    assert.deepEqual(upgraded.applied.map(migration => migration.id), ['0092_production_admin_query_policy']);
+    const { rows: [{ allowed: helperAllowed }] } = await client.query(`SELECT has_function_privilege(
+      'intake_business', 'content_intake.production_admin_query_roots(text,text,timestamptz)', 'EXECUTE') AS allowed`);
+    assert.equal(helperAllowed, false);
+    assert.deepEqual(await state(client), stale);
+    assert.deepEqual(await allowed(client), []);
+    await deniedUnchanged(client, repairCommand('expired-query', 'source-other', 'scope-other'), /QUERY_POLICY_ROOTS_INELIGIBLE/);
+    await deniedUnchanged(client, repairCommand('revoked-query', 'source-other', 'scope-other'), /QUERY_POLICY_ROOTS_INELIGIBLE/);
+
+    const chosen = stale.grants.find(g => g.kind === 'business' && g.source_id === 'source-one');
+    const repair = repairCommand(chosen.grant_id);
+    await deniedUnchanged(client, repairCommand(`${chosen.grant_id},expired-query`, 'source-one,source-other', 'scope-one,scope-other'),
+      /QUERY_POLICY_ROOTS_INELIGIBLE/);
+    await deniedUnchanged(client, repairCommand(chosen.grant_id, 'source-two'), /QUERY_POLICY_ROOTS_INELIGIBLE/);
+    await deniedUnchanged(client, repair.map(x => x === '32:33' ? '31:32' : x), /QUERY_POLICY_VERSION_CHANGED/);
+    const preview = await bootstrapIssuerAuthority(client, [...repair, '--dry-run']);
+    assert.deepEqual(preview, {
+      status: 'DRY_RUN', counts: { selected: 1, wouldRestamp: 1, restamped: 0 }, reason: 'ELIGIBLE',
+    });
+    assert.deepEqual(await state(client), stale);
+    assert.deepEqual(await bootstrapIssuerAuthority(client, repair), {
+      status: 'DONE', counts: { selected: 1, wouldRestamp: 1, restamped: 1 }, reason: 'RESTAMPED',
+    });
+    const restored = await state(client);
+    assert.deepEqual(restored.grants, stale.grants.map(g => g.grant_id === chosen.grant_id
+      ? { ...g, last_change_reason: repair.at(-1), policy_version: 33, version: g.version + 1 } : g));
+    assert.deepEqual(restored.history.filter(h => h.grant_id === chosen.grant_id).map(h => h.record.policy_version), [32, 33]);
+    assert.deepEqual(restored.principals, stale.principals);
+    assert.deepEqual(await allowed(client), ['source-one']);
+    assert.deepEqual(await allowed(client, 'seat_test_seat'), []);
+    assert.deepEqual(await bootstrapIssuerAuthority(client, repair), {
+      status: 'DONE', counts: { selected: 1, wouldRestamp: 0, restamped: 0 }, reason: 'ALREADY_CURRENT',
+    });
+    assert.deepEqual(await state(client), restored);
+
+    await client.query('UPDATE content_intake.policy_versions SET version=version+1');
+    assert.deepEqual(await allowed(client), ['source-one']);
+    assert.equal((await state(client)).grants.find(g => g.grant_id === chosen.grant_id).policy_version, 34);
+  } finally {
+    try { await client.end(); } finally { legacy.stop(); }
+  }
+});
+
+test('the first seat carries a current root across a policy advance and no same-version retry writes history', () => fixture(async client => {
+  await client.query('UPDATE content_intake.policy_versions SET version=32');
+  await bootstrapIssuerAuthority(client, command);
+  await bootstrapIssuerAuthority(client, sourceCommand('source-two'));
+  await client.query("DELETE FROM content_intake.store_set_members WHERE source_id='source-two'");
+  const previous = (await state(client)).grants;
+  await createFirstSeat(client);
+  assert.deepEqual(await allowed(client), ['source-one']);
+  assert.deepEqual(await allowed(client, 'seat_test_seat'), []);
+  const current = await state(client);
+  assert.deepEqual(current.grants, previous.map(g => g.kind === 'business' && g.source_id === 'source-one'
+    ? { ...g, last_change_reason: '策略版本变更。', policy_version: 33, version: g.version + 1 } : g));
+  await client.query('UPDATE content_intake.policy_versions SET version=version');
+  assert.deepEqual(await state(client), current);
+  assert.equal((await bootstrapIssuerAuthority(client, command)).created, 0);
+  assert.deepEqual(await state(client), current);
+}));
+
+test('a policy advance cannot carry disabled, demoted, or revoked roots', () => fixture(async client => {
   for (const mutation of [
+    newFacts({ enabled: 'false' }),
+    "UPDATE content_intake.role_rules SET role='agent' WHERE job_id='job-master-account'",
+    "UPDATE backend_identity.subject_bindings SET enabled=false WHERE binding_id='binding-signer'",
     "UPDATE content_intake.grants SET revoked_at=clock_timestamp(),version=2,last_change_reason='revoked test'",
-    'UPDATE content_intake.policy_versions SET version=version+1',
   ]) {
     await seed(client);
     await bootstrapIssuerAuthority(client, command);
     await client.query(mutation);
-    await deniedUnchanged(client, command, /existing authority/);
+    const grants = (await state(client)).grants;
+    await createFirstSeat(client);
+    assert.deepEqual(await allowed(client), []);
+    assert.deepEqual((await state(client)).grants, grants);
   }
 }));
 

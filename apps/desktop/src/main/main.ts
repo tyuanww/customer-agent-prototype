@@ -224,7 +224,8 @@ if (!gotLock) {
       ? process.env.DEMO_E2E_ACCELERATOR
       : undefined;
     const instanceProfile = productProfile?.sopQuery === 'menokin-sop-unified-v12';
-    const candidateProfile = instanceProfile && productProfile.sopCandidateContractSet !== undefined;
+    const candidateProfile = instanceProfile && productProfile.mode === 'synthetic-local'
+      && productProfile.sopCandidateContractSet !== undefined;
     const sopWindowOptions: ConstructorParameters<typeof SopWindowController>[0] = {
       legacyEnabled: productProfile === undefined,
       rendererDevServerUrl: () => controller?.rendererDevServerUrl,
@@ -294,7 +295,7 @@ if (!gotLock) {
         createLastSeenStore(userDataDirectory, productProfile.apiOrigin),
       );
       await productSession.restore();
-      if (productProfile.sopQuery && productProfile.mode === 'synthetic-local') {
+      if (productProfile.sopQuery && (instanceProfile || productProfile.mode === 'synthetic-local')) {
         const writeClipboard = (text: string) => clipboard.writeText(text);
         if (instanceProfile) {
           const port = new SopUnifiedPort(productSession, decodeSopImage, 'v12');

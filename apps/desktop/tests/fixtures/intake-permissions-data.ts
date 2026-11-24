@@ -5,7 +5,7 @@ import type { IntakePermissionPreset } from '../../src/shared/content-intake-per
 type C=components['schemas'];
 export function intakePermissionsData(
   mayAllocate: readonly C['IntakeAction'][] = ['query'],
-  capabilityOptions: { readonly canManageSeats?: boolean } = {},
+  capabilityOptions: { readonly canManageSeats?: boolean; readonly businessActions?: readonly C['IntakeAction'][] } = {},
 ) {
  const until=new Date(Date.now()+60000).toISOString();
  const scope:C['IntakeSourceScope']={tenantId:'tenant-a',appId:'app-a',brandId:'brand-a',shopId:'shop-a',sourceId:'source-a',domain:'product'};
@@ -23,7 +23,7 @@ export function intakePermissionsData(
     grants:mayAllocate.length?'open':'closed',accounts:capabilityOptions.canManageSeats?'open':'closed',
     accessRevision:1,expiresAt:until,denyReason:mayAllocate.length||capabilityOptions.canManageSeats?null:'POLICY_DENIED'};
    else if(path.startsWith('/v1/intake/authorization'))value={factsVersion:1,revocationGeneration:0,policyVersion:1,validUntil:until,
-    capabilities:sources.map(({scope})=>({scope,actions:[],mayAllocate:[...mayAllocate],mayDelegate:[],validUntil:until})),nextCursor:null};
+    capabilities:sources.map(({scope})=>({scope,actions:[...(capabilityOptions.businessActions ?? mayAllocate)],mayAllocate:[...mayAllocate],mayDelegate:[],validUntil:until})),nextCursor:null};
    else if(path==='/v1/intake/seats/administration')value={canManage:capabilityOptions.canManageSeats===true};
    else if(path.startsWith('/v1/intake/sources?'))value={items:sources,nextCursor:null};
    else if(path.startsWith('/v1/intake/principals?'))value={items:omitPerson?[]:[person],nextCursor:null};

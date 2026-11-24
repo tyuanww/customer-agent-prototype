@@ -55,6 +55,31 @@ export type PackagedProductProfile = Readonly<{
   sopCandidateContractSet?: typeof SOP_CANDIDATE_CONTRACT_SET_ID;
 }>;
 
+type SopOptions = Pick<PackagedProductProfile, 'sopQuery' | 'sopContractSet' | 'sopCandidateContractSet'>;
+
+function parseSopOptions(
+  query: unknown, contractSet: unknown, candidateContractSet: unknown,
+  mode: 'remote-https' | 'synthetic-faq' | 'none',
+): SopOptions | null {
+  if (query === undefined) return contractSet === undefined && candidateContractSet === undefined ? {} : null;
+  if (query === 'menokin-sop-unified-v12' && contractSet === SOP_RESOURCE_CONTRACT) {
+    if (mode === 'remote-https' && candidateContractSet === undefined) {
+      return { sopQuery: query, sopContractSet: contractSet };
+    }
+    if (mode === 'synthetic-faq'
+      && (candidateContractSet === undefined || candidateContractSet === SOP_CANDIDATE_CONTRACT_SET_ID)) {
+      return { sopQuery: query, sopContractSet: contractSet,
+        ...(candidateContractSet !== undefined ? { sopCandidateContractSet: candidateContractSet } : {}) };
+    }
+  }
+  if (mode !== 'synthetic-faq' || candidateContractSet !== undefined) return null;
+  if (query === 'menokin-sop-query-v1' && contractSet === undefined) return { sopQuery: query };
+  if (query === 'menokin-sop-unified-v11' && contractSet === SOP_UNIFIED_CONTRACT) {
+    return { sopQuery: query, sopContractSet: contractSet };
+  }
+  return null;
+}
+
 export function projectIntakeShellLine(
   profile: PackagedProductProfile | Pick<PackagedProductProfile, 'contentIntake'> | null | undefined,
 ): { readonly profileMode: typeof MODE; readonly contentIntake: 'faq-v2' } | null {
@@ -178,11 +203,6 @@ function parsePackagedProductProfile(userDataDirectory: string): PackagedProfile
   if ('contentIntake' in record && record.contentIntake !== 'faq-v2') {
     return { ok: false, kind: 'invalid' };
   }
-  if ('sopQuery' in record && (!['menokin-sop-query-v1', 'menokin-sop-unified-v11', 'menokin-sop-unified-v12'].includes(String(record.sopQuery)) || record.mode !== MODE || record.contentIntake !== 'faq-v2')) return { ok: false, kind: 'invalid' };
-  if (record.sopQuery === 'menokin-sop-unified-v12' ? record.sopContractSet !== SOP_RESOURCE_CONTRACT
-    : record.sopQuery === 'menokin-sop-unified-v11' ? record.sopContractSet !== SOP_UNIFIED_CONTRACT : 'sopContractSet' in record) return { ok: false, kind: 'invalid' };
-  if ('sopCandidateContractSet' in record && (record.sopQuery !== 'menokin-sop-unified-v12'
-    || record.sopCandidateContractSet !== SOP_CANDIDATE_CONTRACT_SET_ID)) return { ok: false, kind: 'invalid' };
   if (record.mode === OFFLINE_MODE) {
     const keys = Object.keys(record);
     if (keys.length !== 1 || keys[0] !== 'mode') return { ok: false, kind: 'invalid' };
@@ -194,7 +214,9 @@ function parsePackagedProductProfile(userDataDirectory: string): PackagedProfile
     if (apiOrigin === undefined || identityOrigin === undefined || apiOrigin === identityOrigin) {
       return { ok: false, kind: 'invalid' };
     }
-    return { ok: true, profile: Object.freeze({ mode: REMOTE_MODE, apiOrigin, identityOrigin }) };
+    const sop = parseSopOptions(record.sopQuery, record.sopContractSet, record.sopCandidateContractSet, 'remote-https');
+    if (!sop) return { ok: false, kind: 'invalid' };
+    return { ok: true, profile: Object.freeze({ mode: REMOTE_MODE, apiOrigin, identityOrigin, ...sop }) };
   }
   if (record.mode !== MODE) return { ok: false, kind: 'invalid' };
   const apiOrigin = loopbackOrigin(record.apiOrigin);
@@ -203,12 +225,11 @@ function parsePackagedProductProfile(userDataDirectory: string): PackagedProfile
     || loopbackPorts(apiOrigin, identityOrigin) === undefined) {
     return { ok: false, kind: 'invalid' };
   }
-  return { ok: true, profile: Object.freeze({ mode: MODE, apiOrigin, identityOrigin,
-    ...(record.contentIntake === 'faq-v2' ? { contentIntake: 'faq-v2' as const } : {}),
-    ...(record.sopQuery === 'menokin-sop-query-v1' ? { sopQuery: 'menokin-sop-query-v1' as const } : {}),
-    ...(record.sopQuery === 'menokin-sop-unified-v12' ? { sopQuery: 'menokin-sop-unified-v12' as const, sopContractSet: SOP_RESOURCE_CONTRACT } : {}),
-    ...(record.sopCandidateContractSet === SOP_CANDIDATE_CONTRACT_SET_ID ? { sopCandidateContractSet: SOP_CANDIDATE_CONTRACT_SET_ID } : {}),
-    ...(record.sopQuery === 'menokin-sop-unified-v11' ? { sopQuery: 'menokin-sop-unified-v11' as const, sopContractSet: SOP_UNIFIED_CONTRACT } : {}) }) };
+  const sop = parseSopOptions(record.sopQuery, record.sopContractSet, record.sopCandidateContractSet,
+    record.contentIntake === 'faq-v2' ? 'synthetic-faq' : 'none');
+  if (!sop) return { ok: false, kind: 'invalid' };
+  return { ok: true, profile: Object.freeze({ mode: MODE, apiOrigin, identityOrigin, ...sop,
+    ...(record.contentIntake === 'faq-v2' ? { contentIntake: 'faq-v2' as const } : {}) }) };
 }
 
 /** Read and validate the packaged profile. Missing or invalid files fail closed. Explicit offline mode returns undefined (S0), it is not a missing file. */
@@ -299,14 +320,6 @@ export function developmentProductProfile(environment: NodeJS.ProcessEnv): Packa
   const apiOrigin = environment.CUSTOMER_AGENT_DESKTOP_API_ORIGIN;
   const identityOrigin = environment.CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN;
   const contentIntake = environment.CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE;
-  const sopQuery = environment.CUSTOMER_AGENT_DESKTOP_SOP_QUERY;
-  if (sopQuery !== undefined && (!['menokin-sop-query-v1', 'menokin-sop-unified-v11', 'menokin-sop-unified-v12'].includes(sopQuery) || contentIntake !== 'faq-v2')) throw new Error('SOP query requires explicit FAQ synthetic profile');
-  const sopContractSet = environment.CUSTOMER_AGENT_DESKTOP_SOP_CONTRACT_SET;
-  if (sopQuery === 'menokin-sop-unified-v12' ? sopContractSet !== SOP_RESOURCE_CONTRACT
-    : sopQuery === 'menokin-sop-unified-v11' ? sopContractSet !== SOP_UNIFIED_CONTRACT : sopContractSet !== undefined) throw new Error('SOP unified requires exact deployed contract set');
-  const sopCandidateContractSet = environment.CUSTOMER_AGENT_DESKTOP_SOP_CANDIDATE_CONTRACT_SET;
-  if (sopCandidateContractSet !== undefined && (sopQuery !== 'menokin-sop-unified-v12'
-    || sopCandidateContractSet !== SOP_CANDIDATE_CONTRACT_SET_ID)) throw new Error('SOP candidates require the exact W5 contract set and v12 profile');
   const loopbackApi = loopbackOrigin(apiOrigin);
   const loopbackIdentity = loopbackOrigin(identityOrigin);
   if (contentIntake !== undefined && (contentIntake !== 'faq-v2'
@@ -314,6 +327,11 @@ export function developmentProductProfile(environment: NodeJS.ProcessEnv): Packa
     || loopbackPorts(loopbackApi, loopbackIdentity) === undefined)) {
     throw new Error('FAQ intake requires explicit loopback synthetic origins');
   }
+  const sop = parseSopOptions(environment.CUSTOMER_AGENT_DESKTOP_SOP_QUERY,
+    environment.CUSTOMER_AGENT_DESKTOP_SOP_CONTRACT_SET, environment.CUSTOMER_AGENT_DESKTOP_SOP_CANDIDATE_CONTRACT_SET,
+    contentIntake === 'faq-v2' ? 'synthetic-faq'
+      : httpsOrigin(apiOrigin) && httpsOrigin(identityOrigin) ? 'remote-https' : 'none');
+  if (!sop) throw new Error('Invalid SOP query or contract set for the desktop profile');
   if (apiOrigin === undefined && identityOrigin === undefined) return undefined;
   const api = productOrigin(apiOrigin);
   const identity = productOrigin(identityOrigin);
@@ -324,10 +342,6 @@ export function developmentProductProfile(environment: NodeJS.ProcessEnv): Packa
     && loopbackPorts(loopbackApi, loopbackIdentity) === undefined) {
     throw new Error('Synthetic loopback development origins must use a non-production adjacent port pair');
   }
-  return Object.freeze({ mode: httpsOrigin(api) ? REMOTE_MODE : MODE, apiOrigin: api, identityOrigin: identity,
-    ...(contentIntake === 'faq-v2' ? { contentIntake: 'faq-v2' as const } : {}),
-    ...(sopQuery === 'menokin-sop-query-v1' ? { sopQuery: 'menokin-sop-query-v1' as const } : {}),
-    ...(sopQuery === 'menokin-sop-unified-v12' ? { sopQuery: 'menokin-sop-unified-v12' as const, sopContractSet: SOP_RESOURCE_CONTRACT } : {}),
-    ...(sopCandidateContractSet === SOP_CANDIDATE_CONTRACT_SET_ID ? { sopCandidateContractSet } : {}),
-    ...(sopQuery === 'menokin-sop-unified-v11' ? { sopQuery: 'menokin-sop-unified-v11' as const, sopContractSet: SOP_UNIFIED_CONTRACT } : {}) });
+  return Object.freeze({ mode: httpsOrigin(api) ? REMOTE_MODE : MODE, apiOrigin: api, identityOrigin: identity, ...sop,
+    ...(contentIntake === 'faq-v2' ? { contentIntake } : {}) });
 }

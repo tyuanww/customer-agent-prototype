@@ -9,7 +9,7 @@
 1. 冻结正式提交，确认标签、`VERSION` 和完整提交 SHA 一致。等同一次由 push 触发的完整 CI 成功，确认它提供 `windows-local-unsigned` 与 `mac-local-unsigned`。Mac job 使用现有未签名打包入口并核对包内构建 SHA。Windows job 核对安装器与主程序的 PE 属性和包内构建 SHA。
 2. 获得对应未签名包分发授权后，创建草稿 Release。在 GitHub Actions 运行 **Publish artifact to release**，输入该标签。工作流从标签 SHA 对应的同一 CI run 取包。
 3. 回读 Release，确认同平台各只有一个资产，文件名为 `customer-agent-<VERSION>-win-x64-UNSIGNED.exe` 和 `customer-agent-<VERSION>-mac-universal-UNSIGNED.dmg`。核对 GitHub 的 `sha256:` digest 与工作流记录一致。重跑会沿用已存在且摘要完全相同的附件。发现其他同平台附件时先核对保留哪一个，再使用现有受控发布权限处理。
-4. 将已验摘要的安装包和受管配置配套交付给部署员。先给 Windows 和 Mac 的目标用户下发并回读远端配置，再打开应用验收首装、升级和重开。官网下载仅提供安装包。受管配置由部署员经内部设备下发渠道交付。[Windows 受管首装](how-to-office-machine-product-remote.md#受管首装) · [macOS 受管首装](how-to-macos-packaged-product-remote.md#受管首装)
+4. 将已验摘要的安装包和受管配置配套交付给部署员。先给 Windows 和 Mac 的目标用户下发并回读远端配置，再打开应用验收首装、升级和重开。官网 macOS 下载按钮旁提示首次连接前需下发配置。官网下载提供安装包。受管配置由部署员经内部设备下发渠道交付。[Windows 受管首装](how-to-office-machine-product-remote.md#受管首装) · [macOS 受管首装](how-to-macos-packaged-product-remote.md#受管首装)
 5. 用 `node scripts/ops/production-smoke.mjs --expected-version "$(cat VERSION)"` 确认正式 API 已切换到标签对应的版本，再按批准发布 Release。**Download page** 工作流会再次核验该版本和线上就绪状态，通过后才更新官网。如果发布事件未触发工作流，用下一节的手动入口补发，再核对官网与同一 Release 的链接和 SHA-256。
 
 ## 补发官网下载页

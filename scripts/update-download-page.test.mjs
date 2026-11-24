@@ -174,6 +174,9 @@ test('renderIndex rewrites version, date, sizes, checksums and every URL', () =>
   assert.match(rendered, /下载 · 213\.5 MB/u);
   assert.match(rendered, /class="platform-meta">v0\.3\.25 · 87\.2 MB/u);
   assert.match(rendered, /class="platform-meta">v0\.3\.25 · 213\.5 MB/u);
+  assert.match(rendered, /mac-universal-UNSIGNED\.dmg" aria-describedby="mac-production-setup"/u);
+  assert.match(rendered, /id="mac-production-setup">首次连接正式环境前，请联系部署员下发连接配置。/u);
+  assert.ok(rendered.indexOf('id="mac-production-setup"') > rendered.indexOf('id="panel-mac"'));
   assert.ok(!rendered.includes('1.0 MB'), 'stale windows meta size is gone');
   assert.ok(!rendered.includes('2.0 MB'), 'stale mac meta size is gone');
 });

@@ -143,7 +143,7 @@ export type SessionNoticeSource = 'status' | 'login' | 'logout';
 export const SESSION_NOTICE_TEXT = {
   unsigned: '请先登录',
   loggedOut: '已退出，请先登录',
-  success: '登录成功，可以直接查询',
+  success: '登录成功',
   expired: '登录已失效，请重新登录',
   waiting: '请在登录页完成授权。如果没有点到授权，可以再次点击登录。',
 } as const;

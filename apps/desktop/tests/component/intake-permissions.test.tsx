@@ -218,10 +218,10 @@ it('creates an outsourced seat from an intent and does not keep the password on 
 });
 
 it('shows member headers before a scope is chosen and closing the dialogs does not save',async()=>{
- let view={signedIn:true,available:true,busy:false,validUntil:null,sources:[{selection:'scope-1',label:'合成范围'}],source:null as string|null,people:[],actions:[],grants:[],preview:null,pending:false,resultUnknown:false,notice:null};
+ let view:IntakePermissionView={signedIn:true,available:true,busy:false,validUntil:null,sources:[{selection:'scope-1',label:'合成范围'}],source:null,people:[],actions:[],grants:[],preview:null,pending:false,resultUnknown:false,notice:null};
  const commands:string[]=[];
  const intents:SeatAccountIntent[]=[];
- window.dashboardPermissions={current:async()=>({ok:true,view}),command:async c=>{commands.push(c.action);if(c.action==='source')view={...view,source:c.selection};return {ok:true,view};},onInvalidated:()=>()=>undefined};
+ window.dashboardPermissions={current:async()=>({ok:true,view}),command:async c=>{commands.push(c.action);if(c.action==='source')view={...view,source:c.selection,actions:['query']};return {ok:true,view};},onInvalidated:()=>()=>undefined};
  window.dashboardSeats={command:async intent=>{intents.push(intent);return intent.action==='list'?{ok:true,action:'list',seats:[]}:{ok:false,message:'未保存'};}};
  const user=userEvent.setup();
  render(<IntakePermissions canViewGrantSettings canManageAccounts active/>);

@@ -75,6 +75,7 @@ describe('verified product migration sources', () => {
       { position: 89, id: '0089_seat_display_projection' },
       { position: 90, id: '0090_owner_reviewed_sop_query_facts' },
       { position: 91, id: '0091_sop_entry_stop_batch' },
+      { position: 92, id: '0092_production_admin_query_policy' },
     ]);
   });
 });

@@ -19,7 +19,7 @@ export function parseFamilyReference(value: string, context: Pick<ParseContext, 
   return { familySourceId: parts[0]!, familyBusinessEntryId: parts[1]! };
 }
 function validTime(value: string): boolean {
-  const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:Z|([+-])(\d{2}):(\d{2}))$/u.exec(value);
+  const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(?:Z|([+-])(\d{2}):(\d{2}))$/u.exec(value);
   if (!parts || !Number.isFinite(Date.parse(value))) return false;
   const [, year, month, day, hour, minute, second, , offsetHour = '0', offsetMinute = '0'] = parts;
   // Date.parse normalizes impossible calendar days; compare the local date separately.

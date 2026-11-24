@@ -13,14 +13,14 @@ const DEFAULT_REASON = '运营主账号的根授权：由受控 bootstrap 写入
 
 export function parseArguments(argv) {
   const options = { dryRun: false, actions: ALL_ACTIONS, scopes: null, sources: null,
-    expiresDays: 30, reason: DEFAULT_REASON, principal: null };
+    expiresDays: 30, reason: DEFAULT_REASON, principal: null, repairPolicy: null, grantIds: null };
   const seen = new Set();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (seen.has(argument)) throw new Error(`duplicate option ${argument}`);
     seen.add(argument);
     if (argument === '--dry-run') { options.dryRun = true; continue; }
-    if (!['--principal', '--actions', '--scopes', '--sources', '--expires-days', '--reason'].includes(argument)) {
+    if (!['--principal', '--actions', '--scopes', '--sources', '--expires-days', '--reason', '--repair-query-policy', '--grant-ids'].includes(argument)) {
       throw new Error(`unknown argument ${argument}`);
     }
     const value = argv[++index];
@@ -28,10 +28,22 @@ export function parseArguments(argv) {
     if (argument === '--principal') options.principal = value;
     else if (argument === '--expires-days') options.expiresDays = Number(value);
     else if (argument === '--reason') options.reason = value.trim();
+    else if (argument === '--repair-query-policy') {
+      const versions = /^([1-9][0-9]{0,18}):([1-9][0-9]{0,18})$/.exec(value);
+      if (!versions || BigInt(versions[2]) !== BigInt(versions[1]) + 1n || BigInt(versions[2]) > 9_223_372_036_854_775_807n) {
+        throw new Error('--repair-query-policy requires consecutive old:current versions');
+      }
+      options.repairPolicy = { from: versions[1], to: versions[2] };
+    }
     else {
       const list = value.split(',').map(item => item.trim());
       if (list.some(item => !IDENTIFIER.test(item))) throw new Error(`invalid list ${argument}`);
-      options[argument.slice(2)] = [...new Set(list)].sort();
+      if (argument === '--grant-ids') {
+        if (new Set(list).size !== list.length) throw new Error('duplicate grant id');
+        options.grantIds = list.sort();
+      } else {
+        options[argument.slice(2)] = [...new Set(list)].sort();
+      }
     }
   }
   if (!options.principal || !IDENTIFIER.test(options.principal)) throw new Error('--principal must be a principal id');
@@ -42,6 +54,14 @@ export function parseArguments(argv) {
   if ([...options.reason].length < 1 || [...options.reason].length > 512) throw new Error('reason must contain 1 to 512 characters');
   if (options.sources && (!seen.has('--actions') || !seen.has('--scopes'))) {
     throw new Error('--sources requires explicit --actions and --scopes');
+  }
+  if (options.repairPolicy || options.grantIds) {
+    if (!options.repairPolicy || !options.grantIds || !options.sources || !options.scopes
+      || options.actions.length !== 1 || options.actions[0] !== 'query'
+      || !seen.has('--reason') || seen.has('--expires-days')
+      || options.grantIds.length !== options.sources.length) {
+      throw new Error('query policy repair requires exact grant IDs, scopes, sources, query action and a reason');
+    }
   }
   return options;
 }
@@ -95,6 +115,48 @@ async function planGrant(client, admin, item, at, effective) {
   return { ...item, decision: 'create', existingGrantId: null };
 }
 
+async function repairQueryPolicy(client, options, admin, stamp) {
+  const { from, to } = options.repairPolicy;
+  if (stamp.policy_version !== to) throw new Error('QUERY_POLICY_VERSION_CHANGED');
+  const home = [admin.tenant_id, admin.app_id];
+  if (!options.dryRun) {
+    await client.query(`SELECT grant_id FROM content_intake.grants WHERE grant_id=ANY($1::text[])
+      ORDER BY grant_id FOR UPDATE`, [options.grantIds]);
+  }
+  const { rows } = await client.query(`SELECT g.grant_id, g.source_id, g.policy_version
+    FROM content_intake.production_admin_query_roots($1, $2, clock_timestamp()) root
+    JOIN content_intake.grants g USING (grant_id)
+    WHERE g.grant_id=ANY($3::text[]) AND g.recipient_id=$4
+      AND (g.policy_version=$5 OR (g.policy_version=$6 AND EXISTS (
+        SELECT 1 FROM content_intake.grant_history h
+        WHERE h.grant_id=g.grant_id AND h.version=g.version-1 AND h.record->>'policy_version'=$5::text
+      )))`, [...home, options.grantIds, admin.principal_id, from, to]);
+  if (rows.length !== options.grantIds.length
+    || rows.map(row => row.source_id).sort().some((source, index) => source !== options.sources[index])) {
+    throw new Error('QUERY_POLICY_ROOTS_INELIGIBLE');
+  }
+  const pending = rows.filter(row => row.policy_version === from);
+  if (!options.dryRun && pending.length) {
+    const updated = await client.query(`UPDATE content_intake.grants g
+      SET policy_version=$5, version=g.version+1, last_change_reason=$6
+      FROM content_intake.production_admin_query_roots($1, $2, clock_timestamp()) root
+      WHERE g.grant_id=root.grant_id AND g.grant_id=ANY($3::text[]) AND g.policy_version=$4`,
+    [...home, pending.map(row => row.grant_id), from, to, options.reason]);
+    if (updated.rowCount !== pending.length) throw new Error('QUERY_POLICY_ROOTS_INELIGIBLE');
+  }
+  if (!options.dryRun) {
+    const available = await client.query(`SELECT DISTINCT source_id
+      FROM content_intake.authorization_sources($1, 'query', clock_timestamp())
+      WHERE source_id=ANY($2::text[])`, [admin.principal_id, options.sources]);
+    if (available.rowCount !== options.sources.length) throw new Error('QUERY_POLICY_POSTCONDITION_FAILED');
+  }
+  return {
+    status: options.dryRun ? 'DRY_RUN' : 'DONE',
+    counts: { selected: rows.length, wouldRestamp: pending.length, restamped: options.dryRun ? 0 : pending.length },
+    reason: pending.length === 0 ? 'ALREADY_CURRENT' : options.dryRun ? 'ELIGIBLE' : 'RESTAMPED',
+  };
+}
+
 /** Owns the complete transaction. Call on an idle database-owner connection. */
 export async function bootstrapIssuerAuthority(client, argv) {
   const options = parseArguments(argv);
@@ -135,6 +197,11 @@ export async function bootstrapIssuerAuthority(client, argv) {
     if (options.sources && (sources.length !== options.sources.length
       || scopes.some(scope => !sources.some(source => source.scope_id === scope)))) {
       throw new Error('every source must belong to a selected scope and every scope must be used');
+    }
+    if (options.repairPolicy) {
+      const result = await repairQueryPolicy(client, options, admin, stamp);
+      await client.query(options.dryRun ? 'ROLLBACK' : 'COMMIT');
+      return result;
     }
     let signer = null;
     if (options.sources) {
@@ -204,7 +271,8 @@ export async function bootstrapIssuerAuthority(client, argv) {
 
 async function main() {
   const argv = process.argv.slice(2);
-  parseArguments(argv);
+  const options = parseArguments(argv);
+  if (options.repairPolicy && !process.env.CUSTOMER_AGENT_STACK_ROOT) throw new Error('query policy repair requires an explicit stack profile');
   const root = process.env.CUSTOMER_AGENT_STACK_ROOT ?? '/srv/customer-agent/stack';
   const profile = JSON.parse(readFileSync(path.join(root, 'profile.json'), 'utf8'));
   if (typeof profile.databaseName !== 'string' || !IDENTIFIER.test(profile.databaseName)

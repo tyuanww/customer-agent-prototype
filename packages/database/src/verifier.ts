@@ -1207,6 +1207,7 @@ const READINESS_SUFFIX = [
   { length: 89, index: 88, id: '0089_seat_display_projection' },
   { length: 90, index: 89, id: '0090_owner_reviewed_sop_query_facts' },
   { length: 91, index: 90, id: '0091_sop_entry_stop_batch', sha256: '3ecb09121caed12f3b23d2ab8ee055b876638e1f4194d128296e25f250eec187' },
+  { length: 92, index: 91, id: '0092_production_admin_query_policy', sha256: '82f419cfa6f3c4ba81da44d15c7546ed7aaf030e0ba543a48d0dcdb949b80ab3' },
 ] as const;
 const READINESS_INVENTORY_BY_LENGTH: Partial<Record<number, {
   tables?: number;
@@ -1292,6 +1293,7 @@ const READINESS_INVENTORY_BY_LENGTH: Partial<Record<number, {
   89: { tables: 136, functions: 381, objectEntries: 4254, objectSha256: '4e8911be0a35b4a68c440a833a144d7e3ac7d06448fef6d5ef732f5eef918c47', functionEntries: 381, functionSha256: 'ae60884a8700636e26c608aca5ef36326ea67ec271d86f6dca3c1f55e56839b8', triggerEntries: 150, triggerSha256: '5f9474bf8d214fcf1d54b5bd9f5783af1b0a0b07acf403c53d290f1365b44435' },
   90: { tables: 137, functions: 382, objectEntries: 4277, objectSha256: '3fed11d7372192516aedaf6309ffae0e9fefd4ae838667fb0f53b900d6c9b011', functionEntries: 382, functionSha256: '9d2652192dd74fe6dd3212529b413208c19c4d453c76b9dcb6a5f59fe9b52a54', triggerEntries: 151, triggerSha256: '62f61ac4d0a99f8f1deda75dc4ac0649ee78e44d02bb01ceb63e251e3d7b1784' },
   91: { tables: 137, functions: 382, objectEntries: 4277, objectSha256: '3fed11d7372192516aedaf6309ffae0e9fefd4ae838667fb0f53b900d6c9b011', functionEntries: 382, functionSha256: '06dc787e6c33c527ddfac125dd7da6a21df7a5b9603b2ca2c9c16ebad9c870fe', triggerEntries: 151, triggerSha256: SOP_ENTRY_STOP_BATCH_TRIGGER_SHA256 },
+  92: { tables: 137, functions: 383, objectEntries: 4278, objectSha256: 'b65c6e3a4b358f78d24a6a7a1053cbb94a19abcf1b19f12578c50a7b0ade696f', functionEntries: 383, functionSha256: '4b3f6a5360be74d162876956b5dae8639f27b834ff0ee5edc9c6840f083be6aa', triggerEntries: 151, triggerSha256: SOP_ENTRY_STOP_BATCH_TRIGGER_SHA256 },
   88: { tables: 136, functions: 381, objectEntries: 4254, objectSha256: '4e8911be0a35b4a68c440a833a144d7e3ac7d06448fef6d5ef732f5eef918c47', functionEntries: 381, functionSha256: '6af5c95321f4b3f01617f86d5b254f36868429eac721168b41e42fa84fa85617', triggerEntries: 150, triggerSha256: '5f9474bf8d214fcf1d54b5bd9f5783af1b0a0b07acf403c53d290f1365b44435' },
 };
 const READINESS_ACL_BY_LENGTH: Partial<Record<number, { entries: number; sha256: string }>> = {
@@ -1355,6 +1357,7 @@ const READINESS_ACL_BY_LENGTH: Partial<Record<number, { entries: number; sha256:
   89: { entries: 696, sha256: 'b5dc769a700ba6d583242c9828344a8f1794a6c811c3c71146128c2fd86b8056' },
   90: { entries: 697, sha256: '7f65c20e4ffb652da1f688862538f743e9f6bc8090a8e5317ea9de814b140415' },
   91: { entries: 697, sha256: '7f65c20e4ffb652da1f688862538f743e9f6bc8090a8e5317ea9de814b140415' },
+  92: { entries: 698, sha256: '121cda19b9838907c5b04d9dce7d964fb68ed5bfc86673a6bfb9f4d782f5dafa' },
   88: { entries: 696, sha256: 'b5dc769a700ba6d583242c9828344a8f1794a6c811c3c71146128c2fd86b8056' },
 };
 
