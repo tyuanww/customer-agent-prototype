@@ -37,7 +37,7 @@ function managementView(): IntakeManagementView {
       canChoose: true, canSubmit: false, canRetry: false, canRefresh: false,
       canStop: false, canSaveReport: false, canOpen: false, canReset: false, notice: null,
     },
-    signedIn: true, displayName: '合成审核员', authorized: true, validUntil: '2099-01-01T00:00:00.000Z',
+    signedIn: true, displayName: '合成审核员', authorized: true, accessStatus: 'confirmed', validUntil: '2099-01-01T00:00:00.000Z',
     candidates: [
       { selection: 'row-open', scopeLabel: 'shop-a / 产品', candidate: candidate('source-a', 'awaiting-evidence') },
       { selection: 'row-publishing', scopeLabel: '品牌通用 / 售后', candidate: candidate('source-b', 'publishing') },

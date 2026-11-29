@@ -16,7 +16,7 @@ export type AccessProfile = 'mock' | 'product';
 export type RoutePolicy =
   | Readonly<{ kind: 'token' }>
   | Readonly<{ kind: 'session' }>
-  | Readonly<{ kind: 'requires'; anyOf: readonly AccessAction[] }>;
+  | Readonly<{ kind: 'requires'; anyOf: readonly AccessAction[]; reportNoGrant?: 'intake-scope' }>;
 
 export const ACCESS_PUBLIC_ROUTES = Object.freeze({
   mock: Object.freeze([
@@ -127,7 +127,7 @@ export const PROTECTED_ROUTE_POLICIES = createRoutePolicyRegistry([
   ['POST /v1/intake/entitlements', requires('query')],
   ['GET /v1/intake/shop-directory', requires('query')],
   ['GET /v1/intake/snapshot', requires('query')],
-  ['GET /v1/intake/authorization', requires(...intakeRead)],
+  ['GET /v1/intake/authorization', Object.freeze({ kind: 'requires', anyOf: intakeRead, reportNoGrant: 'intake-scope' })],
   ['GET /v1/intake/sources', requires(...intakeRead)],
   ['GET /v1/intake/policy', requires(...intakeRead)],
   // Resource-scoped query authority belongs to the continuation transaction.

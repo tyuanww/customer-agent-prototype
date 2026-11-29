@@ -7,6 +7,7 @@ import { isDefinitiveRollback } from '../shared/content-intake-recovery';
 import { joinDisplayParts } from '../shared/display-separator';
 import { ContentIntakeUpload } from './content-intake-upload';
 import { loadIntakeAccess, type IntakeAccess } from './content-intake-access';
+import { IntakeUsageError } from './content-intake-usage';
 import { ContentIntakeRollback } from './content-intake-rollback';
 import { ContentIntakeQuality } from './content-intake-quality';
 import { ProductHttpError, type ProductRequestHeaders } from './product-http';
@@ -49,7 +50,7 @@ export class ContentIntakeManagement {
   private readonly rollback = new ContentIntakeRollback();
   private readonly quality: ContentIntakeQuality;
   private readonly upload: ContentIntakeUpload;
-  private access: IntakeAccess | null = null;
+  private access: IntakeAccess | 'denied' | null = null;
   private rows: { selection: string; candidate: C['IntakeCandidate'] }[] = [];
   private cursor: string | null = null;
   private batchListFailure: BatchListFailure | null = null;
@@ -91,16 +92,21 @@ export class ContentIntakeManagement {
   /** A window re-reading after invalidation needs the failed read as well as the cleared projection. */
   lastBatchListFailure(): BatchListFailure | null { return this.batchListFailure; }
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
-  private invalidate() {
-    this.active?.abort(); this.access = null; this.rows = []; this.cursor = null; this.material = null; this.sourceConfirmation = null; this.materialTrail = [];
+  private clearAccess(access: 'denied' | null = null) {
+    this.access = access; this.rows = []; this.cursor = null; this.material = null; this.sourceConfirmation = null; this.materialTrail = [];
     this.quality.cancelRead(); this.review = null; this.rollback.invalidate();
     this.upload.invalidate(false);
     if (this.timer) clearTimeout(this.timer); this.timer = null;
+  }
+  private invalidate() {
+    this.active?.abort(); this.clearAccess();
     for (const listener of this.listeners) listener();
   }
   private validAccess() {
-    if (this.access && (Date.now() >= Date.parse(this.access.validUntil) || performance.now() >= this.deadline)) this.invalidate();
-    return this.access;
+    const access = this.access;
+    if (!access || access === 'denied') return null;
+    if (Date.now() < Date.parse(access.validUntil) && performance.now() < this.deadline) return access;
+    this.invalidate(); return null;
   }
   private can(action: C['IntakeAction'], sourceId?: string) {
     return this.validAccess()?.capabilities.some(c => (!sourceId || c.scope.sourceId === sourceId) && c.actions.includes(action)) ?? false;
@@ -142,10 +148,11 @@ export class ContentIntakeManagement {
     }
     return structuredClone({ rollback: this.rollback.view(access), signedIn: session.signedIn, displayName: session.signedIn ? session.displayName ?? '已登录' : '未登录',
       authorized, validUntil: access?.validUntil ?? null,
+      accessStatus: access ? 'confirmed' : this.access === 'denied' ? 'denied' : 'unknown',
       ...(session.signedIn && listFailure ? {
         batchListFailure: { stage: listFailure.stage, retryFirstBatchPage: listFailure.retryFirstBatchPage },
       } : {}),
-      candidates: this.rows.map(row => ({ ...row, scopeLabel: scopeLabel(this.access?.sources ?? [], row.candidate.sourceId) })),
+      candidates: this.rows.map(row => ({ ...row, scopeLabel: scopeLabel(access?.sources ?? [], row.candidate.sourceId) })),
       moreCandidates: this.cursor !== null,
       selected: canRead ? this.selected : null, material: canRead ? this.material : null,
       materialPage: canRead ? this.materialTrail.length : 0,
@@ -166,7 +173,8 @@ export class ContentIntakeManagement {
       .finally(() => { this.uploadObservation = null; });
     return this.uploadObservation;
   }
-  private async refreshAccess(signal: AbortSignal) {    const access = await loadIntakeAccess(this.session, signal);
+  private async refreshAccess(signal: AbortSignal) {
+    const access = await loadIntakeAccess(this.session, signal);
     if (signal.aborted) return reject('STALE');
     this.access = access; this.deadline = performance.now() + Math.max(0, Date.parse(access.validUntil) - Date.now());
     if (this.timer) clearTimeout(this.timer);
@@ -375,10 +383,15 @@ export class ContentIntakeManagement {
       assertActive(); return this.view();
     } catch (error) {
       if (c.action === 'list' && !controller.signal.aborted && this.epoch === epoch) {
+        if (batchReadStage === 'access' && error instanceof IntakeUsageError && error.code === 'NO_GRANT') {
+          this.batchListFailure = null;
+          this.clearAccess('denied'); this.clearSelection();
+          return this.view();
+        }
         this.batchListFailure = {
           code: error instanceof ProductHttpError ? error.code : 'UNAVAILABLE',
           stage: batchReadStage,
-          retryFirstBatchPage: c.next || batchReadStage === 'batches' || this.access !== null || this.batchListFailure?.retryFirstBatchPage === true,
+          retryFirstBatchPage: c.next || batchReadStage === 'batches' || (this.access !== null && this.access !== 'denied') || this.batchListFailure?.retryFirstBatchPage === true,
         };
       }
       // First validation refusal preserves correctable human work. All other

@@ -44,6 +44,7 @@ export type IntakeManagementView = {
   rollback: IntakeRollbackView;
   upload: IntakeUploadView;
   signedIn: boolean; displayName: string; authorized: boolean; validUntil: string | null;
+  accessStatus: 'unknown' | 'denied' | 'confirmed';
   batchListFailure?: IntakeBatchListFailure;
   candidates: { selection: string; scopeLabel: string; candidate: C['IntakeCandidate'] }[]; moreCandidates: boolean;
   selected: C['IntakeCandidate'] | null; material: C['IntakeCandidatePage'] | null;
