@@ -8,12 +8,15 @@ import pg from 'pg';
 const ALL_ACTIONS = Object.freeze([
   'query', 'content-manage', 'import', 'source-confirm', 'review', 'publish', 'candidate-cancel', 'rollback',
 ]);
+const FAQ_ROOT_ACTIONS = Object.freeze(['import', 'source-confirm', 'review', 'publish']);
+const FAQ_DOMAINS = Object.freeze(['presale', 'campaign', 'aftersale', 'product']);
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const DEFAULT_REASON = '运营主账号的根授权：由受控 bootstrap 写入，用于逐个授权他人。';
 
 export function parseArguments(argv) {
   const options = { dryRun: false, actions: ALL_ACTIONS, scopes: null, sources: null,
-    expiresDays: 30, reason: DEFAULT_REASON, principal: null, repairPolicy: null, renewQueryRoots: false, grantIds: null };
+    expiresDays: 30, reason: DEFAULT_REASON, principal: null, repairPolicy: null,
+    renewQueryRoots: false, renewFaqRoots: false, grantIds: null };
   const seen = new Set();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -21,6 +24,7 @@ export function parseArguments(argv) {
     seen.add(argument);
     if (argument === '--dry-run') { options.dryRun = true; continue; }
     if (argument === '--renew-query-roots') { options.renewQueryRoots = true; continue; }
+    if (argument === '--renew-faq-roots') { options.renewFaqRoots = true; continue; }
     if (!['--principal', '--actions', '--scopes', '--sources', '--expires-days', '--reason', '--repair-query-policy', '--grant-ids'].includes(argument)) {
       throw new Error(`unknown argument ${argument}`);
     }
@@ -56,7 +60,13 @@ export function parseArguments(argv) {
   if (options.sources && (!seen.has('--actions') || !seen.has('--scopes'))) {
     throw new Error('--sources requires explicit --actions and --scopes');
   }
-  if (options.repairPolicy || options.renewQueryRoots || options.grantIds) {
+  if (options.renewFaqRoots) {
+    if (options.repairPolicy || options.renewQueryRoots || !options.grantIds
+      || !['--actions', '--scopes', '--sources', '--expires-days', '--reason'].every(flag => seen.has(flag))
+      || options.actions.some(action => !FAQ_ROOT_ACTIONS.includes(action))) {
+      throw new Error('FAQ renewal requires exact grant IDs, scopes, FAQ sources and actions, explicit days and a reason');
+    }
+  } else if (options.repairPolicy || options.renewQueryRoots || options.grantIds) {
     if (Number(Boolean(options.repairPolicy)) + Number(options.renewQueryRoots) !== 1
       || !options.grantIds || !options.sources || !options.scopes
       || options.actions.length !== 1 || options.actions[0] !== 'query'
@@ -228,9 +238,137 @@ async function planQueryRenewals(client, options, admin, stamp, signer, sources)
   return plan;
 }
 
+function faqRootKey(scopeId, sourceId, action, kind) {
+  return [scopeId, sourceId, action, kind].join('/');
+}
+
+function canonicalFaqRoot(row, admin, signer) {
+  return row.issuer_id === (row.kind === 'business' ? signer : admin.principal_id)
+    && row.steward_id === admin.principal_id && row.revoked_at === null
+    && row.parent_grant_id === null && row.roster_job_id === null
+    && row.policy_version === null && row.store_set_version === null;
+}
+
+async function readFaqRoots(client, options, admin, at, ids) {
+  return (await client.query(`
+    WITH reading AS MATERIALIZED (SELECT coalesce($6::timestamptz, clock_timestamp()) AS at)
+    SELECT g.*, g.expires_at<=reading.at AS expired,
+      (g.starts_at<=reading.at AND reading.at<g.expires_at) AS live,
+      g.expires_at=g.starts_at+make_interval(days=>$8) AS approved_duration
+    FROM content_intake.grants g CROSS JOIN reading
+    WHERE g.recipient_id=$1 AND g.tenant_id=$2 AND g.app_id=$3 AND g.scope_id=ANY($4::text[])
+      AND g.action=ANY($5::text[]) AND g.kind IN ('allocation','business')
+      AND (g.source_id IS NULL OR g.source_id=ANY($9::text[]))
+      AND (g.grant_id=ANY($7::text[]) OR (g.revoked_at IS NULL AND g.expires_at>reading.at))
+    ORDER BY g.grant_id`, [admin.principal_id, admin.tenant_id, admin.app_id, options.scopes,
+    options.actions, at, ids, options.expiresDays, options.sources])).rows;
+}
+
+function planFaqReplacement(original, current, admin, signer, options, stamp) {
+  if (current && (!canonicalFaqRoot(current, admin, signer) || !current.live
+    || current.kind !== original.kind || current.scope_id !== original.scope_id
+    || current.source_id !== original.source_id || current.action !== original.action
+    || current.starts_at < original.expires_at || !current.approved_duration || current.reason !== options.reason)) {
+    throw new Error('FAQ_RENEWAL_CONFLICT');
+  }
+  return { kind: original.kind, action: original.action, scopeId: original.scope_id, sourceId: original.source_id,
+    previousGrantId: original.grant_id, decision: current ? 'keep' : 'create',
+    existingGrantId: current?.grant_id ?? null, startsAt: current?.starts_at ?? stamp.at,
+    expiresAt: current?.expires_at ?? stamp.expires_at };
+}
+
+async function planFaqRenewals(client, options, admin, stamp, signer, sources) {
+  // The older SOP alias shares the FAQ scope, template and rule, but has its own mapping marker.
+  if (sources.some(source => !FAQ_DOMAINS.includes(source.domain) || !['v2-preview', 'v2-active'].includes(source.mode)
+    || source.template_version !== 'faq-p1.1'
+    || source.rule_version !== 'intake-p1.1' || source.mapping_version === 'sop-not-imported')) {
+    throw new Error('FAQ_RENEWAL_SOURCE_INELIGIBLE');
+  }
+  // Each expired root has one successor. A later approval must name the latest expired root.
+  const successors = new Map(options.grantIds.map(id =>
+    [id, `grant_renew_faq_${createHash('sha256').update(id).digest('hex')}`]));
+  const rows = await readFaqRoots(client, options, admin, stamp.at, [...options.grantIds, ...successors.values()]);
+  const byId = new Map(rows.map(row => [row.grant_id, row]));
+  const originals = new Map();
+  for (const id of options.grantIds) {
+    const row = byId.get(id);
+    if (!row?.source_id || !row.expired || !canonicalFaqRoot(row, admin, signer)) {
+      throw new Error('FAQ_RENEWAL_ROOTS_INELIGIBLE');
+    }
+    const key = faqRootKey(row.scope_id, row.source_id, row.action, row.kind);
+    if (originals.has(key)) throw new Error('FAQ_RENEWAL_ROOTS_INELIGIBLE');
+    originals.set(key, row);
+  }
+  const replacement = original => {
+    const newGrantId = successors.get(original.grant_id);
+    return { ...planFaqReplacement(original, byId.get(newGrantId), admin, signer, options, stamp), newGrantId };
+  };
+
+  const plan = [];
+  for (const {scope_id: scopeId, source_id: sourceId} of sources) {
+    for (const action of options.actions) {
+      const original = kind => originals.get(faqRootKey(scopeId, sourceId, action, kind));
+      const matches = rows.filter(row => row.scope_id === scopeId && row.action === action
+        && (row.source_id === sourceId || row.source_id === null));
+      const businessRoot = original('business');
+      const allocationRoot = original('allocation');
+      if (!businessRoot) throw new Error('FAQ_RENEWAL_ROOTS_INELIGIBLE');
+      const business = replacement(businessRoot);
+      let allocation;
+      if (allocationRoot) {
+        allocation = replacement(allocationRoot);
+      } else {
+        const scopeRoots = matches.filter(row => row.kind === 'allocation' && row.source_id === null
+          && row.live && canonicalFaqRoot(row, admin, signer));
+        if (scopeRoots.length !== 1) throw new Error('FAQ_RENEWAL_ROOTS_INELIGIBLE');
+        const [scope] = scopeRoots;
+        allocation = { kind: 'allocation', action, scopeId, sourceId: null, coveredSourceId: sourceId,
+          previousGrantId: null, newGrantId: null, decision: 'keep', existingGrantId: scope.grant_id,
+          startsAt: scope.starts_at, expiresAt: scope.expires_at };
+      }
+      if (allocation.startsAt > business.startsAt || allocation.expiresAt < business.expiresAt) {
+        throw new Error('FAQ_RENEWAL_ALLOCATION_WINDOW_TOO_SHORT');
+      }
+      for (const item of [allocation, business]) {
+        if (matches.some(row => row.kind === item.kind && row.grant_id !== item.existingGrantId
+          && row.revoked_at === null && !row.expired && row.starts_at < business.expiresAt)) {
+          throw new Error('FAQ_RENEWAL_CONFLICT');
+        }
+        plan.push(item);
+      }
+    }
+  }
+  if (plan.filter(item => item.previousGrantId !== null).length !== originals.size) {
+    throw new Error('FAQ_RENEWAL_ROOTS_INELIGIBLE');
+  }
+  return plan;
+}
+
+async function assertFaqRenewal(client, options, admin, signer, plan) {
+  const ids = plan.map(item => item.existingGrantId ?? item.newGrantId);
+  const persisted = new Map((await readFaqRoots(client, options, admin, null, ids)).map(row => [row.grant_id, row]));
+  const effective = (await client.query(`
+    WITH reading AS MATERIALIZED (SELECT clock_timestamp() AS at)
+    SELECT requested.action, a.scope_id, a.source_id FROM reading
+    CROSS JOIN unnest($2::text[]) requested(action)
+    CROSS JOIN LATERAL content_intake.authorization_sources($1,requested.action,reading.at) a
+    WHERE a.source_id=ANY($3::text[])`, [admin.principal_id, options.actions, options.sources])).rows;
+  if (plan.some((item, index) => {
+    const row = persisted.get(ids[index]);
+    return !row?.live || !canonicalFaqRoot(row, admin, signer)
+      || row.kind !== item.kind || row.action !== item.action
+      || row.scope_id !== item.scopeId || row.source_id !== item.sourceId
+      || row.starts_at.getTime() !== item.startsAt.getTime() || row.expires_at.getTime() !== item.expiresAt.getTime()
+      || (item.previousGrantId !== null && (!row.approved_duration || row.reason !== options.reason))
+      || (item.kind === 'business' && effective.filter(a =>
+        a.action === item.action && a.scope_id === item.scopeId && a.source_id === item.sourceId).length !== 1);
+  })) throw new Error('FAQ_RENEWAL_POSTCONDITION_FAILED');
+}
+
 /** Owns the complete transaction. Call on an idle database-owner connection. */
 export async function bootstrapIssuerAuthority(client, argv) {
   const options = parseArguments(argv);
+  const renewal = options.renewQueryRoots || options.renewFaqRoots;
   await client.query(`BEGIN ISOLATION LEVEL READ COMMITTED${options.dryRun ? ' READ ONLY' : ''}`);
   try {
     const owner = await client.query(`SELECT current_user=pg_get_userbyid(datdba) AS allowed
@@ -244,6 +382,10 @@ export async function bootstrapIssuerAuthority(client, argv) {
       content_intake.role_rules, content_intake.policy_versions, content_intake.scopes,
       content_intake.sources, content_intake.source_mappings, content_intake.store_set_current,
       content_intake.store_set_members IN SHARE MODE`);
+    if (options.renewFaqRoots && !options.dryRun) {
+      // Keep direct grant writers from introducing an overlapping root between planning and commit.
+      await client.query('LOCK TABLE content_intake.grants IN SHARE ROW EXCLUSIVE MODE');
+    }
     const admin = await qualifiedAdmin(client, options.principal);
     const home = [admin.tenant_id, admin.app_id];
     const stamp = (await client.query(`SELECT pol.version AS policy_version, cur.version AS store_set_version,
@@ -261,9 +403,11 @@ export async function bootstrapIssuerAuthority(client, argv) {
       WHERE tenant_id=$1 AND app_id=$2 AND ($3::text[] IS NULL OR scope_id=ANY($3)) ORDER BY scope_id`,
     [...home, options.scopes])).rows.map(row => row.scope_id);
     if (!scopes.length || options.scopes?.some(scope => !scopes.includes(scope))) throw new Error('scope outside principal home');
-    const sources = options.sources ? (await client.query(`SELECT src.source_id,src.scope_id
+    const sources = options.sources ? (await client.query(`SELECT src.source_id,src.scope_id,
+      s.domain,src.mode,m.template_version,m.rule_version,m.mapping_version
       FROM content_intake.sources src JOIN content_intake.source_mappings m
         ON m.source_id=src.source_id AND m.version=src.current_mapping_version
+      JOIN content_intake.scopes s ON s.scope_id=src.scope_id
       WHERE src.source_id=ANY($1::text[]) AND src.scope_id=ANY($2::text[]) ORDER BY src.source_id`,
     [options.sources, scopes])).rows : [];
     if (options.sources && (sources.length !== options.sources.length
@@ -292,8 +436,10 @@ export async function bootstrapIssuerAuthority(client, argv) {
         if (!stamp.store_set_version || members.length !== options.sources.length) throw new Error('current nonexpired store membership required');
       }
     }
-    const plan = options.renewQueryRoots ? await planQueryRenewals(client, options, admin, stamp, signer, sources) : [];
-    for (const action of options.renewQueryRoots ? [] : options.actions) {
+    let plan = [];
+    if (options.renewQueryRoots) plan = await planQueryRenewals(client, options, admin, stamp, signer, sources);
+    if (options.renewFaqRoots) plan = await planFaqRenewals(client, options, admin, stamp, signer, sources);
+    for (const action of renewal ? [] : options.actions) {
       const effective = (await client.query(`SELECT * FROM content_intake.authorization_sources($1,$2,$3)`,
         [admin.principal_id, action, stamp.at])).rows;
       const targets = options.sources ? sources : scopes.map(scope_id => ({ scope_id, source_id: null }));
@@ -332,7 +478,8 @@ export async function bootstrapIssuerAuthority(client, argv) {
           throw new Error('QUERY_RENEWAL_POSTCONDITION_FAILED');
         }
       }
-      for (const action of options.renewQueryRoots ? [] : options.actions) {
+      if (options.renewFaqRoots) await assertFaqRenewal(client, options, admin, signer, plan);
+      for (const action of renewal ? [] : options.actions) {
         if (!options.sources) continue;
         const allowed = (await client.query(`SELECT a.source_id
           FROM content_intake.authorization_sources($1,$2,clock_timestamp()) a
@@ -344,9 +491,10 @@ export async function bootstrapIssuerAuthority(client, argv) {
       }
     }
     let expiresAt = stamp.expires_at;
-    if (options.renewQueryRoots) {
-      expiresAt = plan[0].expiresAt;
-      if (plan.some(item => item.expiresAt.getTime() !== expiresAt.getTime())) expiresAt = null;
+    if (renewal) {
+      const terms = options.renewFaqRoots ? plan.filter(item => item.previousGrantId !== null) : plan;
+      expiresAt = terms[0].expiresAt;
+      if (terms.some(item => item.expiresAt.getTime() !== expiresAt.getTime())) expiresAt = null;
     }
     await client.query(options.dryRun ? 'ROLLBACK' : 'COMMIT');
     return { status: options.dryRun ? 'DRY_RUN' : 'DONE', principal: admin.principal_id,
@@ -364,6 +512,9 @@ async function main() {
   const options = parseArguments(argv);
   if ((options.repairPolicy || options.renewQueryRoots) && !process.env.CUSTOMER_AGENT_STACK_ROOT) {
     throw new Error('query policy repair or renewal requires an explicit stack profile');
+  }
+  if (options.renewFaqRoots && !process.env.CUSTOMER_AGENT_STACK_ROOT) {
+    throw new Error('FAQ renewal requires an explicit stack profile');
   }
   const root = process.env.CUSTOMER_AGENT_STACK_ROOT ?? '/srv/customer-agent/stack';
   const profile = JSON.parse(readFileSync(path.join(root, 'profile.json'), 'utf8'));

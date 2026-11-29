@@ -821,6 +821,9 @@ export async function inspectObjectStore(profile, database) {
     if (!info.isDirectory() || info.isSymbolicLink()) fail('OBJECT_STORE_INVALID', 'Object store partition is invalid');
   }
 
+  // The store publishes an object before its receipt. List receipts first so
+  // a concurrent upload cannot add a receipt whose object was missed by the scan.
+  const receiptNames = readdirSync(receiptRoot).sort();
   const objectFiles = new Map();
   for (const name of readdirSync(objectRoot).sort()) {
     const file = path.join(objectRoot, name);
@@ -847,7 +850,7 @@ export async function inspectObjectStore(profile, database) {
 
   const receipts = [];
   const receiptObjectIds = new Set();
-  for (const name of readdirSync(receiptRoot).sort()) {
+  for (const name of receiptNames) {
     if (!name.endsWith('.json')) fail('OBJECT_STORE_INVALID', 'Receipt partition contains an unexpected entry');
     const importBatchId = name.slice(0, -5);
     requiredString(importBatchId, BATCH_ID, 'OBJECT_STORE_INVALID');
@@ -1369,15 +1372,22 @@ export function replicationConfiguration(copyRoot) {
   });
 }
 
-function createTar(archive, objectStore) {
+function createTar(archive, objectStore, objectMetadata) {
+  const archivePaths = [
+    'objects',
+    'batches',
+    ...objectMetadata.files.map((file) => file.path),
+    ...objectMetadata.receipts.map((receipt) => receipt.receiptPath),
+  ];
   run('tar', [
     '--format=ustar',
     '--create',
     '--file', archive,
     '--directory', objectStore,
-    'objects',
-    'batches',
-  ], { code: 'OBJECT_ARCHIVE_CREATE_FAILED' });
+    '--no-recursion',
+    '--null',
+    '--files-from', '-',
+  ], { code: 'OBJECT_ARCHIVE_CREATE_FAILED', input: `${archivePaths.join('\0')}\0` });
   inspectObjectArchive(archive);
 }
 
@@ -1531,7 +1541,7 @@ export async function createBackupSet(options = {}) {
       fail('DATABASE_ROLES_CHANGED_DURING_BACKUP', 'Database owner or role catalog changed during the dump');
     }
     const objectMetadata = await inspectObjectStore(stack, snapshotMetadata.database);
-    createTar(path.join(staging, OBJECTS_ARCHIVE_FILE), stack.objectStoreDirectory);
+    createTar(path.join(staging, OBJECTS_ARCHIVE_FILE), stack.objectStoreDirectory, objectMetadata);
     const artifacts = Object.freeze({
       databaseDump: await artifactSummary(staging, DATABASE_DUMP_FILE),
       roles: await artifactSummary(staging, ROLES_FILE),
