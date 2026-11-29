@@ -23,7 +23,15 @@ if (mode === 'distribution' && dirty) {
   throw new Error('distribution package requires a clean Git working tree; found dirty files');
 }
 const gitSha = dirty ? 'dirty' : head;
+const sopManifest = JSON.parse(readFileSync(path.join(repositoryRoot,
+  'packages/contracts/src/generated/sop-resource-disable/codegen-manifest.generated.json'), 'utf8'));
+const formalSopContractSet = sopManifest.contract_set_id;
+if (sopManifest.view !== 'sopResourceDisable' || typeof formalSopContractSet !== 'string'
+  || !formalSopContractSet.startsWith('cs-ai-c11-openapi-')) {
+  throw new Error('build identity requires the frozen SOP v12 contract set');
+}
 const destination = path.join(desktopRoot, 'build');
 mkdirSync(destination, { recursive: true });
-writeFileSync(path.join(destination, 'build-identity.json'), `${JSON.stringify({ productVersion, gitSha }, null, 2)}\n`);
+const identity = { productVersion, gitSha, formalSopContractSet };
+writeFileSync(path.join(destination, 'build-identity.json'), `${JSON.stringify(identity, null, 2)}\n`);
 console.log(`build identity ${productVersion} ${gitSha.slice(0, 7)}`);

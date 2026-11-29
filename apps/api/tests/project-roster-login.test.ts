@@ -328,10 +328,12 @@ describe('GET /v1/auth/job', () => {
     }
   });
 
-  // Value: protects=unknown permission when business reader absent; fails_when=mock profile invents denied without SQL; why_new=no intake pool in unit app; seam=none; no_claim=product session remote path
-  it('denies a known title when the permission read fails', async () => {
-    const readPermission = vi.fn().mockRejectedValue(new Error('db down'));
-    const app = await appWithPermission(readPermission);
+  it.each(['job permission', 'business actions'])('reports unavailable %s separately from a missing job or denied rights', async failingRead => {
+    const failed = vi.fn().mockRejectedValue(new Error('private database detail'));
+    const app = await appWithPermission(
+      failingRead === 'job permission' ? failed : vi.fn().mockResolvedValue({ title: '客服坐席', state: 'ready' }),
+      failingRead === 'business actions' ? failed : undefined,
+    );
     try {
       const login = await app.inject({
         method: 'POST',
@@ -339,29 +341,17 @@ describe('GET /v1/auth/job', () => {
         payload: { user_id: 'usr_ou_abcdef', role: 'agent' },
       });
       const token = login.json<{ token: string }>().token;
-      const unread = await app.inject({
-        method: 'GET',
-        url: '/v1/auth/job',
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(unread.statusCode).toBe(404);
-      expect(unread.json()).toEqual({ error: { code: 'NOT_FOUND', message: '职务未识别' } });
+      const readJob = () => app.inject({ url: '/v1/auth/job', headers: { authorization: `Bearer ${token}` } });
+      const before = await readJob();
+      expect(before.statusCode).toBe(503);
+      expect(before.json()).toEqual({ error: { code: 'OVERLOADED', message: '服务暂不可用' } });
 
       remember('客服坐席');
       bindSessionSubject(token, subjectHash(openId));
-      const denied = await app.inject({
-        method: 'GET',
-        url: '/v1/auth/job',
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(denied.statusCode).toBe(200);
-      expect(denied.json()).toEqual({
-        title: '客服坐席',
-        directory: [{ name: '客服坐席', enabled: true }],
-        permission_state: 'denied',
-        message: ROSTER_DENIAL_MESSAGE,
-        actions: NO_AUTHORIZATION_ACTIONS,
-      });
+      const after = await readJob();
+      expect(after.statusCode).toBe(503);
+      expect(after.headers['retry-after']).toBe('1');
+      expect(after.json()).toEqual(before.json());
     } finally {
       await app.close();
     }

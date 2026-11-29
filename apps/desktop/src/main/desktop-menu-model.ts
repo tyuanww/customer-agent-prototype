@@ -150,10 +150,12 @@ export type TrayIconLocation = {
   resourcesPath: string;
 };
 
+const TRAY_SOURCE_PATH = 'assets/fox-head-master.png';
+
 export function trayIconPath(location: TrayIconLocation): string {
   return location.isPackaged
     ? join(location.resourcesPath, 'fox-head.png')
-    : join(location.appPath, 'fox-head.png');
+    : join(location.appPath, TRAY_SOURCE_PATH);
 }
 
 export function trayIconCandidates(location: TrayIconLocation): readonly string[] {
@@ -167,7 +169,7 @@ export function trayIconCandidates(location: TrayIconLocation): readonly string[
   return Array.from(
     new Set([
       trayIconPath(location),
-      resolve(location.appPath, '../..', 'fox-head.png'),
+      resolve(location.appPath, '../..', TRAY_SOURCE_PATH),
     ]),
   );
 }

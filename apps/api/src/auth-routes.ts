@@ -7,6 +7,7 @@ import {
 } from './auth-service.js';
 import { requestActor } from './access/context.js';
 import {
+  sendOverloaded,
   sendUnauthorized,
   sendValidationError,
 } from './contract-http-errors.js';
@@ -64,26 +65,15 @@ export function registerAuthRoutes(
     if (user === null) return sendUnauthorized(reply);
     const token = bearerToken(request.headers.authorization);
     const snapshot = token ? jobForToken(token) : null;
-    let stored: StoredRosterPermission | null = null;
-    if (readPermission) {
-      try {
-        stored = await readPermission(user.user_id);
-      } catch {
-        request.log.warn('[api] roster permission read failed');
-        stored = snapshot ? { title: snapshot.title, state: 'denied' } : null;
-      }
+    try {
+      const stored = readPermission ? await readPermission(user.user_id) : null;
+      const actions = readActions ? await readActions(user) : NO_AUTHORIZATION_ACTIONS;
+      const job: RosterJobResponse | null = composeRosterJob(snapshot, stored, readPermission !== undefined, actions);
+      if (!job) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: '职务未识别' } });
+      return job;
+    } catch {
+      request.log.warn('[api] job and authorization projection unavailable');
+      return sendOverloaded(reply);
     }
-    // A failed read is not "this person has no permissions": presenting it that way hides an
-    // ACL or migration fault behind every button saying 没有权限. Log it and keep the response
-    // shape, the same way the roster permission read above is handled.
-    const actions = readActions
-      ? await readActions(user).catch(() => {
-        request.log.warn('[api] authorization actions read failed');
-        return NO_AUTHORIZATION_ACTIONS;
-      })
-      : NO_AUTHORIZATION_ACTIONS;
-    const job: RosterJobResponse | null = composeRosterJob(snapshot, stored, readPermission !== undefined, actions);
-    if (!job) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: '职务未识别' } });
-    return job;
   });
 }

@@ -5,7 +5,7 @@ import {
   type SopClipboardPayload,
 } from '../../src/shared/sop-pipeline.js';
 
-const PNG = readFileSync('fox-head.png');
+const PNG = readFileSync('assets/fox-head-master.png');
 
 async function run(): Promise<void> {
   await app.whenReady();

@@ -154,6 +154,14 @@ business grant 不允许自签。脚本复用同 tenant/app 已存在的规范 `
 
 策略版本变化返回 `QUERY_POLICY_VERSION_CHANGED`。任一原授权不再符合当前资格返回 `QUERY_POLICY_ROOTS_INELIGIBLE`，整批恢复停止。历史保留原授权条目和这次策略印记变更。发生错误时先核对事务是否已提交。遇到已提交但业务读回不符时，使用预先保留的恢复点按获批恢复流程处置。
 
+## 续期已到期的主账号查询授权
+
+取得按来源和期限批准的续期决定后，使用同一个受控入口。提供 `--renew-query-roots`、`--actions query`、`--principal`、`--scopes`、`--sources`、准确的历史 `--grant-ids`、批准中的 `--expires-days` 和 `--reason`。先用显式的隔离 profile 执行 `--dry-run`。核对 `plan` 的来源、原授权 ID 和拟写入条数。
+
+续期保留原记录，为仍在当前策略及门店集合中的已到期查询根新增同范围记录。新期限从执行时起算。已撤销的根、依赖父授权的记录和已有其他有效授权的同范围同来源均拒绝。新增授权要求来源有效期覆盖所求期限。
+
+逐条核对 `plan` 的 `startsAt` 和 `expiresAt`。对拟新增授权，预览显示拟写入时间，执行结果显示数据库保存的时间。相同参数重试仅在已有续期记录仍符合当前策略和门店集合时返回 `keep`，显示该续期记录的实际窗口。已生效的续期记录随策略更新后仍可读回。批次中存在不同截止时间时，顶层 `expiresAt` 为 `null`，以逐条回执为准。执行后用主账号从正式业务入口核对查询来源并完成实机查询。
+
 ## 登记私有口令
 
 口令属于 `CUSTOMER_AGENT_STACK_ROOT/password-accounts.json`，不进入 PostgreSQL、Git、环境变量、日志或终端回放。该文件权限为 `0600`，每个有效行只包含 `username`、`bindingId`、`salt` 和 `hash`。由受控账号初始化流程写入，不在文档或仓库中保存明文口令。

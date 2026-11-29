@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
-import { createCsvTemplate, CSV_TEMPLATE_VERSION } from '@customer-agent/content-intake';
+import { createCsvTemplate, CSV_TEMPLATE_VERSION, SOURCE_CONFIRMATION_HEADER, SOURCE_DECLARATION_V1 } from '@customer-agent/content-intake';
 import { createIntakeSyntheticCsv, createIntakeSyntheticHost, createIntakeSyntheticWorkbook,
   INTAKE_SYNTHETIC_FAQ, type IntakeSyntheticHost, type IntakeSyntheticDomain } from './support/intake-synthetic-host.js';
 
@@ -107,6 +107,7 @@ describe.skipIf(!enabled)('native CSV through restricted HTTP/PG15 producers and
     const domain = 'aftersale' as const;
     let readProvenance: (() => Promise<unknown>) | undefined;
     const h = await createIntakeSyntheticHost({ prepareCandidate: false, profile: 'purpose-runtime', domain, inputFormat: 'csv',
+      requireSourceDeclaration: true,
       async configureDatabase(client) {
         readProvenance = async () => (await client.query(`SELECT candidate_id, candidate_version::integer,
           candidate_digest, object_sha256, confirmed_by, confirmed_at, acquisition, version_kind, version_value
@@ -129,9 +130,16 @@ describe.skipIf(!enabled)('native CSV through restricted HTTP/PG15 producers and
     expect(material.materialHeader).toMatchObject({ sourceClaim: { versionKind: 'unknown', versionValue: null,
       acquisition: 'controlled-synthetic-export', fileSha256: hash(bytes) }, contributors: ['enabler'] });
     const post = (suffix: string, value: unknown, actor: 'enabler' | 'agent' = 'enabler') =>
-      h.requestAs(actor, `${url}/${suffix}`, { method: 'POST', headers, body: JSON.stringify(value) });
+      h.requestAs(actor, `${url}/${suffix}`, { method: 'POST',
+        headers: { ...headers, [SOURCE_CONFIRMATION_HEADER]: SOURCE_DECLARATION_V1 }, body: JSON.stringify(value) });
     const confirmation = { operationId: 'single-aftersale-confirm', key, expectedEvidenceVersion: 0, confirmedVersionKind: 'integer',
       confirmedVersionValue: '42', acquisition: 'feishu-export', objectSha256: hash(bytes), reason: '合成演练核对导出 revision 和文件指纹' };
+    const oldClient = await h.requestAs('enabler', `${url}/source-confirmation`, { method: 'POST', headers,
+      body: JSON.stringify({ ...confirmation, operationId: 'legacy-default-source', acquisition: material.materialHeader.sourceClaim.acquisition }),
+    });
+    expect(oldClient.status).toBe(409);
+    expect(parseContractSchema('IntakeError', await oldClient.json()).error.details.reason).toBe('UPGRADE_REQUIRED');
+    expect(await readProvenance()).toEqual([]);
     const wrongSha = await post('source-confirmation', { ...confirmation, operationId: 'wrong-aftersale-sha', objectSha256: 'f'.repeat(64) });
     expect(wrongSha.status).toBe(409);
     expect(parseContractSchema('IntakeError', await wrongSha.json()).error.details.reason).toBe('SOURCE_MISMATCH');
@@ -141,6 +149,9 @@ describe.skipIf(!enabled)('native CSV through restricted HTTP/PG15 producers and
     const confirmed = parseContractSchema('IntakeCandidate', await json(await post('source-confirmation', confirmation)));
     expect(confirmed).toMatchObject({ key, sourceEvidenceVersion: 1, state: 'awaiting-evidence', readinessReasons: ['QUALITY_NOT_PASSED'] });
     expect(await json(await post('source-confirmation', confirmation))).toEqual(confirmed);
+    const confirmedMaterial = await h.requestAs('enabler', `${url}/material?limit=100`);
+    expect(confirmedMaterial.headers.get(SOURCE_CONFIRMATION_HEADER)).toBe('1:feishu-export');
+    expect(parseContractSchema('IntakeCandidatePage', await json(confirmedMaterial))).toEqual(material);
     const reclassify = await post('source-confirmation', { ...confirmation, operationId: 'reclassify-aftersale', expectedEvidenceVersion: 1,
       acquisition: 'controlled-synthetic-export' });
     expect(reclassify.status).toBe(409);

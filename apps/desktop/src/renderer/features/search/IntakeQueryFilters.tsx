@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type Ref } from 'react';
-import type { IntakeQueryOption } from '@shared/content-intake-query';
+import type { IntakeQueryConditions, IntakeQueryOption, IntakeQuerySelection } from '@shared/content-intake-query';
 import type { useIntakeShops } from './use-intake-shops';
 
 type IntakeFilterState = ReturnType<typeof useIntakeShops>;
@@ -34,6 +34,27 @@ function Terms({ label, options, selected, selectedLabels, disabled, onChange, o
   </details>;
 }
 
+function conditionLabels(menu: IntakeQueryConditions) {
+  return {
+    products: menu.productIds.map(id => menu.products.find(option => option.id === id)?.label ?? id),
+    scenarios: menu.scenarioIds.map(id => menu.scenarios.find(option => option.id === id)?.label ?? id),
+  };
+}
+
+function ConditionControls({ menu, labels, prefix = '', disabled, onChange, onLayoutChange }: {
+  menu: IntakeQueryConditions; labels: ReturnType<typeof conditionLabels>; prefix?: string; disabled: boolean;
+  onChange: (selection: IntakeQuerySelection) => void; onLayoutChange: () => void;
+}) {
+  return <div className="intake-condition-controls">
+    <Terms onLayoutChange={onLayoutChange} label={`${prefix}商品`} options={menu.products} selected={menu.productIds}
+      selectedLabels={labels.products} disabled={disabled}
+      onChange={productIds => onChange({ productIds, scenarioIds: menu.scenarioIds })} />
+    <Terms onLayoutChange={onLayoutChange} label={`${prefix}场景`} options={menu.scenarios} selected={menu.scenarioIds}
+      selectedLabels={labels.scenarios} disabled={disabled}
+      onChange={scenarioIds => onChange({ productIds: menu.productIds, scenarioIds })} />
+  </div>;
+}
+
 function shopOptionLabel(id: string, names: Map<string, string>, repeats: Map<string, number>): string {
   const name = names.get(id);
   if (!name) return id;
@@ -47,15 +68,20 @@ export function describeIntakeQueryScope(state: IntakeFilterState) {
   for (const name of names.values()) repeats.set(name, (repeats.get(name) ?? 0) + 1);
   const shopLabels = new Map(state.shops.map(id => [id, shopOptionLabel(id, names, repeats)]));
   const shop = state.shopId ? shopLabels.get(state.shopId) ?? state.shopId : '';
-  const products = state.productIds.map(id => state.products.find(option => option.id === id)?.label ?? id);
-  const scenarios = state.scenarioIds.map(id => state.scenarios.find(option => option.id === id)?.label ?? id);
+  const faq = conditionLabels(state);
+  const sop = state.workflow?.filters ? conditionLabels(state.workflow.filters) : null;
+  const describe = (labels: ReturnType<typeof conditionLabels>, prefix = '') => [
+    labels.products.length ? `${prefix}商品 ${labels.products.join('、')}` : `${prefix}商品全部`,
+    labels.scenarios.length ? `${prefix}场景 ${labels.scenarios.join('、')}` : `${prefix}场景全部`,
+  ];
   const description = [
     shop || (state.busy ? '读取店铺中' : '未选店铺'),
-    products.length ? `商品 ${products.join('、')}` : '商品全部',
-    scenarios.length ? `场景 ${scenarios.join('、')}` : '场景全部',
+    ...(state.workflow?.faqAvailable === false ? [] : describe(faq, state.workflow ? 'FAQ ' : '')),
+    ...(sop ? describe(sop, 'SOP ') : []),
   ].join(' · ');
-  const context = shop ? { shop, filterCount: products.length + scenarios.length } : null;
-  return { shopLabels, usingShopIds: state.shops.some(id => !names.has(id)), context, description, products, scenarios };
+  const context = shop ? { shop, filterCount: faq.products.length + faq.scenarios.length
+    + (sop ? sop.products.length + sop.scenarios.length : 0) } : null;
+  return { shopLabels, usingShopIds: state.shops.some(id => !names.has(id)), context, description, faq, sop };
 }
 
 export function IntakeQueryFilters({ state, scope, signedIn, open, shopControlRef, showError, onLayoutChange }: {
@@ -80,15 +106,17 @@ export function IntakeQueryFilters({ state, scope, signedIn, open, shopControlRe
       </div>
       {scope.context ? <p className="intake-selected-shop">{scope.context.shop}</p> : null}
       {scope.usingShopIds ? <p role="status">当前显示店铺编号。</p> : null}
-      <div className="intake-condition-controls">
-        <Terms onLayoutChange={onLayoutChange} label="商品" options={state.products} selected={state.productIds}
-          selectedLabels={scope.products} disabled={disabled || !state.shopId}
-          onChange={productIds => { void state.selectConditions({ productIds, scenarioIds: state.scenarioIds }); }} />
-        <Terms onLayoutChange={onLayoutChange} label="场景" options={state.scenarios} selected={state.scenarioIds}
-          selectedLabels={scope.scenarios} disabled={disabled || !state.shopId}
-          onChange={scenarioIds => { void state.selectConditions({ productIds: state.productIds, scenarioIds }); }} />
-      </div>
-      <p role="status">未选条件时查询全部授权话术。请点击查询。</p>
+      {state.workflow?.faqAvailable === false ? (
+        state.shopId ? <p role="status">当前店铺暂无可用 FAQ 查询范围。</p> : null
+      ) : <ConditionControls menu={state} labels={scope.faq} prefix={state.workflow ? 'FAQ ' : ''}
+        disabled={disabled || !state.shopId} onLayoutChange={onLayoutChange}
+        onChange={selection => { void state.selectConditions(selection); }} />}
+      {state.workflow?.filters && scope.sop ? (
+        <ConditionControls menu={state.workflow.filters} labels={scope.sop} prefix="SOP "
+          disabled={disabled} onLayoutChange={onLayoutChange}
+          onChange={selection => { void state.selectConditions({ ...selection, purpose: 'sop' }); }} />
+      ) : state.workflow && state.shopId ? <p role="status">当前店铺暂无可用 SOP 查询范围。</p> : null}
+      {state.workflow?.faqAvailable !== false ? <p role="status">未选条件时查询全部授权话术。请点击查询。</p> : null}
       {error}
     </div> : error}
   </div>;

@@ -51,7 +51,7 @@ const isAttachmentStore = (store: ContentObjectStore & Partial<ContentAttachment
  * this direct profile never calls it and cannot enable approval writes. */
 export function createContentIntakeService(pool: IntakePool, store: ContentObjectStore & Partial<ContentAttachmentStore>,
   report: (diagnosticId: string, error: unknown) => void = () => undefined, _legacyApproval?: ApprovalAdapter,
-  options: { requireProductSession?: boolean; principalLabels?: IntakePrincipalLabels; terminalPool?: IntakePool } = {}) {
+  options: { requireProductSession?: boolean; principalLabels?: IntakePrincipalLabels; terminalPool?: IntakePool; requireSourceDeclaration?: boolean } = {}) {
   const run = createIntakeTransactions(pool, report, options);
   const runner = createParseRunner();
   const reportCapacityError = (error: unknown) => {
@@ -66,7 +66,7 @@ export function createContentIntakeService(pool: IntakePool, store: ContentObjec
   const grant = (v: unknown) => parseContractSchema('IntakeGrant', v);
   const candidate = (v: unknown) => parseContractSchema('IntakeCandidate', v);
   const job = (v: unknown) => parseContractSchema('IntakeParseJob', v);
-  const evidence = createIntakeEvidence(run);
+  const evidence = createIntakeEvidence(run, options.requireSourceDeclaration);
 
   async function executeGraphParse(actor: AuthenticatedUser, id: string, prepared: {
     job: import('./candidate.js').Job; source: import('./authority.js').Source;

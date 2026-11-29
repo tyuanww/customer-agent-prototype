@@ -162,6 +162,9 @@ async function verifyBuildIdentityInBackup(root, baseEnvironment) {
   mkdirSync(backupScripts, { recursive: true });
   cpSync(path.join(repositoryRoot, 'apps/desktop/scripts/write-build-identity.mjs'),
     path.join(desktopScripts, 'write-build-identity.mjs'));
+  const sopManifestPath = 'packages/contracts/src/generated/sop-resource-disable/codegen-manifest.generated.json';
+  mkdirSync(path.dirname(path.join(release, sopManifestPath)), { recursive: true });
+  cpSync(path.join(repositoryRoot, sopManifestPath), path.join(release, sopManifestPath));
   cpSync(path.join(testDirectory, 'backup-set.mjs'), path.join(backupScripts, 'backup-set.mjs'));
   cpSync(path.join(testDirectory, 'release-proof.mjs'), path.join(backupScripts, 'release-proof.mjs'));
   writeFileSync(path.join(release, 'VERSION'), '1.2.3\n');

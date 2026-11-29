@@ -52,7 +52,7 @@ export type IntakeManagementView = {
   materialPage: number;
   canReview: boolean; quality: QualityPage | null; hasDraft: boolean;
   canConfirmSource: boolean; canPublish: boolean; canRevise: boolean; canCancel: boolean;
-  requiresSourceAcquisition?: true;
+  sourceAcquisition?: { kind: 'declare' | 'unavailable' } | { kind: 'confirmed'; acquisition: IntakeSourceAcquisition };
   review: C['IntakeReview'] | null;
   /** Historical result only. The current candidate is always read separately. */
   workflowResult: { operationId: string; action: 'source-confirm' | 'review-request' | 'review-refresh' | 'publish' | 'cancel'; state: string; releaseId: string | null } | null;

@@ -62,7 +62,7 @@ import { createOverlayChromeWindow } from './overlay-chrome-window';
 import { loadRenderer } from './overlay-renderer-loader';
 import { lockRendererWindow } from './window-security';
 
-const SOP_QUERY_WINDOW_TITLE = 'SOP 合成流程';
+const SOP_QUERY_WINDOW_TITLE = 'SOP 流程';
 
 export type SopWindowControllerOptions = {
   preloadPath?: string;

@@ -24,7 +24,9 @@ test('native FAQ upload, revision and cancellation preserve the confirmed releas
     ? (options?: Parameters<typeof createIntakeSyntheticCsv>[0]) => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), createIntakeSyntheticCsv(options)])
     : createIntakeSyntheticWorkbook;
   const includeSopSource = format === 'xlsx';
-  const host = await createIntakeSyntheticHost({ prepareCandidate: false, profile, inputFormat: format, includeSopSource });
+  const host = await createIntakeSyntheticHost({
+    prepareCandidate: false, profile, inputFormat: format, includeSopSource, requireSourceDeclaration: true,
+  });
   const directory = mkdtempSync(path.join(tmpdir(), 'intake-real-stack-electron-'));
   const desktopRoot = fileURLToPath(new URL('../..', import.meta.url));
   const evidence = process.env.INTAKE_REAL_STACK_SCREENSHOT_DIR

@@ -1,4 +1,4 @@
-import foxHeadUrl from '../../../fox-head.png';
+import foxHeadUrl from '../../../assets/fox-head-master.png';
 import darkFoxHeadUrl from '../assets/dashboard-fox-headset-dark.png';
 
 type DashboardBrandFoxProps = {

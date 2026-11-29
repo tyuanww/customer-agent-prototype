@@ -1,3 +1,4 @@
+import { SOURCE_CONFIRMATION_HEADER } from '@customer-agent/content-intake';
 import { PRODUCT_ERRORS, type ProductErrorCode } from '../shared/product-session.ts';
 import { desktopFetch } from './desktop-fetch.ts';
 
@@ -36,10 +37,11 @@ export function productOrigin(value: string): string {
   if (!isPublicHostname(url.hostname)) throw new ProductHttpError('VALIDATION');
   return url.origin;
 }
-const EXTRA_HEADERS = ['x-client-id', 'x-snapshot-lease', 'if-none-match', 'x-intake-contract-set', 'x-sop-continuation', 'idempotency-key'] as const;
+const EXTRA_HEADERS = ['x-client-id', 'x-snapshot-lease', 'if-none-match', 'x-intake-contract-set', 'x-sop-continuation', 'idempotency-key', SOURCE_CONFIRMATION_HEADER] as const;
+export type ProductRequestHeaders = Partial<Record<(typeof EXTRA_HEADERS)[number], string>>;
 export type ProductHttpResult = {
   status: number; value: unknown;
-  etag?: string; leaseToken?: string; leaseExpiresAt?: string;
+  etag?: string; leaseToken?: string; leaseExpiresAt?: string; sourceConfirmation?: string;
 };
 export class ProductHttp {
   readonly origin: string;
@@ -50,7 +52,7 @@ export class ProductHttp {
   async request(path: string, options: {
     body?: unknown; form?: FormData; token?: string; signal?: AbortSignal; method?: string;
     timeoutMs?: number; maxResponseBytes?: number; responseType?: 'xlsx';
-    headers?: Partial<Record<(typeof EXTRA_HEADERS)[number], string>>;
+    headers?: ProductRequestHeaders;
   } = {}): Promise<ProductHttpResult> {
     if (!path.startsWith('/v1/') || path.includes('..') || path.includes('://') || path.includes('\\')) throw new ProductHttpError('VALIDATION');
     if (options.body !== undefined && options.form !== undefined) throw new ProductHttpError('VALIDATION');
@@ -78,7 +80,9 @@ export class ProductHttp {
           : options.form !== undefined ? { body: options.form }
           : {}),
       });
+      const sourceConfirmation = response.headers.get(SOURCE_CONFIRMATION_HEADER);
       const meta = {
+        ...(sourceConfirmation === null ? {} : { sourceConfirmation }),
         ...(response.headers.get('etag') ? { etag: response.headers.get('etag')! } : {}),
         ...(response.headers.get('x-snapshot-lease') ? { leaseToken: response.headers.get('x-snapshot-lease')! } : {}),
         ...(response.headers.get('x-snapshot-lease-expires') ? { leaseExpiresAt: response.headers.get('x-snapshot-lease-expires')! } : {}),
@@ -150,7 +154,7 @@ async function mapFailure(response: Response): Promise<{ code: ProductErrorCode;
   let mapped = codes[response.status] ?? 'UNAVAILABLE';
   let reason: string | undefined;
   try {
-    const parsed = JSON.parse(await readBounded(response)) as { code?: unknown; error?: { message?: unknown; details?: { reason?: unknown } } };
+    const parsed = JSON.parse(await readBounded(response)) as { code?: unknown; error?: { code?: unknown; message?: unknown; details?: { reason?: unknown } } };
     if (typeof parsed?.error?.details?.reason === 'string') reason = parsed.error.details.reason;
     if (response.status === 422 && parsed?.code === 'SOP_BLOCKED') reason = parsed.code;
     if (response.status === 409 && (parsed?.code === 'SOP_STALE' || parsed?.code === 'IDEMPOTENCY_CONFLICT'
@@ -161,6 +165,7 @@ async function mapFailure(response: Response): Promise<{ code: ProductErrorCode;
     if (parsed?.error?.message === '没有权限，请找人开通。' || parsed?.error?.message === '资料资格过期了，请稍后重试。') {
       reason = parsed.error.message;
     }
+    if (response.status === 404 && parsed?.error?.code === 'NOT_FOUND' && reason === undefined) reason = 'NOT_FOUND';
     if (reason === 'SOURCE_GATE_NOT_READY') mapped = 'SOURCE_GATE_NOT_READY';
   } catch { await response.body?.cancel().catch(() => undefined); }
   return reason === undefined ? { code: mapped } : { code: mapped, reason };

@@ -146,7 +146,7 @@
 
 ### 狐狸头
 
-- 资源：保留根目录用户原始 `logo-wordmark.png`。本仓原创确定性 master 是 `apps/desktop/assets/fox-head-master.png`（1254 RGBA raster canonical，由用户批准的透明构图确定性 scale/pad + 高置信内部 recolor 生产化；禁止 Bézier 临摹或把已否决 SVG 当 SSOT），由 `apps/desktop/scripts/generate-fox-head.mjs` 字节一致派生透明 `apps/desktop/fox-head.png`。角色 DNA：有机非对称旧帽子（左耳更高更窄且略外倾，右耳更低更宽，帽檐带轻微自然斜度）、宽紫帽檐遮眼、下半脸严格纯色 `#F9D6C5` / `RGB(249,214,197)`、唯一中央眼为小横向椭圆 `#A45C4A` / `RGB(164,92,74)`（上半略跨入帽檐、下半进入暖色脸）、眼底一条短细深紫竖线、客服耳麦。禁止镜像式对称头盔、白点眼、双侧短弧、卡通大眼、紫色 U 形舌、笑嘴、脸部阴影块。40px Dashboard 静态简化，18/20px Tray 不依赖眼细节。Float / Query / Tray 共享根 `apps/desktop/fox-head.png`；Dashboard 浅色复用该视觉，深色使用同几何的独立 `apps/desktop/src/renderer/assets/dashboard-fox-headset-dark.png` 只改耳麦颜色。耳罩与短麦杆在 64 / 40 / 18px 仍可辨识；不得用整图 CSS filter 把狐狸一起反色，也不得污染共享 Float / Query / Tray / Dock 资产。Tray 不得使用白底 Dock 图。
+- 资源：保留根目录用户原始 `logo-wordmark.png`。本仓原创确定性 master 是 `apps/desktop/assets/fox-head-master.png`（1254 RGBA raster canonical，由用户批准的透明构图确定性 scale/pad + 高置信内部 recolor 生产化；禁止 Bézier 临摹或把已否决 SVG 当 SSOT）。角色 DNA：有机非对称旧帽子（左耳更高更窄且略外倾，右耳更低更宽，帽檐带轻微自然斜度）、宽紫帽檐遮眼、下半脸严格纯色 `#F9D6C5` / `RGB(249,214,197)`、唯一中央眼为小横向椭圆 `#A45C4A` / `RGB(164,92,74)`（上半略跨入帽檐、下半进入暖色脸）、眼底一条短细深紫竖线、客服耳麦。禁止镜像式对称头盔、白点眼、双侧短弧、卡通大眼、紫色 U 形舌、笑嘴、脸部阴影块。40px Dashboard 静态简化，18/20px Tray 不依赖眼细节。Float / Query / Tray 共用透明 master，打包时 Tray 资产复制为 `resources/fox-head.png`；Dashboard 浅色复用该视觉，深色使用同几何的独立 `apps/desktop/src/renderer/assets/dashboard-fox-headset-dark.png` 只改耳麦颜色。耳罩与短麦杆在 64 / 40 / 18px 仍可辨识；不得用整图 CSS filter 把狐狸一起反色，也不得污染共享 Float / Query / Tray / Dock 资产。Tray 不得使用白底 Dock 图。
 - 可点击打开，可拖拽移动。
 - 拖到左右桌面边缘后自动收缩；收缩后保留可点击把手，不完全藏掉。
 - 贴边态悬停 / 键盘聚焦时，renderer 从等效 44px 半露裁切过渡到 80px 探头裁切，左右使用 420ms 镜像原创动效；离开后以 300ms 反向动效缩回。原生窗口 bounds 保持稳定，禁止逐帧 `setBounds`。
@@ -245,7 +245,7 @@ Dashboard 目录和 Query 各自拥有选择与资格；管理页不能改变 Qu
 
 ### 附件借鉴矩阵（clean-room，不是复制或兼容 Clawd）
 
-只读附件 `clawd-on-desk-0.15.0.zip` 的根源码是 AGPL-3.0，`assets/LICENSE` 明确 SVG/PNG/GIF/ICO All Rights Reserved。本 Demo 禁止复制、改色、转描、提取或提交其中任何资产 / path / 代码 / 图像，也不执行 ZIP 内脚本、hooks、postinstall 或 package。以下只借鉴抽象的“状态分层与动作节奏”，并用本仓已有紫色客服耳麦 `apps/desktop/fox-head.png` 做原创适配：
+只读附件 `clawd-on-desk-0.15.0.zip` 的根源码是 AGPL-3.0，`assets/LICENSE` 明确 SVG/PNG/GIF/ICO All Rights Reserved。本 Demo 禁止复制、改色、转描、提取或提交其中任何资产 / path / 代码 / 图像，也不执行 ZIP 内脚本、hooks、postinstall 或 package。以下只借鉴抽象的“状态分层与动作节奏”，并用本仓已有紫色客服耳麦 `apps/desktop/assets/fox-head-master.png` 做原创适配：
 
 | 类别 | 内容 |
 | --- | --- |

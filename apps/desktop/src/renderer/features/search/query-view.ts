@@ -182,10 +182,13 @@ export function sessionNoticeForResult(input: {
     return { kind: 'unsigned', text: SESSION_NOTICE_TEXT.unsigned };
   }
   if (value.signedIn) {
+    if (value.job?.status === 'unresolved' && value.job.reason === 'unavailable') {
+      return { kind: 'failed', text: `已登录。${value.job.label}` };
+    }
     if (source === 'login') {
       const permission = value.job?.status === 'resolved' ? value.job.permission : null;
       if (value.job?.status === 'resolved' && permission !== 'ready' && permission !== 'unknown') {
-        return { kind: 'failed', text: PERMISSION_DENIAL_MESSAGE };
+        return { kind: 'failed', text: value.job.notice ?? PERMISSION_DENIAL_MESSAGE };
       }
       return { kind: 'success', text: SESSION_NOTICE_TEXT.success };
     }

@@ -182,7 +182,8 @@ export async function loadIntakeVocabulary(session: IntakeUsageSession, access: 
   const allowed = new Set(access.capabilities.filter(c => c.actions.includes('query')).map(c => c.scope.sourceId));
   const sources = access.sources.filter(s => s.contentIntakeMode === 'v2-preview' && allowed.has(s.scope.sourceId));
   const brands = new Set(sources.filter(s => s.scope.shopId === shopId).map(s => s.scope.brandId));
-  const selected = sources.filter(s => brands.has(s.scope.brandId) && (s.scope.shopId === shopId || s.scope.shopId === null));
+  const selected = sources.filter(s => brands.has(s.scope.brandId) && (s.scope.shopId === shopId || s.scope.shopId === null)
+    && (view !== 'sop' || s.scope.domain === 'sop'));
   const terms = new Map<string, S['IntakeVocabulary']>();
   let bytes = 0;
   for (const src of selected) {

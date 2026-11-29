@@ -289,7 +289,13 @@ it('invalidates an ordinary SOP qualification as soon as Query starts changing c
   } finally { f.query.dispose(); }
 });
 
-it('discovers SOP products and scenarios through the exact v12 view before selecting them', async () => {
+it.each(['mixed', 'sop-only'])('keeps the SOP v12 selection separate from FAQ qualification for a %s shop', async profile => {
+  const wire = intakeQueryData();
+  wire.state.empty = profile === 'sop-only';
+  wire.vocabulary.push({ id: 'faq-product', kind: 'product', displayVersion: 1,
+    displayName: '合成 FAQ 商品', meaningDigest: 'a'.repeat(64), active: true,
+    scope: { tenantId: 'tenant', appId: 'app', brandId: 'brand', shopId: null, domain: 'product', sourceId: null } });
+  wire.entries[0].productRefs = [{ id: 'faq-product', displayVersion: 1 }];
   const validUntil = new Date(Date.now() + 60_000).toISOString();
   const scope = {
     tenantId: 'tenant', appId: 'app', brandId: 'brand', shopId: 'shop-a', domain: 'sop', sourceId: 'source-sop',
@@ -303,6 +309,7 @@ it('discovers SOP products and scenarios through the exact v12 view before selec
     view: () => ({ signedIn: true, sessionEpoch: 1 }),
     subscribe: () => () => {},
     request: vi.fn(async (_epoch, path, options) => {
+      if (!options.headers) return { value: wire.respond(path, options.body) };
       expect(options.headers).toEqual({ 'x-intake-contract-set': SOP_RESOURCE_CONTRACT });
       if (path.includes('/authorization?')) return { value: {
         factsVersion: 1, revocationGeneration: 0, policyVersion: 1, validUntil, nextCursor: null,
@@ -314,21 +321,50 @@ it('discovers SOP products and scenarios through the exact v12 view before selec
       } };
       if (path.includes('/vocabulary?')) return { value: {
         items: ['product', 'scenario'].map(kind => ({
-          id: kind, kind, displayVersion: 1, displayName: `合成${kind}`, meaningDigest: 'a'.repeat(64),
+          id: `sop-${kind}`, kind, displayVersion: 1, displayName: `合成 SOP ${kind}`, meaningDigest: 'a'.repeat(64),
           active: true, scope: { ...scope, shopId: null, sourceId: null },
         })), nextCursor: null,
       } };
+      if (path.endsWith('/entitlements') && options.body && typeof options.body === 'object'
+        && 'contextGeneration' in options.body) {
+        const expected = { shopId: 'shop-a', productIds: ['sop-product'], scenarioIds: ['sop-scenario'] };
+        expect(options.body).toMatchObject(expected);
+        return { value: { entitlementId: 'ent-sop', releaseId: 'rel_sop', validUntil, shopId: 'shop-a',
+          contextGeneration: options.body.contextGeneration, revocationGeneration: 0, scopes: [scope] } };
+      }
       throw new Error(`Unexpected discovery route ${path}`);
     }),
   };
-  const query = new ContentIntakeQuery(session, vi.fn(), true);
+  const copy = vi.fn();
+  const query = new ContentIntakeQuery(session, copy, true);
   try {
+    const mixed = profile === 'mixed';
     expect(await query.access('shop-a')).toMatchObject({
-      products: [{ id: 'product', label: '合成product' }], scenarios: [{ id: 'scenario', label: '合成scenario' }],
+      shopId: 'shop-a',
+      products: mixed ? [{ id: 'faq-product', label: '合成 FAQ 商品' }] : [], scenarios: [],
+      workflow: { faqAvailable: mixed, filters: {
+        products: [{ id: 'sop-product', label: '合成 SOP product' }],
+        scenarios: [{ id: 'sop-scenario', label: '合成 SOP scenario' }],
+      } },
     });
-    expect(query.selectConditions({ productIds: ['product'], scenarioIds: ['scenario'] })).toMatchObject({
-      shopId: 'shop-a', productIds: ['product'], scenarioIds: ['scenario'],
+    expect(() => query.selectConditions({ productIds: ['sop-product'], scenarioIds: [] })).toThrow('FORBIDDEN');
+    expect(() => query.selectConditions({ purpose: 'sop', productIds: ['faq-product'], scenarioIds: [] })).toThrow('FORBIDDEN');
+    if (mixed) query.selectConditions({ productIds: ['faq-product'], scenarioIds: [] });
+    const selection = { productIds: ['sop-product'], scenarioIds: ['sop-scenario'] };
+    expect(query.selectConditions({ purpose: 'sop', ...selection })).toMatchObject({
+      productIds: mixed ? ['faq-product'] : [], scenarioIds: [],
+      workflow: { filters: selection },
     });
-    expect(session.request).toHaveBeenCalledTimes(5);
+    expect((await query.qualifySop(new AbortController().signal)).selection).toEqual({ shopId: 'shop-a', ...selection });
+    if (mixed) {
+      const [row] = await query.search('洁面');
+      expect(row?.title).toBe('洁面用法 0');
+      expect(await query.copy(row!.key)).toEqual({ copied: true });
+      expect(copy).toHaveBeenCalledExactlyOnceWith(`shop-a ${wire.entries[0].answerText}`);
+    } else {
+      await expect(query.search('洁面')).rejects.toMatchObject({ code: 'NO_GRANT' });
+      expect(session.request).not.toHaveBeenCalledWith(1, '/v1/intake/entitlements', expect.not.objectContaining({ headers: expect.anything() }));
+      expect(copy).not.toHaveBeenCalled();
+    }
   } finally { query.dispose(); }
 });

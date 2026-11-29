@@ -1,6 +1,6 @@
 import { ipcMain, type WebContents } from 'electron';
 import { IPC_CHANNELS as C } from '../shared/ipc-channels';
-import { intakeQueryFailure, isIntakeSelection, isIntakeCopyRequest, isIntakeSearchRequest, isIntakeShopRequest, isIntakeSopCandidateRequest } from '../shared/content-intake-query';
+import { intakeQueryFailure, isIntakeQueryConditionRequest, isIntakeCopyRequest, isIntakeSearchRequest, isIntakeShopRequest, isIntakeSopCandidateRequest } from '../shared/content-intake-query';
 import type { OverlayRole } from '../shared/overlay-events';
 import { isTrustedMainFrameSender } from './sender-guard';
 import { ContentIntakeQuery } from './content-intake-query';
@@ -20,7 +20,7 @@ export function registerContentIntakeQueryIpc(session: IntakeUsageSession | null
     if (!isTrustedMainFrameSender(event, trusted(), devUrl()) || role(event.sender) !== 'query') return intakeQueryFailure('FORBIDDEN');
     const overlayHandoff = channel === C.INTAKE_QUERY_CANCEL && args.length === 1 && args[0] === 'overlay-handoff';
     const valid = channel === C.INTAKE_QUERY_SELECT ? args.length === 1 && isIntakeShopRequest(args[0])
-      : channel === C.INTAKE_QUERY_CONDITIONS ? args.length === 1 && isIntakeSelection(args[0])
+      : channel === C.INTAKE_QUERY_CONDITIONS ? args.length === 1 && isIntakeQueryConditionRequest(args[0])
       : channel === C.INTAKE_QUERY_SEARCH ? args.length === 1 && isIntakeSearchRequest(args[0])
         : channel === C.INTAKE_QUERY_OPEN_SOP_CANDIDATE ? args.length === 1 && isIntakeSopCandidateRequest(args[0])
           : channel === C.INTAKE_QUERY_COPY ? args.length === 1 && isIntakeCopyRequest(args[0]) : args.length === 0 || overlayHandoff;
@@ -49,7 +49,7 @@ export function registerContentIntakeQueryIpc(session: IntakeUsageSession | null
     try {
       if (channel === C.INTAKE_QUERY_ACCESS) return { ok: true, ...await query.access() };
       if (channel === C.INTAKE_QUERY_SELECT && isIntakeShopRequest(args[0])) return { ok: true, ...await query.access(args[0].shopId) };
-      if (channel === C.INTAKE_QUERY_CONDITIONS && isIntakeSelection(args[0])) return { ok: true, ...query.selectConditions(args[0]) };
+      if (channel === C.INTAKE_QUERY_CONDITIONS && isIntakeQueryConditionRequest(args[0])) return { ok: true, ...query.selectConditions(args[0]) };
       if (channel === C.INTAKE_QUERY_SEARCH && isIntakeSearchRequest(args[0])) return { ok: true, rows: await query.search(args[0].queryText, args[0].contextId) };
       if (channel === C.INTAKE_QUERY_COPY && isIntakeCopyRequest(args[0])) return { ok: true, ...await query.copy(args[0].key) };
       if (channel === C.INTAKE_QUERY_OPEN_SOP_CANDIDATE && isIntakeSopCandidateRequest(args[0])) return await query.openSopCandidate(args[0].key);

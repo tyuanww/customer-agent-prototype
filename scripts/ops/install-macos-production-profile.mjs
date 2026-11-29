@@ -24,12 +24,43 @@ function readProfile(file) {
     throw new Error('现有配置无法安全读取，请让部署员核对。');
   }
   const bytes = readFileSync(file, 'utf8');
-  return { bytes, value: JSON.parse(bytes) };
+  const value = JSON.parse(bytes);
+  if (value?.mode === profile.mode && typeof value.apiOrigin === 'string' && typeof value.identityOrigin === 'string') {
+    const connection = parseOptions(['--api-origin', value.apiOrigin, '--identity-origin', value.identityOrigin]);
+    if (connection.ok) {
+      return { bytes, value: { ...value, apiOrigin: connection.apiOrigin, identityOrigin: connection.identityOrigin } };
+    }
+  }
+  return { bytes, value };
 }
 
 function sameProfile(value, expected) {
   return value && typeof value === 'object' && Object.keys(value).length === Object.keys(expected).length
     && Object.entries(expected).every(([key, field]) => value[key] === field);
+}
+
+function verifySopApp(app) {
+  const contents = join(app, 'Contents');
+  const resources = join(contents, 'Resources');
+  const stamp = join(resources, 'build-identity.json');
+  try {
+    for (const directory of [app, contents, resources]) {
+      if (!lstatSync(directory).isDirectory()) throw new Error('invalid app bundle');
+    }
+    for (const file of [join(contents, 'Info.plist'), join(resources, 'app.asar')]) {
+      const stats = lstatSync(file);
+      if (!stats.isFile() || stats.size === 0) throw new Error('invalid app bundle');
+    }
+    const stampStats = lstatSync(stamp);
+    if (!stampStats.isFile() || stampStats.size === 0 || stampStats.size > 4096) throw new Error('invalid build identity');
+    const identity = JSON.parse(readFileSync(stamp, 'utf8'));
+    if (typeof sopContract === 'string' && sopContract.length > 0 && identity?.formalSopContractSet === sopContract
+      && typeof identity.productVersion === 'string' && /^\d+\.\d+\.\d+$/u.test(identity.productVersion)
+      && typeof identity.gitSha === 'string' && /^(?:[0-9a-f]{40}|dirty)$/u.test(identity.gitSha)) return;
+  } catch {
+    // Report unreadable, malformed and missing capability with the same upgrade instruction.
+  }
+  throw new Error('目标 .app 未声明匹配的正式 SOP v12 合同。请核对安装包并更新客户端后重试。');
 }
 
 function install(directory, enableSop) {
@@ -95,10 +126,13 @@ try {
   const args = process.argv.slice(2);
   const writeUnderLock = args[0] === '--write-under-lock';
   const [directory, ...options] = writeUnderLock ? args.slice(1) : args;
-  if (!directory || !isAbsolute(directory) || options.length > 1 || (options.length && options[0] !== '--enable-sop')) {
-    throw new Error('请提供应用配置目录的绝对路径，可选参数为 --enable-sop。');
+  const [enableSop, appFlag, app] = options;
+  if (!directory || !isAbsolute(directory) || (options.length !== 0
+    && (options.length !== 3 || enableSop !== '--enable-sop' || appFlag !== '--app' || !isAbsolute(app) || !app.endsWith('.app')))) {
+    throw new Error('请提供应用配置目录的绝对路径。开启正式 SOP 请加 --enable-sop --app <目标 .app 的绝对路径>。');
   }
-  if (writeUnderLock) console.log(install(directory, options[0] === '--enable-sop'));
+  if (app) verifySopApp(app);
+  if (writeUnderLock) console.log(install(directory, Boolean(app)));
   else installWithLock(directory, options);
 } catch (error) {
   console.error(error instanceof SyntaxError ? '现有配置无法安全读取，请让部署员核对。' : error.message);

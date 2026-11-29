@@ -39,6 +39,7 @@ async function loadGenerators() {
     APP_ICON_FOX_FILL: number;
     APP_ICON_MASTER_SIZE: number;
     APP_ICON_PLATE_SIZE: number;
+    FOX_HEAD_MASTER_RELATIVE_PATH: string;
     decodePng: (input: Buffer) => { width: number; height: number; pixels: Buffer };
     encodePngRgba: (pixels: Buffer, width: number, height: number) => Buffer;
     generateAppIconMaster: (options?: Record<string, string>) => string;
@@ -51,7 +52,6 @@ async function loadGenerators() {
     FOX_FACE_HEX: string;
     FOX_FACE_RGBA: number[];
     FOX_FACE_SAMPLE: { x: number; y: number };
-    FOX_HEAD_MASTER_RELATIVE_PATH: string;
     FOX_HEAD_MASTER_SIZE: number;
     analyzeFoxHeadRaster: (
       pixels: Buffer,
@@ -74,7 +74,6 @@ async function loadGenerators() {
     buildCanonicalMasterFromApproved: (sourcePath: string, destinationPath: string) => string;
     writeFoxHeadAssets: (options?: Record<string, unknown>) => {
       masterPath: string;
-      sharedPath: string;
       darkPath: string;
     };
   };
@@ -82,17 +81,20 @@ async function loadGenerators() {
 }
 
 describe('fox head brand assets', () => {
-  it('keeps a raster canonical master and does not ship the rejected SVG trace', async () => {
+  it('keeps one transparent raster source and copies it to the packaged Tray path', async () => {
     const { FOX_HEAD_MASTER_RELATIVE_PATH, FOX_FACE_HEX, FOX_EYE_HEX } = await loadGenerators();
     expect(FOX_HEAD_MASTER_RELATIVE_PATH).toBe('assets/fox-head-master.png');
     expect(existsSync(path.join(root, FOX_HEAD_MASTER_RELATIVE_PATH))).toBe(true);
+    expect(existsSync(path.join(root, 'fox-head.png'))).toBe(false);
     expect(existsSync(path.join(root, 'assets/fox-head-master.svg'))).toBe(false);
     expect(FOX_FACE_HEX).toBe('#F9D6C5');
     expect(FOX_EYE_HEX).toBe('#A45C4A');
     const generator = readFileSync(path.join(root, 'scripts/generate-fox-head.mjs'), 'utf8');
-    expect(generator).toContain('assets/fox-head-master.png');
-    expect(generator).not.toContain("FOX_HEAD_MASTER_RELATIVE_PATH = 'assets/fox-head-master.svg'");
     expect(generator).not.toMatch(/function buildFoxHeadOps|function foxHeadSvg|function rasterizeFoxHead/);
+    const { build } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+    expect(build.extraResources).toContainEqual({
+      from: FOX_HEAD_MASTER_RELATIVE_PATH, to: 'fox-head.png',
+    });
   });
 
   it('ships a transparent 1254 fox with exact face and unique central-eye interiors', async () => {
@@ -106,14 +108,9 @@ describe('fox head brand assets', () => {
       FOX_APPROVED_SEMANTIC_COUNTS,
       analyzeFoxHeadRaster,
     } = await loadGenerators();
-    const master = decodePng(readFileSync(path.join(root, 'assets/fox-head-master.png')));
-    const shared = decodePng(readFileSync(path.join(root, 'fox-head.png')));
+    const shared = decodePng(readFileSync(path.join(root, 'assets/fox-head-master.png')));
     expect(shared.width).toBe(FOX_HEAD_MASTER_SIZE);
     expect(shared.height).toBe(FOX_HEAD_MASTER_SIZE);
-    expect(master.width).toBe(FOX_HEAD_MASTER_SIZE);
-    expect(master.height).toBe(FOX_HEAD_MASTER_SIZE);
-    expect(sha256(readFileSync(path.join(root, 'assets/fox-head-master.png'))))
-      .toBe(sha256(readFileSync(path.join(root, 'fox-head.png'))));
     expect(rgbaAt(shared.pixels, shared.width, FOX_FACE_SAMPLE.x, FOX_FACE_SAMPLE.y)).toEqual(FOX_FACE_RGBA);
     expect(rgbaAt(shared.pixels, shared.width, FOX_EYE_SAMPLE.x, FOX_EYE_SAMPLE.y)).toEqual(FOX_EYE_RGBA);
 
@@ -147,7 +144,7 @@ describe('fox head brand assets', () => {
       FOX_EYE_SAMPLE,
       FOX_EYE_RGBA,
     } = await loadGenerators();
-    const shared = decodePng(readFileSync(path.join(root, 'fox-head.png')));
+    const shared = decodePng(readFileSync(path.join(root, 'assets/fox-head-master.png')));
     const dark = decodePng(readFileSync(path.join(root, 'src/renderer/assets/dashboard-fox-headset-dark.png')));
     expect(dark.width).toBe(shared.width);
     expect(dark.height).toBe(shared.height);
@@ -220,7 +217,6 @@ describe('fox head brand assets', () => {
       );
       const source = path.join(temporary, 'invalid-source.png');
       const canonical = path.join(temporary, 'canonical.png');
-      const shared = path.join(temporary, 'shared.png');
       const dark = path.join(temporary, 'dark.png');
       writeFileSync(source, invalidPng);
       writeFileSync(canonical, Buffer.from('canonical-sentinel'));
@@ -229,11 +225,9 @@ describe('fox head brand assets', () => {
       expect(readFileSync(canonical).toString()).toBe('canonical-sentinel');
 
       writeFileSync(canonical, invalidPng);
-      writeFileSync(shared, Buffer.from('shared-sentinel'));
       writeFileSync(dark, Buffer.from('dark-sentinel'));
-      expect(() => writeFoxHeadAssets({ root, master: canonical, shared, dark, icons: false }))
+      expect(() => writeFoxHeadAssets({ root, master: canonical, dark, icons: false }))
         .toThrow(/狐狸品牌资产合同失败/);
-      expect(readFileSync(shared).toString()).toBe('shared-sentinel');
       expect(readFileSync(dark).toString()).toBe('dark-sentinel');
 
       const approved = decodePng(readFileSync(path.join(root, 'assets/fox-head-master.png')));
@@ -268,9 +262,8 @@ describe('fox head brand assets', () => {
           canonical,
           encodePngRgba(recolored, FOX_HEAD_MASTER_SIZE, FOX_HEAD_MASTER_SIZE),
         );
-        expect(() => writeFoxHeadAssets({ root, master: canonical, shared, dark, icons: false }))
+        expect(() => writeFoxHeadAssets({ root, master: canonical, dark, icons: false }))
           .toThrow(driftCase.error);
-        expect(readFileSync(shared).toString()).toBe('shared-sentinel');
         expect(readFileSync(dark).toString()).toBe('dark-sentinel');
       }
     } finally {
@@ -284,7 +277,8 @@ describe('fox head brand assets', () => {
       writeFoxHeadAssets,
       decodePng,
     } = await loadGenerators();
-    const masterPixels = decodePng(readFileSync(path.join(root, 'assets/fox-head-master.png'))).pixels;
+    const masterBytes = readFileSync(path.join(root, 'assets/fox-head-master.png'));
+    const { pixels: masterPixels } = decodePng(masterBytes);
     expect(sha256(deriveDarkHeadsetPixels(masterPixels, 1254, 1254)))
       .toBe(sha256(deriveDarkHeadsetPixels(masterPixels, 1254, 1254)));
 
@@ -293,20 +287,17 @@ describe('fox head brand assets', () => {
     try {
       const writtenA = writeFoxHeadAssets({
         root,
-        shared: path.join(tempA, 'fox-head.png'),
         dark: path.join(tempA, 'dashboard-fox-headset-dark.png'),
         icons: false,
       });
       const writtenB = writeFoxHeadAssets({
         root,
-        shared: path.join(tempB, 'fox-head.png'),
         dark: path.join(tempB, 'dashboard-fox-headset-dark.png'),
         icons: false,
       });
-      expect(sha256(readFileSync(writtenA.sharedPath))).toBe(sha256(readFileSync(writtenB.sharedPath)));
       expect(sha256(readFileSync(writtenA.darkPath))).toBe(sha256(readFileSync(writtenB.darkPath)));
-      expect(sha256(readFileSync(writtenA.sharedPath)))
-        .toBe(sha256(readFileSync(path.join(root, 'assets/fox-head-master.png'))));
+      expect(readFileSync(writtenA.masterPath)).toEqual(masterBytes);
+      expect(readFileSync(writtenB.masterPath)).toEqual(masterBytes);
     } finally {
       rmSync(tempA, { recursive: true, force: true });
       rmSync(tempB, { recursive: true, force: true });
@@ -340,12 +331,10 @@ describe('fox head brand assets', () => {
       const regeneratedB = path.join(appIconTemp, 'app-icon-b.png');
       generateAppIconMaster({
         root,
-        source: path.join(root, 'fox-head.png'),
         destination: regeneratedA,
       });
       generateAppIconMaster({
         root,
-        source: path.join(root, 'fox-head.png'),
         destination: regeneratedB,
       });
 
@@ -365,7 +354,6 @@ describe('fox head brand assets', () => {
       writeFileSync(canonicalDestination, canonicalBytes);
       generateAppIconMaster({
         root,
-        source: path.join(root, 'fox-head.png'),
         destination: canonicalDestination,
       });
       expect(readFileSync(canonicalDestination)).toEqual(canonicalBytes);

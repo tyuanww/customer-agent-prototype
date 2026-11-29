@@ -372,6 +372,17 @@ describe('synthetic product identity bootstrap', () => {
       }).query).toEqual({ mode: 'unified' });
     });
 
+    it('uses the intake catalogue for production intake and rejects explicit legacy mode', () => {
+      const production = { ...intakeEnvironment, CUSTOMER_AGENT_PROFILE: 'production' };
+      expect(parseApiPrivateBootstrapConfig(production).query.mode).toBe('intake-compat');
+      expect(parseApiPrivateBootstrapConfig({ ...production, CUSTOMER_AGENT_QUERY_MODE: 'intake-compat' }).query.mode)
+        .toBe('intake-compat');
+      expect(() => parseApiPrivateBootstrapConfig({ ...production, CUSTOMER_AGENT_QUERY_MODE: 'unified' }))
+        .toThrow(expect.objectContaining({ issues: expect.arrayContaining([expect.objectContaining({
+          field: 'CUSTOMER_AGENT_QUERY_MODE', reason: 'invalid',
+        })]) }));
+    });
+
     it.each([undefined, 'unified', 'intake-compat'])('parses the complete intake group for mode %s', (mode) => {
       const config = parseApiPrivateBootstrapConfig({
         ...intakeEnvironment, CUSTOMER_AGENT_QUERY_MODE: mode,

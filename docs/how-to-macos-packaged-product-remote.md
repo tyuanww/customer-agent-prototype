@@ -57,7 +57,18 @@ node scripts/ops/install-macos-production-profile.mjs "$HOME/Library/Application
 3. 工具回读配置后，将 DMG 里的「客服话术浮窗」拖到「应用程序」。打开查询窗并选择「飞书」。正式工作台标题应显示「杭州」。[升级未签名安装包](how-to-upgrade-unsigned.md)
 4. 空目录会直接写入正式配置。旧离线配置会先留存备份。已有杭州正式配置可直接复用。其他正式地址、合成本机配置或无法读取的现有文件由部署员核对，工具保留原文件。
 5. 验收时分别记录空目录、离线升级和已有正式配置升级的入口、版本、运行环境和登录结果。
-6. 通过正式 SOP 来源、发布和坐席资格验收后，部署员可在命令末尾加 `--enable-sop`。它写入该客户端支持的 SOP 合同版本，原有正式配置留有备份。正式来源或使用资格缺失时，客户端仍由服务端拒绝。
+
+### 开启正式 SOP
+
+通过正式 SOP 来源、发布和坐席资格验收后，退出应用。部署员提供即将使用的 `.app` 的绝对路径，再执行：
+
+```sh
+node scripts/ops/install-macos-production-profile.mjs \
+  "$HOME/Library/Application Support/客服话术浮窗 Demo" \
+  --enable-sop --app "/Applications/客服话术浮窗.app"
+```
+
+工具从目标 `.app` 内的 `Contents/Resources/build-identity.json` 读出构建声明，并要求其中的正式 SOP 合同精确匹配冻结的 v12 合同。旧包或缺少匹配声明的包会在写配置前被拒绝。升级已有杭州正式配置时，工具将原文件保存在 `synthetic-stack.before-sop.json`。正式来源与坐席使用资格由服务端核验。
 
 ## 勾选
 

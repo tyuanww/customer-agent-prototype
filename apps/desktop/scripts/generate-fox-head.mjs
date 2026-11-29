@@ -7,6 +7,7 @@ import {
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  FOX_HEAD_MASTER_RELATIVE_PATH,
   decodePng,
   encodePngRgba,
   generateAppIcons,
@@ -14,8 +15,6 @@ import {
 } from './generate-app-icons.mjs';
 
 export const FOX_HEAD_MASTER_SIZE = 1254;
-export const FOX_HEAD_MASTER_RELATIVE_PATH = 'assets/fox-head-master.png';
-export const FOX_HEAD_SHARED_RELATIVE_PATH = 'fox-head.png';
 export const FOX_HEAD_DARK_RELATIVE_PATH = 'src/renderer/assets/dashboard-fox-headset-dark.png';
 
 export const FOX_FACE_RGBA = [249, 214, 197, 255];
@@ -482,33 +481,29 @@ export function buildCanonicalMasterFromApproved(sourcePath, destinationPath) {
 export function writeFoxHeadAssets(options = {}) {
   const projectRoot = options.root ?? root;
   const masterPath = options.master ?? join(projectRoot, FOX_HEAD_MASTER_RELATIVE_PATH);
-  const sharedPath = options.shared ?? join(projectRoot, FOX_HEAD_SHARED_RELATIVE_PATH);
   const darkPath = options.dark ?? join(projectRoot, FOX_HEAD_DARK_RELATIVE_PATH);
   if (!existsSync(masterPath)) {
     throw new Error(`缺少 raster canonical master：${masterPath}`);
   }
-  const masterBytes = readFileSync(masterPath);
-  const decoded = decodePng(masterBytes);
+  const decoded = decodePng(readFileSync(masterPath));
   if (decoded.width !== FOX_HEAD_MASTER_SIZE || decoded.height !== FOX_HEAD_MASTER_SIZE) {
     throw new Error(`master 必须是 ${FOX_HEAD_MASTER_SIZE} 正方形 RGBA`);
   }
   assertFoxHeadRasterContract(decoded.pixels, decoded.width, decoded.height);
-  mkdirSync(dirname(sharedPath), { recursive: true });
   mkdirSync(dirname(darkPath), { recursive: true });
-  writeFileSync(sharedPath, masterBytes);
   const darkPixels = deriveDarkHeadsetPixels(decoded.pixels, decoded.width, decoded.height);
   writeFileSync(darkPath, encodePngRgba(darkPixels, decoded.width, decoded.height));
   if (options.icons !== false) {
-    generateAppIcons({ root: projectRoot, source: sharedPath });
+    generateAppIcons({ root: projectRoot, source: masterPath });
   }
-  return { masterPath, sharedPath, darkPath };
+  return { masterPath, darkPath };
 }
 
 export function writeApprovedFoxQa(options = {}) {
   const projectRoot = options.root ?? root;
   const directory = options.dir ?? join(projectRoot, 'evidence/qa/2026-08-17-approved-fox');
   mkdirSync(directory, { recursive: true });
-  const shared = decodePng(readFileSync(join(projectRoot, FOX_HEAD_SHARED_RELATIVE_PATH)));
+  const shared = decodePng(readFileSync(join(projectRoot, FOX_HEAD_MASTER_RELATIVE_PATH)));
   const dark = decodePng(readFileSync(join(projectRoot, FOX_HEAD_DARK_RELATIVE_PATH)));
   const dock = decodePng(readFileSync(join(projectRoot, 'assets/app-icon.png')));
   const writeSized = (name, source, sourceWidth, sourceHeight, size) => {
@@ -546,5 +541,5 @@ if (invokedDirectly) {
   if (process.argv.includes('--qa')) {
     writeApprovedFoxQa({ root });
   }
-  console.log(`已从 raster canonical 派生共享 PNG / Dashboard 深色耳麦：${written.sharedPath}`);
+  console.log(`已从 raster canonical 派生 Dashboard 深色耳麦：${written.darkPath}`);
 }

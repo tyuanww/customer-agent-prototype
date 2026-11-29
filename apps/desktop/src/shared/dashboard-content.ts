@@ -219,6 +219,7 @@ export function contentPublishGate(input: ContentPublishGateInput): ContentPubli
   }
   const job = input.job ?? null;
   if (job?.status !== 'resolved') {
+    if (job?.reason === 'unavailable') return { allowed: false, code: 'UNAVAILABLE', message: job.label };
     return { allowed: false, code: 'FORBIDDEN', message: UNRESOLVED_JOB_LABEL };
   }
   if (job.rights.publish !== true) {

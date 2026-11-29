@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { queryHandoffGeometry } from '../../src/shared/fox-motion';
 import { IDENTITY_FOX_VISUAL_TRANSFORM } from '../../src/shared/overlay-events';
-import { PERMISSION_DENIAL_MESSAGE, PRODUCT_ERRORS } from '../../src/shared/product-session';
+import { observeSessionJob, PERMISSION_DENIAL_MESSAGE, PRODUCT_ERRORS } from '../../src/shared/product-session';
 import {
   COPY_FEEDBACK_MS,
   FORBIDDEN_INACCURACY_STATUS_PHRASES,
@@ -171,6 +171,13 @@ describe('session notice projection', () => {
       wasSignedIn: false,
       previous: null,
     })).toEqual({ kind: 'failed', text: PERMISSION_DENIAL_MESSAGE });
+  });
+
+  it('keeps login distinct from a temporary job read failure', () => {
+    expect(sessionNoticeForResult({
+      value: { ...signedIn, job: observeSessionJob(null, 'unavailable') },
+      source: 'status', wasSignedIn: true, previous: null,
+    })).toEqual({ kind: 'failed', text: '已登录。暂时无法读取职务，请稍后重试。' });
   });
 
   it('shows success only for an explicit login, not for later status polls', () => {

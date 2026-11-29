@@ -8,14 +8,24 @@ export type IntakeQueryRow = {
 };
 export type IntakeQuerySelection = { productIds: string[]; scenarioIds: string[] };
 export type IntakeQueryOption = { id: string; label: string };
-export type IntakeQueryContext = IntakeQuerySelection & { shops: string[]; shopNames: IntakeQueryOption[]; shopNamesValidUntil: string | null; shopId: string | null;
-  products: IntakeQueryOption[]; scenarios: IntakeQueryOption[]; validUntil: string | null };
+export type IntakeQueryConditions = IntakeQuerySelection & { products: IntakeQueryOption[]; scenarios: IntakeQueryOption[] };
+export type IntakeQueryContext = IntakeQueryConditions & { shops: string[]; shopNames: IntakeQueryOption[]; shopNamesValidUntil: string | null; shopId: string | null;
+  validUntil: string | null };
+export type IntakeQueryView = IntakeQueryContext & {
+  /** Present when SOP v12 uses a separate selection. A null menu cannot be used. */
+  workflow?: { faqAvailable: boolean; filters: IntakeQueryConditions | null };
+};
+export type IntakeQueryConditionRequest = IntakeQuerySelection | (IntakeQuerySelection & { purpose: 'sop' });
 export const emptyIntakeQueryContext = (): IntakeQueryContext => ({ shops: [], shopNames: [], shopNamesValidUntil: null, shopId: null,
   products: [], scenarios: [], productIds: [], scenarioIds: [], validUntil: null });
 const ids = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 100
   && v.every(id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)) && new Set(v).size === v.length;
 export function isIntakeSelection(value: unknown): value is IntakeQuerySelection {
   return exactKeys(value, ['productIds', 'scenarioIds']) && ids(value.productIds) && ids(value.scenarioIds);
+}
+export function isIntakeQueryConditionRequest(value: unknown): value is IntakeQueryConditionRequest {
+  return isIntakeSelection(value) || (exactKeys(value, ['productIds', 'scenarioIds', 'purpose'])
+    && value.purpose === 'sop' && ids(value.productIds) && ids(value.scenarioIds));
 }
 function options(value: unknown): value is IntakeQueryOption[] {
   return Array.isArray(value) && value.length <= 5000 && new Set(value.map(v => v?.id)).size === value.length
@@ -87,16 +97,27 @@ export function isIntakeSopCandidateRequest(value: unknown): value is { key: str
 export function isIntakeCopyRequest(value: unknown): value is { key: string } {
   return exactKeys(value, ['key']) && isIntakeText(value.key);
 }
-export function isIntakeContextResult(value: unknown): value is IntakeQueryResult<IntakeQueryContext> {
-  return isIntakeFailure(value) || (exactKeys(value, ['ok', 'shops', 'shopNames', 'shopNamesValidUntil', 'shopId', 'products', 'scenarios', 'productIds', 'scenarioIds', 'validUntil']) && value.ok === true
+function validConditions(value: Record<string, unknown>): boolean {
+  const { products, scenarios, productIds, scenarioIds } = value;
+  return options(products) && options(scenarios) && ids(productIds) && ids(scenarioIds)
+    && productIds.every(id => products.some(option => option.id === id))
+    && scenarioIds.every(id => scenarios.some(option => option.id === id));
+}
+function validWorkflow(value: unknown): boolean {
+  return exactKeys(value, ['faqAvailable', 'filters']) && typeof value.faqAvailable === 'boolean'
+    && (value.filters === null || (exactKeys(value.filters, ['products', 'scenarios', 'productIds', 'scenarioIds'])
+      && validConditions(value.filters)));
+}
+export function isIntakeContextResult(value: unknown): value is IntakeQueryResult<IntakeQueryView> {
+  const keys = ['ok', 'shops', 'shopNames', 'shopNamesValidUntil', 'shopId', 'products', 'scenarios', 'productIds', 'scenarioIds', 'validUntil'];
+  return isIntakeFailure(value) || ((exactKeys(value, keys)
+    || (exactKeys(value, [...keys, 'workflow']) && validWorkflow(value.workflow))) && value.ok === true
     && Array.isArray(value.shops) && value.shops.length <= 5000 && value.shops.every(s => isIntakeText(s))
     && new Set(value.shops).size === value.shops.length
     && options(value.shopNames) && value.shopNames.every(n => (value.shops as string[]).includes(n.id) && n.label===n.label.trim() && [...n.label].every(char => { const cp=char.codePointAt(0)!;return cp>31 && cp!==127 && cp!==0x2028 && cp!==0x2029; }))
     && (value.shopNamesValidUntil === null ? value.shopNames.length === 0
       : typeof value.shopNamesValidUntil === 'string' && Number.isFinite(Date.parse(value.shopNamesValidUntil)) && value.shopNames.length === value.shops.length)
-    && options(value.products) && options(value.scenarios) && ids(value.productIds) && ids(value.scenarioIds)
-    && value.productIds.every(id => (value.products as IntakeQueryOption[]).some((v: IntakeQueryOption) => v.id === id))
-    && value.scenarioIds.every(id => (value.scenarios as IntakeQueryOption[]).some((v: IntakeQueryOption) => v.id === id))
+    && validConditions(value)
     && (value.validUntil === null || (typeof value.validUntil === 'string' && Number.isFinite(Date.parse(value.validUntil))))
     && (value.shopId === null || (isIntakeText(value.shopId) && value.shops.includes(value.shopId))));
 }
@@ -112,9 +133,9 @@ export function isIntakeSearchResult(value: unknown): value is IntakeQueryResult
 }
 export type IntakeQueryApi = {
   mode(): Promise<IntakeQueryResult<{ enabled: boolean }>>;
-  access(): Promise<IntakeQueryResult<IntakeQueryContext>>;
-  selectShop(request: { shopId: string }): Promise<IntakeQueryResult<IntakeQueryContext>>;
-  selectConditions(request: IntakeQuerySelection): Promise<IntakeQueryResult<IntakeQueryContext>>;
+  access(): Promise<IntakeQueryResult<IntakeQueryView>>;
+  selectShop(request: { shopId: string }): Promise<IntakeQueryResult<IntakeQueryView>>;
+  selectConditions(request: IntakeQueryConditionRequest): Promise<IntakeQueryResult<IntakeQueryView>>;
   search(request: { queryText: string; contextId: string }): Promise<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>;
   copy(request: { key: string }): Promise<IntakeQueryResult<{ copied: true }>>;
   /** A visibility handoff clears FAQ work without changing another SOP window's context. */

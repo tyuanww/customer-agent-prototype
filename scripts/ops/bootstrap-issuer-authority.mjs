@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import pg from 'pg';
 
 const ALL_ACTIONS = Object.freeze([
@@ -13,13 +13,14 @@ const DEFAULT_REASON = '运营主账号的根授权：由受控 bootstrap 写入
 
 export function parseArguments(argv) {
   const options = { dryRun: false, actions: ALL_ACTIONS, scopes: null, sources: null,
-    expiresDays: 30, reason: DEFAULT_REASON, principal: null, repairPolicy: null, grantIds: null };
+    expiresDays: 30, reason: DEFAULT_REASON, principal: null, repairPolicy: null, renewQueryRoots: false, grantIds: null };
   const seen = new Set();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (seen.has(argument)) throw new Error(`duplicate option ${argument}`);
     seen.add(argument);
     if (argument === '--dry-run') { options.dryRun = true; continue; }
+    if (argument === '--renew-query-roots') { options.renewQueryRoots = true; continue; }
     if (!['--principal', '--actions', '--scopes', '--sources', '--expires-days', '--reason', '--repair-query-policy', '--grant-ids'].includes(argument)) {
       throw new Error(`unknown argument ${argument}`);
     }
@@ -55,12 +56,13 @@ export function parseArguments(argv) {
   if (options.sources && (!seen.has('--actions') || !seen.has('--scopes'))) {
     throw new Error('--sources requires explicit --actions and --scopes');
   }
-  if (options.repairPolicy || options.grantIds) {
-    if (!options.repairPolicy || !options.grantIds || !options.sources || !options.scopes
+  if (options.repairPolicy || options.renewQueryRoots || options.grantIds) {
+    if (Number(Boolean(options.repairPolicy)) + Number(options.renewQueryRoots) !== 1
+      || !options.grantIds || !options.sources || !options.scopes
       || options.actions.length !== 1 || options.actions[0] !== 'query'
-      || !seen.has('--reason') || seen.has('--expires-days')
+      || !seen.has('--reason') || seen.has('--expires-days') !== options.renewQueryRoots
       || options.grantIds.length !== options.sources.length) {
-      throw new Error('query policy repair requires exact grant IDs, scopes, sources, query action and a reason');
+      throw new Error('query policy repair or renewal requires exact grant IDs, scopes, sources, query action and a reason; renewal requires explicit days');
     }
   }
   return options;
@@ -157,6 +159,75 @@ async function repairQueryPolicy(client, options, admin, stamp) {
   };
 }
 
+async function countEffectiveQuerySources(client, admin, at = null) {
+  const { rows } = await client.query(`
+    WITH reading AS (SELECT coalesce($2::timestamptz, clock_timestamp()) AS at)
+    SELECT a.scope_id, a.source_id, count(*)::int AS total
+    FROM reading CROSS JOIN LATERAL content_intake.authorization_sources($1,'query',reading.at) a
+    JOIN content_intake.store_set_members m ON m.tenant_id=$3 AND m.app_id=$4
+      AND m.version=a.store_set_version AND m.scope_id=a.scope_id AND m.source_id=a.source_id
+    WHERE m.content_valid_until>reading.at
+    GROUP BY a.scope_id, a.source_id`, [admin.principal_id, at, admin.tenant_id, admin.app_id]);
+  return (scopeId, sourceId) => rows.find(row => row.scope_id === scopeId && row.source_id === sourceId)?.total ?? 0;
+}
+
+async function planQueryRenewals(client, options, admin, stamp, signer, sources) {
+  const { rows } = await client.query(`
+    SELECT g.grant_id, g.scope_id, g.source_id, g.policy_version = $7 AS current_policy,
+      m.content_valid_until >= $9 AS covers_term
+    FROM content_intake.grants g
+    JOIN content_intake.store_set_members m
+      ON m.tenant_id=g.tenant_id AND m.app_id=g.app_id AND m.version=g.store_set_version
+      AND m.scope_id=g.scope_id AND m.source_id=g.source_id
+    WHERE g.grant_id=ANY($1::text[]) AND g.recipient_id=$2 AND g.steward_id=$2 AND g.issuer_id=$3
+      AND g.tenant_id=$4 AND g.app_id=$5 AND g.kind='business' AND g.action='query'
+      AND g.parent_grant_id IS NULL AND g.roster_job_id IS NULL AND g.revoked_at IS NULL
+      AND g.expires_at<=$6 AND g.store_set_version=$8
+      AND m.content_valid_until>$6
+    ORDER BY g.grant_id${options.dryRun ? '' : ' FOR UPDATE OF g'}`,
+  [options.grantIds, admin.principal_id, signer, admin.tenant_id, admin.app_id, stamp.at,
+    stamp.policy_version, stamp.store_set_version, stamp.expires_at]);
+  const targets = new Map(sources.map(source => [source.source_id, source.scope_id]));
+  if (rows.length !== targets.size || new Set(rows.map(row => row.source_id)).size !== targets.size
+    || rows.some(row => targets.get(row.source_id) !== row.scope_id)) {
+    throw new Error('QUERY_RENEWAL_ROOTS_INELIGIBLE');
+  }
+  const effectiveCount = await countEffectiveQuerySources(client, admin, stamp.at);
+  const plan = [];
+  for (const row of rows) {
+    const renewalKey = createHash('sha256').update(JSON.stringify([row.grant_id, options.reason, options.expiresDays])).digest('hex');
+    const newGrantId = `grant_renew_${renewalKey}`;
+    // The expired root stays on its original policy when the live renewal is restamped.
+    const existing = await client.query(`
+      SELECT g.starts_at, g.expires_at,
+        (g.kind='business' AND g.action='query' AND g.issuer_id=$2 AND g.recipient_id=$3
+        AND g.steward_id=$3 AND g.scope_id=$4 AND g.source_id=$5 AND g.reason=$6
+        AND g.expires_at=g.starts_at+make_interval(days=>$7)
+        AND g.policy_version=$8 AND g.store_set_version=$9
+        AND g.parent_grant_id IS NULL AND g.roster_job_id IS NULL AND g.revoked_at IS NULL
+        AND previous.expires_at<=g.starts_at AND g.starts_at<=$10 AND $10<g.expires_at
+        AND initial.record->>'policy_version'=previous.policy_version::text
+        AND initial.record->>'store_set_version'=previous.store_set_version::text) AS matches
+      FROM content_intake.grants g
+      JOIN content_intake.grants previous ON previous.grant_id=$11
+      LEFT JOIN content_intake.grant_history initial ON initial.grant_id=g.grant_id AND initial.version=1
+      WHERE g.grant_id=$1${options.dryRun ? '' : ' FOR UPDATE OF g'}`,
+    [newGrantId, signer, admin.principal_id, row.scope_id, row.source_id, options.reason, options.expiresDays,
+      stamp.policy_version, stamp.store_set_version, stamp.at, row.grant_id]);
+    const kept = existing.rows[0];
+    if (!kept && !row.current_policy) throw new Error('QUERY_RENEWAL_ROOTS_INELIGIBLE');
+    if (effectiveCount(row.scope_id, row.source_id) !== (kept ? 1 : 0) || (kept && !kept.matches)) {
+      throw new Error('QUERY_RENEWAL_CONFLICT');
+    }
+    if (!kept && !row.covers_term) throw new Error('QUERY_RENEWAL_SOURCE_WINDOW_TOO_SHORT');
+    plan.push({ kind: 'business', action: 'query', scopeId: row.scope_id, sourceId: row.source_id,
+      previousGrantId: row.grant_id, newGrantId, decision: kept ? 'keep' : 'create',
+      existingGrantId: kept ? newGrantId : null,
+      startsAt: kept ? kept.starts_at : stamp.at, expiresAt: kept ? kept.expires_at : stamp.expires_at });
+  }
+  return plan;
+}
+
 /** Owns the complete transaction. Call on an idle database-owner connection. */
 export async function bootstrapIssuerAuthority(client, argv) {
   const options = parseArguments(argv);
@@ -176,9 +247,10 @@ export async function bootstrapIssuerAuthority(client, argv) {
     const admin = await qualifiedAdmin(client, options.principal);
     const home = [admin.tenant_id, admin.app_id];
     const stamp = (await client.query(`SELECT pol.version AS policy_version, cur.version AS store_set_version,
-      clock_timestamp() AS at, clock_timestamp()+make_interval(days=>$3) AS expires_at
+      reading.at, reading.at+make_interval(days=>$3) AS expires_at
       FROM content_intake.policy_versions pol
       LEFT JOIN content_intake.store_set_current cur USING(tenant_id,app_id)
+      CROSS JOIN (SELECT clock_timestamp() AS at) reading
       WHERE pol.tenant_id=$1 AND pol.app_id=$2`, [...home, options.expiresDays])).rows[0];
     if (!stamp) throw new Error('current policy required');
     const ceiling = await client.query(`SELECT action FROM unnest($1::text[]) action
@@ -220,8 +292,8 @@ export async function bootstrapIssuerAuthority(client, argv) {
         if (!stamp.store_set_version || members.length !== options.sources.length) throw new Error('current nonexpired store membership required');
       }
     }
-    const plan = [];
-    for (const action of options.actions) {
+    const plan = options.renewQueryRoots ? await planQueryRenewals(client, options, admin, stamp, signer, sources) : [];
+    for (const action of options.renewQueryRoots ? [] : options.actions) {
       const effective = (await client.query(`SELECT * FROM content_intake.authorization_sources($1,$2,$3)`,
         [admin.principal_id, action, stamp.at])).rows;
       const targets = options.sources ? sources : scopes.map(scope_id => ({ scope_id, source_id: null }));
@@ -235,19 +307,32 @@ export async function bootstrapIssuerAuthority(client, argv) {
     const creates = plan.filter(item => item.decision === 'create');
     if (!options.dryRun) {
       for (const item of creates) {
-        await client.query(`INSERT INTO content_intake.grants(
+        const { rows } = await client.query(`INSERT INTO content_intake.grants(
           grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,action,
           starts_at,expires_at,reason,steward_id,parent_grant_id,policy_version,store_set_version)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$4,NULL,$13,$14)`,
-        [`grant_${randomUUID()}`, item.kind, item.kind === 'business' ? signer : admin.principal_id,
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$4,NULL,$13,$14)
+          RETURNING grant_id, starts_at, expires_at`,
+        [item.newGrantId ?? `grant_${randomUUID()}`, item.kind, item.kind === 'business' ? signer : admin.principal_id,
           admin.principal_id, ...home, item.scopeId, item.sourceId, item.action, stamp.at, stamp.expires_at,
           options.reason, item.kind === 'business' && item.action === 'query' ? stamp.policy_version : null,
           item.kind === 'business' && item.action === 'query' ? stamp.store_set_version : null]);
+        if (options.renewQueryRoots) {
+          const persisted = rows[0];
+          if (persisted?.grant_id !== item.newGrantId) throw new Error('QUERY_RENEWAL_POSTCONDITION_FAILED');
+          item.startsAt = persisted.starts_at;
+          item.expiresAt = persisted.expires_at;
+        }
       }
       if (creates.length) await client.query(`UPDATE content_intake.principals
         SET revocation_generation=revocation_generation+1 WHERE principal_id=$1`, [admin.principal_id]);
       await qualifiedAdmin(client, admin.principal_id);
-      for (const action of options.actions) {
+      if (options.renewQueryRoots) {
+        const effectiveCount = await countEffectiveQuerySources(client, admin);
+        if (plan.some(item => effectiveCount(item.scopeId, item.sourceId) !== 1)) {
+          throw new Error('QUERY_RENEWAL_POSTCONDITION_FAILED');
+        }
+      }
+      for (const action of options.renewQueryRoots ? [] : options.actions) {
         if (!options.sources) continue;
         const allowed = (await client.query(`SELECT a.source_id
           FROM content_intake.authorization_sources($1,$2,clock_timestamp()) a
@@ -258,9 +343,14 @@ export async function bootstrapIssuerAuthority(client, argv) {
         if (options.sources.some(id => !allowed.includes(id))) throw new Error('postcondition: selected sources are not authorized');
       }
     }
+    let expiresAt = stamp.expires_at;
+    if (options.renewQueryRoots) {
+      expiresAt = plan[0].expiresAt;
+      if (plan.some(item => item.expiresAt.getTime() !== expiresAt.getTime())) expiresAt = null;
+    }
     await client.query(options.dryRun ? 'ROLLBACK' : 'COMMIT');
     return { status: options.dryRun ? 'DRY_RUN' : 'DONE', principal: admin.principal_id,
-      factsValidUntil: admin.valid_until, expiresAt: stamp.expires_at, policyVersion: stamp.policy_version,
+      factsValidUntil: admin.valid_until, expiresAt, policyVersion: stamp.policy_version,
       storeSetVersion: stamp.store_set_version, created: options.dryRun ? 0 : creates.length,
       wouldCreate: creates.length, kept: plan.length - creates.length, plan };
   } catch (error) {
@@ -272,7 +362,9 @@ export async function bootstrapIssuerAuthority(client, argv) {
 async function main() {
   const argv = process.argv.slice(2);
   const options = parseArguments(argv);
-  if (options.repairPolicy && !process.env.CUSTOMER_AGENT_STACK_ROOT) throw new Error('query policy repair requires an explicit stack profile');
+  if ((options.repairPolicy || options.renewQueryRoots) && !process.env.CUSTOMER_AGENT_STACK_ROOT) {
+    throw new Error('query policy repair or renewal requires an explicit stack profile');
+  }
   const root = process.env.CUSTOMER_AGENT_STACK_ROOT ?? '/srv/customer-agent/stack';
   const profile = JSON.parse(readFileSync(path.join(root, 'profile.json'), 'utf8'));
   if (typeof profile.databaseName !== 'string' || !IDENTIFIER.test(profile.databaseName)

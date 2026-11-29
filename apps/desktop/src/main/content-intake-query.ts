@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { buildBm25Index, characterUnigramBigramTerms, rankBm25 } from '@customer-agent/retrieval-core';
-import { emptyIntakeQueryContext, isIntakeSelection, type IntakeQuerySelection, type IntakeQueryContext, type IntakeQueryRow, type IntakeQueryInvalidationEvent, type IntakeSopCandidatesEvent } from '../shared/content-intake-query';
+import { emptyIntakeQueryContext, isIntakeQueryConditionRequest, type IntakeQueryConditionRequest, type IntakeQueryView, type IntakeQueryRow, type IntakeQueryInvalidationEvent, type IntakeSopCandidatesEvent } from '../shared/content-intake-query';
 import { SopCandidateSearch, type OpenSopCandidate } from './sop-candidate-search';
 import { loadIntakeAccess, loadIntakeVocabulary } from './content-intake-access';
 import { ContentIntakeUsage, IntakeUsageError, type IntakeCatalog, type IntakeUsageSession } from './content-intake-usage';
@@ -10,12 +10,14 @@ import { ContentIntakeUsage, IntakeUsageError, type IntakeCatalog, type IntakeUs
  * Top 3 keys may copy, and the catalog rechecks server authority before writing. */
 export class ContentIntakeQuery {
   private readonly usage: ContentIntakeUsage;
+  private readonly sopUsage: ContentIntakeUsage | null;
   private readonly sopCandidates?: SopCandidateSearch;
   private readonly unsubscribe: () => void;
   private generation = 0;
   private discovery: AbortController | null = null;
   private copyRequest: AbortController | null = null;
-  private context: IntakeQueryContext = emptyIntakeQueryContext();
+  private context: IntakeQueryView = emptyIntakeQueryContext();
+  private faqMenuError: IntakeUsageError | null = null;
   private shown: { catalog: IntakeCatalog; keys: Set<string>; contextId: string } | null = null;
   private menuDeadline = 0;
   private namesDeadline = 0;
@@ -23,10 +25,13 @@ export class ContentIntakeQuery {
   private disposed = false;
   private listeners = new Set<(event: IntakeQueryInvalidationEvent) => void>();
   constructor(private readonly session: IntakeUsageSession, writeClipboard: (text: string) => void,
-    private readonly sopDiscovery = false,
+    sopDiscovery = false,
     candidates?: { publish: (event: IntakeSopCandidatesEvent) => void; open: OpenSopCandidate }) {
     this.epoch = session.view().sessionEpoch;
     this.usage = new ContentIntakeUsage(session, writeClipboard);
+    this.sopUsage = sopDiscovery
+      ? new ContentIntakeUsage(session, () => { throw new IntakeUsageError('FORBIDDEN'); })
+      : null;
     if (candidates) {
       this.sopCandidates = new SopCandidateSearch(session, signal => this.qualifySop(signal), candidates.publish, candidates.open);
     }
@@ -53,46 +58,102 @@ export class ContentIntakeQuery {
     this.copyRequest?.abort(); this.copyRequest = null;
     this.usage.cancelRefresh(); this.shown = null;
   }
-  async access(shopId?: string): Promise<IntakeQueryContext> {
+  async access(shopId?: string): Promise<IntakeQueryView> {
     this.cancel();
     const previous = this.context; this.context = emptyIntakeQueryContext();
     this.discovery?.abort();
     const controller = new AbortController(); this.discovery = controller;
+    const { signal } = controller;
+    const startedAt = Date.now(), started = performance.now();
+    const check = () => {
+      if (this.disposed || signal.aborted || this.discovery !== controller) throw new IntakeUsageError('STALE');
+    };
     try {
-      const access = this.sopDiscovery ? await loadIntakeAccess(this.session, controller.signal, 'sop')
-        : await loadIntakeAccess(this.session, controller.signal);
-      if (this.disposed || controller.signal.aborted || this.discovery !== controller) throw new IntakeUsageError('STALE');
-      const selected = shopId ?? previous.shopId ?? (access.shops.length === 1 ? access.shops[0]! : null);
-      if (access.shops.length === 0 || (selected !== null && !access.shops.includes(selected))) {
+      const [faqAccessResult, sopAccessResult] = await Promise.allSettled([
+        loadIntakeAccess(this.session, signal),
+        this.sopUsage ? loadIntakeAccess(this.session, signal, 'sop') : null,
+      ]);
+      check();
+      const faqAccess = faqAccessResult.status === 'fulfilled' ? faqAccessResult.value : null;
+      const sopAccess = sopAccessResult.status === 'fulfilled' ? sopAccessResult.value : null;
+      const access = [faqAccess, sopAccess].filter(result => result !== null).filter(result => result.shops.length > 0);
+      const shops = [...new Set(access.flatMap(result => result.shops))].sort();
+      if (shops.length > 5000) throw new IntakeUsageError('LIMIT');
+      const selected = shopId ?? previous.shopId ?? (shops.length === 1 ? shops[0]! : null);
+      if (shops.length === 0 || (selected !== null && !shops.includes(selected))) {
+        if (faqAccessResult.status === 'rejected') throw faqAccessResult.reason;
+        if (sopAccessResult.status === 'rejected') throw sopAccessResult.reason;
         throw new IntakeUsageError('NO_GRANT');
       }
-      const menus = selected === null ? { products: [], scenarios: [] }
-        : await loadIntakeVocabulary(this.session, access, selected, controller.signal, this.sopDiscovery ? 'sop' : 'legacy');
-      if (this.disposed || controller.signal.aborted || this.discovery !== controller) throw new IntakeUsageError('STALE');
-      this.namesDeadline = access.shopNamesDeadline ?? 0;
-      const namesFresh = this.namesDeadline>performance.now() && !!access.shopNamesValidUntil && Date.now()<Date.parse(access.shopNamesValidUntil);
-      this.context = { ...emptyIntakeQueryContext(), ...menus, shops: access.shops, shopNames: namesFresh ? access.shopNames ?? [] : [], shopNamesValidUntil: namesFresh ? new Date(Math.min(Date.parse(access.shopNamesValidUntil!),Date.now()+this.namesDeadline-performance.now())).toISOString() : null, shopId: selected, validUntil: access.validUntil };
-      this.menuDeadline = performance.now() + Math.max(0, Date.parse(access.validUntil) - Date.now());
-      if (selected !== null) this.usage.select({ shopId: selected, productIds: [], scenarioIds: [] });
+
+      const validUntil = Math.min(...access.map(result => Date.parse(result.validUntil)));
+      this.menuDeadline = started + Math.max(0, validUntil - startedAt);
+      const [faqMenuResult, sopMenuResult] = await Promise.allSettled([
+        selected !== null && faqAccess?.shops.includes(selected)
+          ? loadIntakeVocabulary(this.session, faqAccess, selected, signal) : null,
+        selected !== null && sopAccess?.shops.includes(selected)
+          ? loadIntakeVocabulary(this.session, sopAccess, selected, signal, 'sop') : null,
+      ]);
+      check();
+      const faqMenu = faqMenuResult.status === 'fulfilled' ? faqMenuResult.value : null;
+      const sopMenu = sopMenuResult.status === 'fulfilled' ? sopMenuResult.value : null;
+      if (selected !== null && !faqMenu && !sopMenu) {
+        if (faqMenuResult.status === 'rejected') throw faqMenuResult.reason;
+        if (sopMenuResult.status === 'rejected') throw sopMenuResult.reason;
+        throw new IntakeUsageError('NO_GRANT');
+      }
+      if (Date.now() >= validUntil || performance.now() >= this.menuDeadline) throw new IntakeUsageError('EXPIRED');
+
+      // Directory names are usable only as a complete projection of the shared shop list.
+      const names = access.find(result => result.shopNames?.length === shops.length
+        && result.shopNamesValidUntil && Date.now() < Date.parse(result.shopNamesValidUntil)
+        && (result.shopNamesDeadline ?? 0) > performance.now());
+      this.namesDeadline = names?.shopNamesDeadline ?? 0;
+      const namesUntil = names?.shopNamesValidUntil;
+      const selection = { productIds: [], scenarioIds: [] };
+      if (selected !== null && faqMenu) this.usage.select({ shopId: selected, ...selection });
+      if (selected !== null && sopMenu) this.sopUsage?.select({ shopId: selected, ...selection });
+      const faqFailure: unknown = faqMenuResult.status === 'rejected' ? faqMenuResult.reason
+        : faqAccessResult.status === 'rejected' ? faqAccessResult.reason : null;
+      this.faqMenuError = faqMenu ? null : faqFailure instanceof IntakeUsageError ? faqFailure
+        : new IntakeUsageError(faqFailure ? 'UNAVAILABLE' : 'NO_GRANT');
+      this.context = {
+        ...emptyIntakeQueryContext(), ...faqMenu, shops, shopId: selected, validUntil: new Date(validUntil).toISOString(),
+        shopNames: names?.shopNames ?? [],
+        shopNamesValidUntil: namesUntil ? new Date(Math.min(Date.parse(namesUntil), Date.now() + this.namesDeadline - performance.now())).toISOString() : null,
+        ...(this.sopUsage ? { workflow: { faqAvailable: faqMenu !== null, filters: sopMenu && { ...sopMenu, ...selection } } } : {}),
+      };
       return structuredClone(this.context);
     } finally { if (this.discovery === controller) this.discovery = null; }
   }
-  selectConditions(selection: IntakeQuerySelection): IntakeQueryContext {
+  selectConditions(request: IntakeQueryConditionRequest): IntakeQueryView {
     this.cancel();
-    this.assertMenu();
-    if (!isIntakeSelection(selection)
-      || selection.productIds.some(id => !this.context.products.some(p => p.id === id))
-      || selection.scenarioIds.some(id => !this.context.scenarios.some(p => p.id === id))) throw new IntakeUsageError('FORBIDDEN');
-    if (performance.now()>=this.namesDeadline || (this.context.shopNamesValidUntil && Date.now()>=Date.parse(this.context.shopNamesValidUntil))) { this.context.shopNames=[];this.context.shopNamesValidUntil=null; }
-    this.context = { ...this.context, productIds: [...selection.productIds].sort(), scenarioIds: [...selection.scenarioIds].sort() };
-    this.usage.select({ shopId: this.context.shopId!, productIds: this.context.productIds, scenarioIds: this.context.scenarioIds });
+    const shopId = this.assertMenu();
+    if (!isIntakeQueryConditionRequest(request)) throw new IntakeUsageError('FORBIDDEN');
+    const sop = 'purpose' in request;
+    const workflow = this.context.workflow;
+    const menu = sop ? workflow?.filters : this.faqMenuError ? null : this.context;
+    if (!menu || request.productIds.some(id => !menu.products.some(option => option.id === id))
+      || request.scenarioIds.some(id => !menu.scenarios.some(option => option.id === id))) throw new IntakeUsageError('FORBIDDEN');
+    const selection = { productIds: [...request.productIds].sort(), scenarioIds: [...request.scenarioIds].sort() };
+    const namesExpired = performance.now() >= this.namesDeadline
+      || (this.context.shopNamesValidUntil && Date.now() >= Date.parse(this.context.shopNamesValidUntil));
+    if (sop) {
+      this.sopUsage?.select({ shopId, ...selection });
+      this.context = { ...this.context, workflow: { faqAvailable: workflow?.faqAvailable ?? false, filters: { ...menu, ...selection } } };
+    } else {
+      this.usage.select({ shopId, ...selection });
+      this.context = { ...this.context, ...selection };
+    }
+    if (namesExpired) this.context = { ...this.context, shopNames: [], shopNamesValidUntil: null };
     return structuredClone(this.context);
   }
-  private assertMenu() {
+  private assertMenu(): string {
     if (this.disposed || this.discovery || !this.context.shopId) throw new IntakeUsageError('FORBIDDEN');
     if (!this.context.validUntil || Date.now() >= Date.parse(this.context.validUntil) || performance.now() >= this.menuDeadline) {
       throw new IntakeUsageError('EXPIRED');
     }
+    return this.context.shopId;
   }
   /** Uses this Query owner's selection without sharing its FAQ display handles. */
   async qualifySop(signal: AbortSignal) {
@@ -100,7 +161,8 @@ export class ContentIntakeQuery {
     const context = this.context;
     const menuDeadline = this.menuDeadline;
     const menuValidUntil = Date.parse(context.validUntil ?? '');
-    const qualification = await this.usage.qualify(signal, 'sop');
+    if (this.sopUsage && !context.workflow?.filters) throw new IntakeUsageError('NO_GRANT');
+    const qualification = await (this.sopUsage ?? this.usage).qualify(signal, 'sop');
     const isCurrent = () => !this.disposed && !this.discovery && this.context === context
       && Date.now() < menuValidUntil && performance.now() < menuDeadline && qualification.isCurrent();
     if (!isCurrent()) throw new IntakeUsageError('STALE');
@@ -110,7 +172,8 @@ export class ContentIntakeQuery {
     this.cancel();
     this.assertMenu();
     const generation = this.generation;
-    void this.sopCandidates?.discover(queryText, contextId);
+    if (!this.sopUsage || this.context.workflow?.filters) void this.sopCandidates?.discover(queryText, contextId);
+    if (this.faqMenuError) throw this.faqMenuError;
     const catalog = await this.usage.refresh();
     if (this.disposed || generation !== this.generation) throw new IntakeUsageError('STALE');
     const snapshot = catalog.read();
@@ -155,5 +218,5 @@ export class ContentIntakeQuery {
         stillShown: () => this.shown === shown && shown.keys.has(key) && this.copyRequest === controller });
     } finally { if (this.copyRequest === controller) this.copyRequest = null; }
   }
-  dispose() { this.disposed = true; this.discovery?.abort(); this.discovery = null; this.cancel(); this.unsubscribe(); this.usage.dispose(); this.listeners.clear(); }
+  dispose() { this.disposed = true; this.discovery?.abort(); this.discovery = null; this.cancel(); this.unsubscribe(); this.usage.dispose(); this.sopUsage?.dispose(); this.listeners.clear(); }
 }

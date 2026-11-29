@@ -57,6 +57,9 @@ export function sourceUsesSopWorkbook(source: RegisteredSourceFormat): boolean {
     || source.mappingVersion === 'sop-not-imported';
 }
 
+export const SOURCE_CONFIRMATION_HEADER = 'x-intake-source-confirmation';
+export const SOURCE_DECLARATION_V1 = 'declaration-v1';
+
 /** Upload and receive carry no acquisition declaration. Preserve the required
  * acquisition enum in the frozen digest encoding until a person confirms the source. */
 export const UNDECLARED_UPLOAD_SOURCE_CLAIM = Object.freeze({

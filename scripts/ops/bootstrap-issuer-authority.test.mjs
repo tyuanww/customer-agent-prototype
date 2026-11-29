@@ -221,6 +221,153 @@ test('an expired initial root is not replaced', () => fixture(async client => {
   await deniedUnchanged(client, command, /existing authority/);
 }));
 
+const renewalCommand = (ids = 'expired-one', sources = 'source-one') => [
+  ...command.map(value => value === 'source-one' ? sources : value),
+  '--renew-query-roots', '--grant-ids', ids, '--reason', 'test approval',
+];
+
+async function insertRenewalRoots(client, { active = false, parent = null } = {}) {
+  await client.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,
+    scope_id,source_id,action,starts_at,expires_at,reason,steward_id,policy_version,store_set_version,parent_grant_id)
+    SELECT seed.grant_id,'business',$1,'admin','tenant-test','app-test','scope-one',seed.source_id,
+      'query',clock_timestamp()-interval '2 days',
+      clock_timestamp()+(CASE WHEN $2 THEN interval '1 day' ELSE interval '-1 day' END),
+      'prior approval','admin',p.version,1,$3
+    FROM content_intake.policy_versions p
+    CROSS JOIN (VALUES ('expired-one','source-one'),('expired-two','source-two')) seed(grant_id,source_id)
+    WHERE p.tenant_id='tenant-test' AND p.app_id='app-test'`, [signer, active, parent]);
+}
+
+async function assertRenewalWindows(client, result) {
+  for (const item of result.plan) {
+    const { rows: [persisted] } = await client.query(
+      'SELECT starts_at, expires_at FROM content_intake.grants WHERE grant_id=$1', [item.newGrantId]);
+    assert.deepEqual({ startsAt: item.startsAt, expiresAt: item.expiresAt },
+      { startsAt: persisted.starts_at, expiresAt: persisted.expires_at });
+  }
+}
+
+test('renews only named expired query roots and reports their persisted windows on retries', () => fixture(async client => {
+  await insertRenewalRoots(client);
+  const renewal = renewalCommand();
+  const substitute = renewal.map(value => value === 'expired-one' ? 'expired-two' : value);
+  await deniedUnchanged(client, substitute, /QUERY_RENEWAL_ROOTS_INELIGIBLE/);
+  const before = await state(client);
+  const preview = await bootstrapIssuerAuthority(client, [...renewal, '--dry-run']);
+  assert.equal(preview.wouldCreate, 1);
+  assert.deepEqual(await state(client), before);
+  const result = await bootstrapIssuerAuthority(client, renewal);
+  assert.equal(result.created, 1);
+  assert.equal(result.plan[0].decision, 'create');
+  assert.deepEqual(result.expiresAt, result.plan[0].expiresAt);
+  await assertRenewalWindows(client, result);
+  assert.deepEqual(await allowed(client), ['source-one']);
+  const after = await state(client);
+  assert.deepEqual(after.grants.filter(grant => grant.grant_id.startsWith('expired-')), before.grants);
+  assert.deepEqual(after.history.filter(row => row.grant_id.startsWith('expired-')), before.history);
+  assert.equal(after.grants.filter(grant => grant.kind === 'allocation').length, 0);
+  await deniedUnchanged(client, renewal.map(value => value === 'test approval' ? 'another approval' : value),
+    /QUERY_RENEWAL_CONFLICT/);
+  await client.query('SELECT pg_sleep(0.01)');
+  for (const args of [[...renewal, '--dry-run'], renewal]) {
+    const retry = await bootstrapIssuerAuthority(client, args);
+    assert.equal(retry.kept, 1);
+    assert.equal(retry.wouldCreate, 0);
+    assert.equal(retry.plan[0].existingGrantId, result.plan[0].newGrantId);
+    assert.deepEqual(retry.expiresAt, result.expiresAt);
+    await assertRenewalWindows(client, retry);
+  }
+  assert.deepEqual(await state(client), after);
+}));
+
+test('a mixed renewal batch preserves each window and rolls back if a source cannot cover the term', () => fixture(async client => {
+  await insertRenewalRoots(client);
+  const renewal = renewalCommand('expired-two,expired-one', 'source-two,source-one');
+  await client.query(`UPDATE content_intake.store_set_members SET content_valid_until=clock_timestamp()+interval '1 hour'
+    WHERE source_id='source-two'`);
+  for (const args of [[...renewal, '--dry-run'], renewal]) {
+    await deniedUnchanged(client, args, /QUERY_RENEWAL_SOURCE_WINDOW_TOO_SHORT/);
+  }
+
+  await bootstrapIssuerAuthority(client, renewalCommand());
+  await client.query(`UPDATE content_intake.store_set_members SET content_valid_until=clock_timestamp()+interval '3 days'
+    WHERE source_id='source-two'`);
+  const preview = await bootstrapIssuerAuthority(client, [...renewal, '--dry-run']);
+  assert.deepEqual(preview.plan.map(item => item.decision), ['keep', 'create']);
+  await assertRenewalWindows(client, { plan: [preview.plan[0]] });
+  assert.equal(preview.expiresAt, null);
+  const applied = await bootstrapIssuerAuthority(client, renewal);
+  assert.equal(applied.created, 1);
+  assert.equal(applied.kept, 1);
+  assert.equal(applied.expiresAt, null);
+  await assertRenewalWindows(client, applied);
+  const after = await state(client);
+  const retry = await bootstrapIssuerAuthority(client, renewal);
+  assert.equal(retry.kept, 2);
+  assert.equal(retry.expiresAt, null);
+  await assertRenewalWindows(client, retry);
+  assert.deepEqual(await state(client), after);
+}));
+
+test('a restamped renewal reads back, but a stale original cannot issue a new grant', () => fixture(async client => {
+  await insertRenewalRoots(client);
+  const renewal = renewalCommand();
+  const applied = await bootstrapIssuerAuthority(client, renewal);
+  await client.query('UPDATE content_intake.policy_versions SET version=version+1');
+  const after = await state(client);
+  assert.equal(after.grants.find(g => g.grant_id === 'expired-one').policy_version, Number(applied.policyVersion));
+  for (const args of [[...renewal, '--dry-run'], renewal]) {
+    const retry = await bootstrapIssuerAuthority(client, args);
+    assert.equal(retry.kept, 1);
+    assert.notEqual(retry.policyVersion, applied.policyVersion);
+    assert.deepEqual(retry.expiresAt, applied.expiresAt);
+    await assertRenewalWindows(client, retry);
+  }
+  await deniedUnchanged(client, renewalCommand('expired-two', 'source-two'), /QUERY_RENEWAL_ROOTS_INELIGIBLE/);
+  assert.deepEqual(await state(client), after);
+}));
+
+test('an overlapping live authorization, or a revoked renewal, blocks another execution', () => fixture(async client => {
+  await insertRenewalRoots(client);
+  const renewal = renewalCommand();
+  const applied = await bootstrapIssuerAuthority(client, renewal);
+  await client.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,
+    scope_id,source_id,action,starts_at,expires_at,reason,steward_id,policy_version,store_set_version)
+    SELECT 'other-live',kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,action,
+      starts_at,expires_at,'separate approval',steward_id,policy_version,store_set_version
+    FROM content_intake.grants WHERE grant_id=$1`, [applied.plan[0].newGrantId]);
+  assert.deepEqual(await allowed(client), ['source-one', 'source-one']);
+  for (const args of [[...renewal, '--dry-run'], renewal]) {
+    await deniedUnchanged(client, args, /QUERY_RENEWAL_CONFLICT/);
+  }
+  await client.query(`UPDATE content_intake.grants SET revoked_at=clock_timestamp(),
+    version=version+1,last_change_reason='revoke test'
+    WHERE grant_id=ANY($1)`, [[applied.plan[0].newGrantId, 'other-live']]);
+  assert.deepEqual(await allowed(client), []);
+  await deniedUnchanged(client, renewal, /QUERY_RENEWAL_CONFLICT/);
+}));
+
+test('renewal rejects active, revoked and parented originals without writes', () => fixture(async client => {
+  const renewal = renewalCommand();
+  await insertRenewalRoots(client, { active: true });
+  await deniedUnchanged(client, renewal, /QUERY_RENEWAL_ROOTS_INELIGIBLE/);
+
+  await seed(client);
+  await insertRenewalRoots(client);
+  await client.query(`UPDATE content_intake.grants SET revoked_at=clock_timestamp(),
+    version=version+1,last_change_reason='revoke test' WHERE grant_id='expired-one'`);
+  await deniedUnchanged(client, renewal, /QUERY_RENEWAL_ROOTS_INELIGIBLE/);
+
+  await seed(client);
+  await client.query(newFacts({ departments: "ARRAY['dept-master']", job: "'job-master-account'" }, signer));
+  await client.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,
+    scope_id,action,starts_at,expires_at,reason,steward_id)
+    VALUES ('test-parent','allocation',$1,$1,'tenant-test','app-test','scope-one','query',
+      clock_timestamp()-interval '3 days',clock_timestamp()+interval '1 day','test parent',$1)`, [signer]);
+  await insertRenewalRoots(client, { parent: 'test-parent' });
+  await deniedUnchanged(client, renewal, /QUERY_RENEWAL_ROOTS_INELIGIBLE/);
+}));
+
 const sourceCommand = (source, scope = 'scope-one') => command
   .map(value => value === 'source-one' ? source : value === 'scope-one' ? scope : value);
 const repairCommand = (grantId, source = 'source-one', scope = 'scope-one') => [
@@ -432,18 +579,32 @@ test('admin can issue candidate query through API authority; revoke and bootstra
   assert.deepEqual(await allowed(client, candidate), []);
 }));
 
-test('real CLI consumes an isolated stack profile and produces a read-only plan', () => fixture(async client => {
+test('real CLI uses an isolated stack profile and serializes persisted renewal windows', () => fixture(async client => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'bootstrap-profile-'));
   try {
     await client.query(`ALTER DATABASE "${database.name}" OWNER TO stack_owner`);
     writeFileSync(path.join(root,'profile.json'), JSON.stringify({ databaseName: database.name,
       pgPort: database.config.port, pgSocketDirectory: database.config.host }));
-    const before = await state(client);
-    const output = execFileSync(process.execPath, ['scripts/ops/bootstrap-issuer-authority.mjs', ...command, '--dry-run'], {
+    const run = args => JSON.parse(execFileSync(process.execPath, ['scripts/ops/bootstrap-issuer-authority.mjs', ...args], {
       encoding: 'utf8', env: { ...process.env, CUSTOMER_AGENT_STACK_ROOT: root }, timeout: 20000,
-    });
-    assert.equal(JSON.parse(output).wouldCreate, 2);
+    }));
+    const before = await state(client);
+    assert.equal(run([...command, '--dry-run']).wouldCreate, 2);
     assert.deepEqual(await state(client), before);
+
+    await insertRenewalRoots(client);
+    const renewal = renewalCommand();
+    const applied = run(renewal);
+    const after = await state(client);
+    const persisted = after.grants.find(g => g.grant_id === applied.plan[0].newGrantId);
+    assert.equal(applied.created, 1);
+    assert.equal(applied.plan[0].startsAt, new Date(persisted.starts_at).toISOString());
+    assert.equal(applied.expiresAt, new Date(persisted.expires_at).toISOString());
+    const retry = run([...renewal, '--dry-run']);
+    assert.equal(retry.kept, 1);
+    assert.equal(retry.expiresAt, applied.expiresAt);
+    assert.deepEqual(retry.plan[0], { ...applied.plan[0], decision: 'keep', existingGrantId: persisted.grant_id });
+    assert.deepEqual(await state(client), after);
   } finally {
     await client.query(`ALTER DATABASE "${database.name}" OWNER TO gate_owner`);
     rmSync(root, { recursive: true, force: true });

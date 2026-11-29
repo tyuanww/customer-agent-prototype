@@ -273,7 +273,7 @@ it('lost source confirmation replays its exact original body and never invents a
   Object.assign(f.data.material.materialHeader.sourceClaim, { versionKind: 'unknown', versionValue: null });
   try {
     await f.select();
-    expect(await f.main.command({ action: 'material', next: false })).toMatchObject({ requiresSourceAcquisition: true });
+    expect(await f.main.command({ action: 'material', next: false })).toMatchObject({ sourceAcquisition: { kind: 'declare' } });
     await expect(f.main.command(confirm)).rejects.toMatchObject({ code: 'VALIDATION' });
     expect(f.request.mock.calls.some(c => c[2]?.body)).toBe(false);
     const original = f.request.getMockImplementation()!;
@@ -288,9 +288,30 @@ it('lost source confirmation replays its exact original body and never invents a
     expect(f.main.view().pending).toBeNull();
     const writes = f.request.mock.calls.filter(c => c[2]?.body); expect(writes).toHaveLength(2);
     expect(writes[0][2]!.body).toEqual(writes[1][2]!.body);
+    expect(writes.map(call => call[2]?.headers)).toEqual(Array(2).fill({ 'x-intake-source-confirmation': 'declaration-v1' }));
     expect(writes[0][2]!.body).toMatchObject({ acquisition: 'feishu-export', objectSha256: 'd'.repeat(64) });
     expect(f.data.candidate.sourceEvidenceVersion).toBe(1);
     expect(f.request.mock.calls.some(c => c[1].includes('/operations/'))).toBe(false);
+  } finally { f.main.dispose(); }
+});
+it('reopens a source-confirmed FAQ using the matching published evidence type only', async () => {
+  const f = fixture();
+  Object.assign(f.data.material.materialHeader.sourceClaim, { versionKind: 'unknown', versionValue: null });
+  f.data.candidate.sourceEvidenceVersion = 1;
+  const original = f.request.getMockImplementation()!;
+  try {
+    await f.select();
+    expect(await f.main.command({ action: 'material', next: false })).toMatchObject({ sourceAcquisition: { kind: 'unavailable' } });
+    await expect(f.main.command(confirm)).rejects.toMatchObject({ code: 'VALIDATION' });
+    f.request.mockImplementationOnce(async (...args) => ({ ...await original(...args), sourceConfirmation: '1:feishu-export' }));
+    expect(await f.main.command({ action: 'material', next: false })).toMatchObject({
+      sourceAcquisition: { kind: 'confirmed', acquisition: 'feishu-export' },
+    });
+    await expect(f.main.command({ ...confirm, acquisition: 'controlled-synthetic-export' })).rejects.toMatchObject({ code: 'VALIDATION' });
+    await f.main.command(confirm);
+    const writes = f.request.mock.calls.filter(c => c[2]?.body);
+    expect(writes).toHaveLength(1);
+    expect(writes[0][2]!.body).toMatchObject({ acquisition: 'feishu-export', expectedEvidenceVersion: 1 });
   } finally { f.main.dispose(); }
 });
 it('rejects retired approval writes and only reads immutable legacy history', async () => {

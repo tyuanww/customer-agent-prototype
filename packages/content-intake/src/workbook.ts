@@ -117,6 +117,7 @@ import { FAQ_HEADERS, QUESTION_HEADERS, SOURCE_HEADERS, TEMPLATE_VERSION, INTAKE
   IntakeFailure, failedParse, type ParseContext, type ParseResult, type Issue } from './policy.js';
 export { FAQ_HEADERS, QUESTION_HEADERS, SOURCE_HEADERS, TEMPLATE_VERSION, INTAKE_POLICY, type ParseContext,
   isParseResult, failedParse, hasUndeclaredFaqAcquisition, sourceUsesSopWorkbook, UNDECLARED_UPLOAD_SOURCE_CLAIM,
+  SOURCE_CONFIRMATION_HEADER, SOURCE_DECLARATION_V1,
   type IntakeParseContext, type SopContext, type ParseResult, type Issue, type FaqRow } from './policy.js';
 
 /** Caller supplies registered source facts; workbook strings can never grant a scope.

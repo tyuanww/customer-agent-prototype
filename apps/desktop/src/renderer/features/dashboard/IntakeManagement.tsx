@@ -159,7 +159,8 @@ function CandidateWorkflow({ view, disabled, apply, onDirty, sectionId, open, ch
   const mutable = ['awaiting-evidence', 'ready'].includes(candidate.state);
   const sourceDirty = !!versionValue || !!reason || acquisition !== null, publishDirty = !!title || !!summary;
   const legacy = candidate.publicationPolicy === 'approval-v1';
-  const sourceValid = (!view.requiresSourceAcquisition || acquisition !== null)
+  const needsAcquisition = view.sourceAcquisition?.kind === 'declare';
+  const sourceValid = view.sourceAcquisition?.kind !== 'unavailable' && (!needsAcquisition || acquisition !== null)
     && !!versionValue.trim() && !!reason.trim() && [...versionValue].length <= 128 && [...reason].length <= 512
     && (versionKind !== 'integer' || /^(0|[1-9][0-9]{0,18})$/u.test(versionValue));
   useEffect(() => {
@@ -180,7 +181,9 @@ function CandidateWorkflow({ view, disabled, apply, onDirty, sectionId, open, ch
     {view.canConfirmSource ? <fieldset disabled={disabled || view.hasDraft || publishDirty || !mutable || !view.material}>
       <legend>确认本次导出对应的来源版本</legend>
       {!view.material && <p>请先查看材料，核对本次上传内容。</p>}
-      {view.requiresSourceAcquisition && <>
+      {view.sourceAcquisition?.kind === 'confirmed' && <p>已确认来源类型 {view.sourceAcquisition.acquisition === 'feishu-export' ? '飞书导出' : '受控合成导出'}</p>}
+      {view.sourceAcquisition?.kind === 'unavailable' && <p role="status">未读到已确认的来源类型。请刷新材料后再确认。</p>}
+      {needsAcquisition && <>
         <div id={`${sectionId}-acquisition-label`}>来源类型（必填）</div>
         <Radio.Group name={`${sectionId}-acquisition`} role="radiogroup" aria-labelledby={`${sectionId}-acquisition-label`} aria-required="true"
           value={acquisition} options={[{ value: 'feishu-export', label: '飞书导出' }, { value: 'controlled-synthetic-export', label: '受控合成导出' }]}
@@ -195,7 +198,10 @@ function CandidateWorkflow({ view, disabled, apply, onDirty, sectionId, open, ch
         <p>版本最多 128 字；说明最多 512 字。递增整数须为 0 或不带前导零的正整数。</p>
       </> }]} />
       <ActionButton type="primary" disabled={!sourceValid} onClick={() => apply({ action: 'confirm-source', versionKind, versionValue, reason,
-        ...(view.requiresSourceAcquisition && acquisition ? { acquisition } : {}) })}>确认来源版本</ActionButton>
+        ...(needsAcquisition && acquisition ? { acquisition } : {}) })}>确认来源版本</ActionButton>
+      {sourceDirty && <ActionButton onClick={() => { setVersionKind('opaque'); setVersionValue(''); setReason(''); setAcquisition(null); }}>
+        清空来源输入
+      </ActionButton>}
     </fieldset> : <p>当前没有此来源的确认权限。</p>}
     </div>
     {legacy && <section hidden={open !== 'legacy'} aria-label="历史审批记录"><h2>历史审批记录</h2>

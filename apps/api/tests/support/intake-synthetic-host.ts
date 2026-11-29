@@ -85,6 +85,7 @@ type PreparedHost = HostState & { candidate: C['IntakeCandidate']; object: C['In
 type SyntheticProfile = 'existing' | 'purpose-runtime';
 type HostOptions = { afterSopAttachmentRead?: () => Promise<void>; includeSopContinuation?: boolean; includeSopQuery?: boolean; profile?: SyntheticProfile; domain?: IntakeSyntheticDomain; duplicateShopNames?: boolean; inputFormat?: 'xlsx' | 'csv'; includeSopSource?: boolean;
   includeSeats?: boolean;
+  requireSourceDeclaration?: boolean;
   includeSopCandidates?: boolean;
   includeLegacySearch?: boolean;
   configureDatabase?: (client: Awaited<ReturnType<Pg15Harness['connect']>>) => Promise<void>;
@@ -174,7 +175,7 @@ export function createIntakeSyntheticHost(options?: { prepareCandidate?: boolean
 }
 
 async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: SyntheticProfile, domain: IntakeSyntheticDomain, duplicateShopNames: boolean, inputFormat: 'xlsx' | 'csv', includeSopSource: boolean,
-  hooks: Pick<HostOptions, 'configureDatabase' | 'wrapBusinessPool' | 'wrapUsagePool' | 'observeError' | 'observeSyntheticRequest' | 'includeLegacySearch' | 'includeSopQuery' | 'includeSopContinuation' | 'afterSopAttachmentRead' | 'includeSeats' | 'includeSopCandidates'> = {}) {
+  hooks: Pick<HostOptions, 'configureDatabase' | 'wrapBusinessPool' | 'wrapUsagePool' | 'observeError' | 'observeSyntheticRequest' | 'includeLegacySearch' | 'includeSopQuery' | 'includeSopContinuation' | 'afterSopAttachmentRead' | 'includeSeats' | 'includeSopCandidates' | 'requireSourceDeclaration'> = {}) {
   if (includeSopSource && (prepareCandidate || domain !== 'product' || inputFormat !== 'xlsx')) throw new Error('SOP fixture requires an unprepared product/XLSX host');
   if (hooks.includeSopCandidates && profile !== 'purpose-runtime') throw new Error('W5 fixture requires purpose-runtime');
   const pg = new Pg15Harness();
@@ -610,6 +611,7 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
       await app.register(contentIntakeManagementRoutes, {
         auth, pool, store, report,
         ...(terminalPool ? { terminalPool } : {}),
+        requireSourceDeclaration: hooks.requireSourceDeclaration ?? false,
         ...(hooks.includeSeats === false ? {} : { seatService: createSeatServiceFromEnv(pool, seatRoot, {
           SEAT_TENANT_ID: 'tenant-a',
           SEAT_APP_ID: 'app-a',

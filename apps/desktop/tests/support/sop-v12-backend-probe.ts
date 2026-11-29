@@ -212,7 +212,7 @@ export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
       await expect(shop).toBeEnabled();
       await shop.selectOption(input.shopId);
       for (const [label, ids] of [['商品', input.selection.productIds], ['场景', input.selection.scenarioIds]] as const) {
-        await query.locator('summary').filter({ hasText: label }).click();
+        await query.locator('summary').filter({ hasText: new RegExp(`^SOP ${label}`) }).click();
         for (const id of ids) {
           const option = query.getByTitle(id, { exact: true }).getByRole('checkbox');
           await option.check();
