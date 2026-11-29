@@ -8,7 +8,7 @@ import pg from 'pg';
 const ALL_ACTIONS = Object.freeze([
   'query', 'content-manage', 'import', 'source-confirm', 'review', 'publish', 'candidate-cancel', 'rollback',
 ]);
-const FAQ_ROOT_ACTIONS = Object.freeze(['import', 'source-confirm', 'review', 'publish']);
+const FAQ_ROOT_ACTIONS = Object.freeze(['content-manage', 'import', 'source-confirm', 'review', 'publish']);
 const FAQ_DOMAINS = Object.freeze(['presale', 'campaign', 'aftersale', 'product']);
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const DEFAULT_REASON = '运营主账号的根授权：由受控 bootstrap 写入，用于逐个授权他人。';
@@ -16,7 +16,7 @@ const DEFAULT_REASON = '运营主账号的根授权：由受控 bootstrap 写入
 export function parseArguments(argv) {
   const options = { dryRun: false, actions: ALL_ACTIONS, scopes: null, sources: null,
     expiresDays: 30, reason: DEFAULT_REASON, principal: null, repairPolicy: null,
-    renewQueryRoots: false, renewFaqRoots: false, grantIds: null };
+    renewQueryRoots: false, renewFaqRoots: false, allowFaqSourceAllocation: false, grantIds: null };
   const seen = new Set();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -25,6 +25,7 @@ export function parseArguments(argv) {
     if (argument === '--dry-run') { options.dryRun = true; continue; }
     if (argument === '--renew-query-roots') { options.renewQueryRoots = true; continue; }
     if (argument === '--renew-faq-roots') { options.renewFaqRoots = true; continue; }
+    if (argument === '--allow-faq-source-allocation') { options.allowFaqSourceAllocation = true; continue; }
     if (!['--principal', '--actions', '--scopes', '--sources', '--expires-days', '--reason', '--repair-query-policy', '--grant-ids'].includes(argument)) {
       throw new Error(`unknown argument ${argument}`);
     }
@@ -59,6 +60,9 @@ export function parseArguments(argv) {
   if ([...options.reason].length < 1 || [...options.reason].length > 512) throw new Error('reason must contain 1 to 512 characters');
   if (options.sources && (!seen.has('--actions') || !seen.has('--scopes'))) {
     throw new Error('--sources requires explicit --actions and --scopes');
+  }
+  if (options.allowFaqSourceAllocation && !options.renewFaqRoots) {
+    throw new Error('--allow-faq-source-allocation requires --renew-faq-roots');
   }
   if (options.renewFaqRoots) {
     if (options.repairPolicy || options.renewQueryRoots || !options.grantIds
@@ -277,6 +281,25 @@ function planFaqReplacement(original, current, admin, signer, options, stamp) {
     expiresAt: current?.expires_at ?? stamp.expires_at };
 }
 
+function faqSuccessorId(kind, previousGrantId) {
+  return `grant_${kind}_${createHash('sha256').update(previousGrantId).digest('hex')}`;
+}
+
+function planFaqSourceAllocation(business, current, scopeRoot, admin, signer, options) {
+  if (current && (!canonicalFaqRoot(current, admin, signer) || !current.live || !current.approved_duration
+    || current.kind !== 'allocation' || current.scope_id !== business.scopeId || current.source_id !== business.sourceId
+    || current.action !== business.action || current.reason !== options.reason
+    || current.starts_at.getTime() !== business.startsAt.getTime()
+    || current.expires_at.getTime() !== business.expiresAt.getTime())) {
+    throw new Error('FAQ_RENEWAL_CONFLICT');
+  }
+  return { kind: 'allocation', action: business.action, scopeId: business.scopeId, sourceId: business.sourceId,
+    previousGrantId: null, basisBusinessGrantId: business.previousGrantId, overlappingScopeAllocationId: scopeRoot?.grant_id ?? null,
+    newGrantId: faqSuccessorId('faq_source_allocation', business.previousGrantId),
+    decision: current ? 'keep' : 'create', existingGrantId: current?.grant_id ?? null,
+    startsAt: business.startsAt, expiresAt: business.expiresAt };
+}
+
 async function planFaqRenewals(client, options, admin, stamp, signer, sources) {
   // The older SOP alias shares the FAQ scope, template and rule, but has its own mapping marker.
   if (sources.some(source => !FAQ_DOMAINS.includes(source.domain) || !['v2-preview', 'v2-active'].includes(source.mode)
@@ -285,9 +308,8 @@ async function planFaqRenewals(client, options, admin, stamp, signer, sources) {
     throw new Error('FAQ_RENEWAL_SOURCE_INELIGIBLE');
   }
   // Each expired root has one successor. A later approval must name the latest expired root.
-  const successors = new Map(options.grantIds.map(id =>
-    [id, `grant_renew_faq_${createHash('sha256').update(id).digest('hex')}`]));
-  const rows = await readFaqRoots(client, options, admin, stamp.at, [...options.grantIds, ...successors.values()]);
+  const ids = options.grantIds.flatMap(id => [id, faqSuccessorId('renew_faq', id), faqSuccessorId('faq_source_allocation', id)]);
+  const rows = await readFaqRoots(client, options, admin, stamp.at, ids);
   const byId = new Map(rows.map(row => [row.grant_id, row]));
   const originals = new Map();
   for (const id of options.grantIds) {
@@ -300,7 +322,7 @@ async function planFaqRenewals(client, options, admin, stamp, signer, sources) {
     originals.set(key, row);
   }
   const replacement = original => {
-    const newGrantId = successors.get(original.grant_id);
+    const newGrantId = faqSuccessorId('renew_faq', original.grant_id);
     return { ...planFaqReplacement(original, byId.get(newGrantId), admin, signer, options, stamp), newGrantId };
   };
 
@@ -320,17 +342,26 @@ async function planFaqRenewals(client, options, admin, stamp, signer, sources) {
       } else {
         const scopeRoots = matches.filter(row => row.kind === 'allocation' && row.source_id === null
           && row.live && canonicalFaqRoot(row, admin, signer));
-        if (scopeRoots.length !== 1) throw new Error('FAQ_RENEWAL_ROOTS_INELIGIBLE');
-        const [scope] = scopeRoots;
-        allocation = { kind: 'allocation', action, scopeId, sourceId: null, coveredSourceId: sourceId,
-          previousGrantId: null, newGrantId: null, decision: 'keep', existingGrantId: scope.grant_id,
-          startsAt: scope.starts_at, expiresAt: scope.expires_at };
+        const [scopeRoot] = scopeRoots;
+        const exact = byId.get(faqSuccessorId('faq_source_allocation', business.previousGrantId));
+        if (scopeRoots.length > 1 || (!scopeRoot && !(options.allowFaqSourceAllocation && exact))) {
+          throw new Error('FAQ_RENEWAL_ROOTS_INELIGIBLE');
+        }
+        if (options.allowFaqSourceAllocation && (exact || scopeRoot.expires_at < business.expiresAt)) {
+          // A short scope allocation may already have children in other sources. Leave it intact.
+          allocation = planFaqSourceAllocation(business, exact, scopeRoot, admin, signer, options);
+        } else {
+          allocation = { kind: 'allocation', action, scopeId, sourceId: null, coveredSourceId: sourceId,
+            previousGrantId: null, newGrantId: null, decision: 'keep', existingGrantId: scopeRoot.grant_id,
+            startsAt: scopeRoot.starts_at, expiresAt: scopeRoot.expires_at };
+        }
       }
       if (allocation.startsAt > business.startsAt || allocation.expiresAt < business.expiresAt) {
         throw new Error('FAQ_RENEWAL_ALLOCATION_WINDOW_TOO_SHORT');
       }
       for (const item of [allocation, business]) {
         if (matches.some(row => row.kind === item.kind && row.grant_id !== item.existingGrantId
+          && row.grant_id !== item.overlappingScopeAllocationId
           && row.revoked_at === null && !row.expired && row.starts_at < business.expiresAt)) {
           throw new Error('FAQ_RENEWAL_CONFLICT');
         }
@@ -359,7 +390,7 @@ async function assertFaqRenewal(client, options, admin, signer, plan) {
       || row.kind !== item.kind || row.action !== item.action
       || row.scope_id !== item.scopeId || row.source_id !== item.sourceId
       || row.starts_at.getTime() !== item.startsAt.getTime() || row.expires_at.getTime() !== item.expiresAt.getTime()
-      || (item.previousGrantId !== null && (!row.approved_duration || row.reason !== options.reason))
+      || ((item.previousGrantId !== null || item.basisBusinessGrantId) && (!row.approved_duration || row.reason !== options.reason))
       || (item.kind === 'business' && effective.filter(a =>
         a.action === item.action && a.scope_id === item.scopeId && a.source_id === item.sourceId).length !== 1);
   })) throw new Error('FAQ_RENEWAL_POSTCONDITION_FAILED');
