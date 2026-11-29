@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { parseProductReleaseTag } from './product-release-tag.mjs';
 
 import {
   manifestFromRelease,
@@ -146,6 +147,19 @@ test('the official page refuses drafts and prereleases even with both package as
   }
 });
 
+test('a release revision keeps the product version and rejects ambiguous tags', () => {
+  const tag = 'v0.3.25-r2';
+  assert.deepEqual(parseProductReleaseTag(tag), { tag, version: '0.3.25', revision: 2 });
+  assert.equal(parseProductReleaseTag('v0.3.25').revision, 1);
+  assert.deepEqual(manifestFromRelease({ ...RELEASE_0325, tagName: tag }),
+    { ...manifestFromRelease(RELEASE_0325), tag });
+  for (const invalid of ['v0.3.25-r1', 'v0.3.25-r02', 'v0.3.25-r0', 'v0.3.25-r9007199254740992', '0.3.25-r2', 'v0.3.25-beta.2']) {
+    assert.throws(() => parseProductReleaseTag(invalid), /unexpected release tag/u);
+  }
+  assert.throws(() => renderIndex(indexFixture(), { ...manifestFromRelease(RELEASE_0325), tag: 'v0.3.26-r2' }),
+    /release tag disagrees/u);
+});
+
 test('manifestFromRelease refuses multiple published assets for a platform in either order', () => {
   for (const platform of PUBLISHED_PLATFORMS) {
     const original = RELEASE_0325.assets.find((asset) => platformOf(asset.name) === platform);
@@ -187,6 +201,27 @@ test('renderIndex and renderWindows are idempotent', () => {
   assert.equal(renderIndex(index, manifest), index);
   const windows = renderWindows(windowsFixture(), manifest);
   assert.equal(renderWindows(windows, manifest), windows);
+});
+
+test('renderIndex binds the setup instructions to the live Mac link and refreshes formatted instructions', () => {
+  const manifest = manifestFromRelease(RELEASE_0325);
+  const archived = '<!-- <a href="https://github.com/tyuanww/customer-agent-prototype/releases/download/v0.2.0/archived-mac-universal.dmg">下载 · 1.0 MB</a> -->';
+  const oldInstructions = '<p id="mac-production-setup" class="platform-meta"><strong>旧配置说明</strong></p>';
+  const page = indexFixture().replace(/<a class="btn btn-ghost" href="([^"]+)">/u,
+    (_tag, url) => `${archived}\n${oldInstructions}\n<a class="btn btn-ghost" aria-describedby='existing' href='${url}'>`);
+  const rendered = renderIndex(page, manifest);
+  assert.ok(rendered.includes(archived));
+  assert.match(rendered, /<p id="mac-production-setup" class="platform-meta">首次连接正式环境前，请联系部署员下发连接配置。配置通过后，在软件中选择飞书登录。<\/p>/u);
+  assert.match(rendered,
+    /<a class="btn btn-ghost" href='[^']+\/v0\.3\.25\/[^']+\.dmg' aria-describedby="existing mac-production-setup">下载 · 213\.5 MB<\/a>/u);
+  assert.equal(renderIndex(rendered, manifest), rendered);
+});
+
+test('renderIndex rejects a Mac download that exists only in a comment or appears twice in the panel', () => {
+  const manifest = manifestFromRelease(RELEASE_0325);
+  const link = /<a class="btn btn-ghost"[^>]+>[^<]*<\/a>/u;
+  assert.throws(() => renderIndex(indexFixture().replace(link, '<!-- $& -->'), manifest), /no longer links the mac asset/u);
+  assert.throws(() => renderIndex(indexFixture().replace(link, '$&$&'), manifest), /exactly one active Mac download link/u);
 });
 
 test('renderIndex fails loudly when the page loses a panel or a chip', () => {
@@ -278,6 +313,13 @@ test('--check reports staleness without writing', () => {
   assert.match(readFileSync(path.join(dir, 'index.html'), 'utf8'), /0\.3\.24/u, 'check mode leaves the file alone');
 });
 
+test('updateDownloadPages validates both pages before changing either one', () => {
+  const dir = writeFixtureDir();
+  writeFileSync(path.join(dir, 'windows.html'), '<html>missing download link</html>');
+  assert.throws(() => updateDownloadPages({ dir, manifest: manifestFromRelease(RELEASE_0325) }), /links no release asset/u);
+  assert.equal(readFileSync(path.join(dir, 'index.html'), 'utf8'), indexFixture());
+});
+
 test('the CLI republishes a stale page from a manifest', () => {
   const dir = writeFixtureDir();
   const manifestPath = path.join(dir, 'manifest.json');
@@ -313,6 +355,31 @@ test('updateDownloadPages publishes an older release only when told to', () => {
   const older = manifestFromRelease(RELEASE_039);
   assert.deepEqual(updateDownloadPages({ dir, manifest: older, allowDowngrade: true }).sort(), ['index.html', 'windows.html']);
   assert.match(readFileSync(path.join(dir, 'index.html'), 'utf8'), /v0\.3\.9/u);
+});
+
+test('the revision updates both pages while a same-version older release cannot overwrite them', () => {
+  const dir = writeFixtureDir();
+  const base = manifestFromRelease(RELEASE_0325);
+  const revision = manifestFromRelease({ ...RELEASE_0325, tagName: 'v0.3.25-r2' });
+  updateDownloadPages({ dir, manifest: base });
+  assert.deepEqual(updateDownloadPages({ dir, manifest: revision }).sort(), ['index.html', 'windows.html']);
+  assert.deepEqual(updateDownloadPages({ dir, manifest: revision }), []);
+  const index = readFileSync(path.join(dir, 'index.html'), 'utf8');
+  const windows = readFileSync(path.join(dir, 'windows.html'), 'utf8');
+  assert.match(index, /class="kicker">v0\.3\.25<\/p>/u);
+  assert.match(index, /download\/v0\.3\.25-r2\/[^"]+-mac-universal-UNSIGNED\.dmg/u);
+  assert.equal(windows.split('/download/v0.3.25-r2/').length - 1, 2);
+  assert.throws(() => updateDownloadPages({ dir, manifest: base }), /refusing to publish the older v0\.3\.25/u);
+  assert.equal(readFileSync(path.join(dir, 'index.html'), 'utf8'), index);
+  assert.equal(readFileSync(path.join(dir, 'windows.html'), 'utf8'), windows);
+});
+
+test('a page with mixed release revisions fails validation before both pages are written', () => {
+  const dir = writeFixtureDir();
+  const index = indexFixture().replace(/v0\.3\.24(\/[^"]+-mac-universal-UNSIGNED\.dmg)/u, 'v0.3.24-r2$1');
+  writeFileSync(path.join(dir, 'index.html'), index);
+  assert.throws(() => updateDownloadPages({ dir, manifest: manifestFromRelease(RELEASE_0325) }), /links multiple releases/u);
+  assert.equal(readFileSync(path.join(dir, 'windows.html'), 'utf8'), windowsFixture());
 });
 
 test('the CLI reports the resolved version and refuses a downgrade', () => {

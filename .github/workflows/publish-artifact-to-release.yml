@@ -26,6 +26,16 @@ jobs:
           fetch-depth: 0
           ref: refs/tags/${{ inputs.tag }}
 
+      - name: Check out the publisher from the workflow revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tool
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
       - name: Resolve the successful full CI run
         id: resolve
         env:
@@ -33,12 +43,8 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -eu
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "tag must look like vX.Y.Z: $TAG" >&2
-            exit 1
-          fi
-
-          test "$TAG" = "v$(cat VERSION)" || {
+          PRODUCT_VERSION="$(node release-tool/scripts/product-release-tag.mjs "$TAG")"
+          test "$PRODUCT_VERSION" = "$(cat VERSION)" || {
             echo "tag $TAG disagrees with the checked-out VERSION" >&2
             exit 1
           }
@@ -56,7 +62,7 @@ jobs:
           }
 
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
-          printf 'run_id=%s\nexpected_sha=%s\n' "$RUN_ID" "$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
+          printf 'run_id=%s\nexpected_sha=%s\nproduct_version=%s\n' "$RUN_ID" "$EXPECTED_SHA" "$PRODUCT_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Download all CI artifacts from that commit
         uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
@@ -70,10 +76,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
           EXPECTED_SHA: ${{ steps.resolve.outputs.expected_sha }}
+          VERSION: ${{ steps.resolve.outputs.product_version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          VERSION="${TAG#v}"
           WINDOWS=(package/windows-local-unsigned/*-"$VERSION"-win-x64-UNSIGNED.exe)
           MAC=(package/mac-local-unsigned/*-"$VERSION"-mac-universal-UNSIGNED.dmg)
           LINUX=(package/linux-local-unsigned/*-"$VERSION"-linux-x86_64-UNSIGNED.AppImage)

@@ -30,6 +30,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { parseProductReleaseTag } from './product-release-tag.mjs';
 
 export const RELEASE_REPO = 'tyuanww/customer-agent-prototype';
 export const PUBLISHED_PLATFORMS = Object.freeze(['win', 'mac']);
@@ -88,8 +89,7 @@ export function formatDateZh(iso) {
  */
 export function manifestFromRelease(release) {
   if (!release || typeof release !== 'object') throw new Error('release payload must be an object');
-  const version = String(release.tagName ?? '').replace(/^v/u, '');
-  if (!/^\d+\.\d+\.\d+$/u.test(version)) throw new Error(`unexpected release tag: ${String(release.tagName)}`);
+  const { tag, version } = parseProductReleaseTag(release.tagName);
   if (release.isDraft !== false || release.isPrerelease !== false) {
     throw new Error(`release v${version} must be a published stable release`);
   }
@@ -108,7 +108,13 @@ export function manifestFromRelease(release) {
   for (const platform of PUBLISHED_PLATFORMS) {
     if (!assets[platform]) throw new Error(`release v${version} is missing its ${platform} asset`);
   }
-  return { version, date: formatDateZh(release.publishedAt), assets };
+  return { version, tag, date: formatDateZh(release.publishedAt), assets };
+}
+
+function releaseIdentity(manifest) {
+  const identity = parseProductReleaseTag(manifest.tag ?? `v${manifest.version}`);
+  if (identity.version !== manifest.version) throw new Error('release tag disagrees with the manifest product version');
+  return identity;
 }
 
 /**
@@ -118,15 +124,15 @@ export function manifestFromRelease(release) {
  * one.
  */
 function replaceAfterId(html, panelId, pattern, replacement, label) {
-  const anchor = html.indexOf(`id="${panelId}"`);
+  const liveMarkup = maskComments(html);
+  const anchor = liveMarkup.indexOf(`id="${panelId}"`);
   if (anchor === -1) throw new Error(`download page is missing the ${panelId} panel`);
-  const boundary = html.indexOf('id="panel-', anchor + 1);
+  const boundary = liveMarkup.indexOf('id="panel-', anchor + 1);
   const end = boundary === -1 ? html.length : boundary;
-  const region = html.slice(anchor, end);
-  // Match and replace separately: a correct value yielding an identical string
-  // is a no-op, not a missing panel.
-  if (!pattern.test(region)) throw new Error(`${panelId}: could not find ${label}`);
-  return html.slice(0, anchor) + region.replace(pattern, replacement) + html.slice(end);
+  const match = pattern.exec(liveMarkup.slice(anchor, end));
+  if (!match) throw new Error(`${panelId}: could not find ${label}`);
+  const offset = anchor + match.index;
+  return html.slice(0, offset) + replacement + html.slice(offset + match[0].length);
 }
 
 /**
@@ -135,7 +141,12 @@ function replaceAfterId(html, panelId, pattern, replacement, label) {
  * a page pointing anywhere else simply not match, so the URL rewrite vanished
  * without a word.
  */
-const RELEASE_URL = /https:\/\/github\.com\/([^/\s"]+)\/([^/\s"]+)\/releases\/download\/v([^/"]+)\/([^"]+)/gu;
+const RELEASE_URL = /https:\/\/github\.com\/([^/\s"'<>]+)\/([^/\s"'<>]+)\/releases\/download\/v([^/\s"'<>]+)\/([^/\s"'<>]+)/gu;
+const COMMENTS = /(<!--[\s\S]*?-->)/gu;
+
+function maskComments(html) {
+  return html.replace(COMMENTS, comment => ' '.repeat(comment.length));
+}
 
 /** The versions a page mentions. A page should describe exactly one release. */
 const PAGE_VERSIONS = /\bv(\d+\.\d+\.\d+)\b/gu;
@@ -150,13 +161,14 @@ const PAGE_VERSIONS = /\bv(\d+\.\d+\.\d+)\b/gu;
  * download. Everything is checked before anything is written.
  */
 function applyReleaseIdentity(html, manifest, required) {
-  const versions = new Set(html.match(PAGE_VERSIONS) ?? []);
+  const { tag } = releaseIdentity(manifest);
+  const versions = new Set(maskComments(html).match(PAGE_VERSIONS) ?? []);
   if (versions.size > 1) {
     throw new Error(`page carries more than one version: ${[...versions].sort().join(', ')}`);
   }
 
   const seen = new Set();
-  const rewritten = html.replace(RELEASE_URL, (_match, owner, repo, _version, oldName) => {
+  const rewriteUrl = (_match, owner, repo, _version, oldName) => {
     if (`${owner}/${repo}` !== RELEASE_REPO) {
       throw new Error(`page links a release on ${owner}/${repo}, but this script publishes ${RELEASE_REPO}`);
     }
@@ -166,17 +178,20 @@ function applyReleaseIdentity(html, manifest, required) {
       throw new Error(`page links the unsupported ${platform} platform`);
     }
     seen.add(platform);
-    return `${RELEASE_BASE}/v${manifest.version}/${manifest.assets[platform].name}`;
-  });
+    return `${RELEASE_BASE}/${tag}/${manifest.assets[platform].name}`;
+  };
+  const rewritten = html.split(COMMENTS).map((part, index) => index % 2 === 0
+    ? part.replace(RELEASE_URL, rewriteUrl)
+      .replace(PAGE_VERSIONS, `v${manifest.version}`)
+      .replace(/Demo-\d+\.\d+\.\d+-/gu, `Demo-${manifest.version}-`)
+    : part).join('');
 
   if (seen.size === 0) throw new Error('page links no release asset at all');
   for (const platform of required) {
     if (!seen.has(platform)) throw new Error(`page no longer links the ${platform} asset`);
   }
 
-  return rewritten
-    .replace(/Demo-\d+\.\d+\.\d+-/gu, `Demo-${manifest.version}-`)
-    .replace(PAGE_VERSIONS, `v${manifest.version}`);
+  return rewritten;
 }
 
 /** The `data-copy` chip: full digest in the attribute, `first8…last8` as text. */
@@ -185,24 +200,52 @@ function digestChip(sha256) {
 }
 
 // Keep this prerequisite next to the button, including for keyboard and screen reader users.
-const MAC_SETUP_DESCRIPTION = '<p class="platform-meta" id="mac-production-setup">首次连接正式环境前，请联系部署员下发连接配置。配置通过后，在软件中选择飞书登录。</p>';
+const MAC_SETUP_ID = 'mac-production-setup';
+const MAC_SETUP_TEXT = '首次连接正式环境前，请联系部署员下发连接配置。配置通过后，在软件中选择飞书登录。';
+const MAC_TAGS = /<(?:a|p)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/giu;
+const TAG_ATTRIBUTE = /\s+([^\s=/>"'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+)))?/gu;
 
-function addMacSetupInstructions(html) {
-  let next = replaceAfterId(html, 'panel-mac', /<a([^>]*\/releases\/download\/[^>]*)>/u, (tag, attributes) => {
-    const describedBy = /aria-describedby="([^"]*)"/u.exec(attributes);
-    if (describedBy?.[1].split(/\s+/u).includes('mac-production-setup')) return tag;
-    if (describedBy) {
-      const ids = [describedBy[1], 'mac-production-setup'].filter(Boolean).join(' ');
-      return tag.replace(describedBy[0], `aria-describedby="${ids}"`);
-    }
-    return `<a${attributes} aria-describedby="mac-production-setup">`;
-  }, 'macOS download link');
-  if (next.includes('id="mac-production-setup"')) {
-    return next.replace(/<p class="platform-meta" id="mac-production-setup">[^<]*<\/p>/u, MAC_SETUP_DESCRIPTION);
+function tagAttributes(tag) {
+  return [...tag.matchAll(TAG_ATTRIBUTE)].map(match => ({
+    name: match[1].toLowerCase(), value: match[2] ?? match[3] ?? match[4],
+    start: match.index, end: match.index + match[0].length,
+  }));
+}
+
+function addMacSetupInstructions(html, macUrl) {
+  const liveMarkup = maskComments(html);
+  const panelStart = liveMarkup.indexOf('id="panel-mac"');
+  const nextPanel = liveMarkup.indexOf('id="panel-', panelStart + 1);
+  const panelEnd = nextPanel === -1 ? html.length : nextPanel;
+  const inPanel = ({ start }) => start > panelStart && start < panelEnd;
+  const tags = [...liveMarkup.matchAll(MAC_TAGS)].map(match => ({
+    start: match.index, end: match.index + match[0].length, tag: match[0], fields: tagAttributes(match[0]),
+  }));
+  const links = tags.filter(tag => inPanel(tag) && /^<a\b/iu.test(tag.tag)
+    && tag.fields.some(field => field.name === 'href' && field.value === macUrl));
+  if (links.length !== 1) throw new Error('panel-mac: expected exactly one active Mac download link');
+  const [link] = links;
+  const previous = link.fields.filter(field => field.name === 'aria-describedby');
+  const ids = new Set(previous.flatMap(field => field.value?.trim().split(/\s+/u).filter(Boolean) ?? []));
+  ids.add(MAC_SETUP_ID);
+  const tagWithoutDescriptions = previous.reduceRight((tag, field) => tag.slice(0, field.start) + tag.slice(field.end), link.tag);
+  const linked = tagWithoutDescriptions.replace(/>$/u, ` aria-describedby="${[...ids].join(' ').replaceAll('"', '&quot;')}">`);
+
+  const descriptions = tags.filter(tag => tag.fields.some(field => field.name === 'id' && field.value === MAC_SETUP_ID));
+  if (descriptions.length > 1 || descriptions.some(tag => !inPanel(tag) || !/^<p\b/iu.test(tag.tag))) {
+    throw new Error('panel-mac: expected one Mac setup paragraph in the panel');
   }
-  next = replaceAfterId(next, 'panel-mac', /<p class="platform-meta">[^<]*<\/p>/u,
-    (meta) => `${meta}\n                  ${MAC_SETUP_DESCRIPTION}`, 'macOS platform meta');
-  return next;
+  const [description] = descriptions;
+  const edits = [{ start: link.start, end: link.end, value: linked }];
+  if (description) {
+    const close = /<\/p\s*>/iu.exec(liveMarkup.slice(description.end, panelEnd));
+    if (!close) throw new Error('panel-mac: Mac setup paragraph is unclosed');
+    edits.push({ start: description.end, end: description.end + close.index, value: MAC_SETUP_TEXT });
+  } else {
+    edits.push({ start: link.start, end: link.start, value: `<p class="platform-meta" id="${MAC_SETUP_ID}">${MAC_SETUP_TEXT}</p>\n                  ` });
+  }
+  return edits.sort((a, b) => b.start - a.start || b.end - a.end)
+    .reduce((markup, edit) => markup.slice(0, edit.start) + edit.value + markup.slice(edit.end), html);
 }
 
 /** `index.html` carries the panels, hero size, checksum chips and the date. */
@@ -239,7 +282,7 @@ export function renderIndex(html, manifest) {
       'platform meta size',
     );
   }
-  return addMacSetupInstructions(next);
+  return addMacSetupInstructions(next, `${RELEASE_BASE}/${releaseIdentity(manifest).tag}/${manifest.assets.mac.name}`);
 }
 
 /** `windows.html` is a one-line redirect: identity plus the version string. */
@@ -259,8 +302,17 @@ export function compareVersions(left, right) {
 
 /** The version a page advertises right now, or null when it carries none. */
 export function publishedVersion(html) {
-  const match = /\bv(\d+\.\d+\.\d+)\b/u.exec(String(html));
+  const match = /\bv(\d+\.\d+\.\d+)\b/u.exec(maskComments(String(html)));
   return match ? match[1] : null;
+}
+
+function publishedRelease(html) {
+  const tags = new Set([...maskComments(html).matchAll(RELEASE_URL)]
+    .filter(match => `${match[1]}/${match[2]}` === RELEASE_REPO)
+    .map(match => `v${match[3]}`));
+  if (tags.size > 1) throw new Error('page links multiple releases');
+  const [tag] = tags;
+  return tag ? parseProductReleaseTag(tag) : null;
 }
 
 /**
@@ -272,6 +324,7 @@ export function publishedVersion(html) {
  * do, but it must not quietly walk the official page backwards.
  */
 export function updateDownloadPages({ dir, manifest, check = false, allowDowngrade = false }) {
+  const target = releaseIdentity(manifest);
   const changes = [];
   const files = [
     ['index.html', renderIndex],
@@ -280,19 +333,20 @@ export function updateDownloadPages({ dir, manifest, check = false, allowDowngra
   for (const [name, render] of files) {
     const file = path.join(dir, name);
     const before = readFileSync(file, 'utf8');
-    const current = publishedVersion(before);
-    if (!allowDowngrade && current !== null && compareVersions(manifest.version, current) < 0) {
+    const current = publishedRelease(before);
+    const order = current ? compareVersions(target.version, current.version) || target.revision - current.revision : 0;
+    if (!allowDowngrade && order < 0) {
       throw new Error(
-        `${name} advertises v${current}; refusing to publish the older v${manifest.version}` +
+        `${name} advertises ${current.tag}; refusing to publish the older ${target.tag}` +
           ' (pass --allow-downgrade to intend it)',
       );
     }
     const after = render(before, manifest);
     if (before === after) continue;
-    changes.push(name);
-    if (!check) writeFileSync(file, after);
+    changes.push({ name, file, after });
   }
-  return changes;
+  if (!check) for (const change of changes) writeFileSync(change.file, change.after);
+  return changes.map(change => change.name);
 }
 
 /** `gh release view --json ...` for one tag, using the caller's GH_TOKEN. */
@@ -332,7 +386,12 @@ function loadManifest(options) {
     const raw = options.manifest === '-' ? readFileSync(0, 'utf8') : readFileSync(options.manifest, 'utf8');
     return JSON.parse(raw);
   }
-  if (options.fromRelease) return manifestFromRelease(fetchRelease(options.fromRelease));
+  if (options.fromRelease) {
+    const tag = parseProductReleaseTag(options.fromRelease).tag;
+    const manifest = manifestFromRelease(fetchRelease(tag));
+    if (manifest.tag !== tag) throw new Error('resolved release tag does not match the requested tag');
+    return manifest;
+  }
   throw new Error('pass --from-release <tag> or --manifest <file|->');
 }
 

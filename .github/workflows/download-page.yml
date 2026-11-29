@@ -53,11 +53,14 @@ jobs:
         with:
           node-version: 24
 
-      - name: Require the production API to match the download version
-        run: node tool/scripts/ops/production-smoke.mjs --expected-version "${RELEASE_TAG#v}"
+      - name: Require the production API to match the download version and query mode
+        run: |
+          set -eu
+          PRODUCT_VERSION="$(node tool/scripts/product-release-tag.mjs "$RELEASE_TAG")"
+          node tool/scripts/ops/production-smoke.mjs --expected-version "$PRODUCT_VERSION" --expected-query-mode intake-compat
 
       - name: Rewrite the page from the release
-        run: node tool/scripts/update-download-page.mjs --dir pages --from-release "$RELEASE_TAG" --version-out "$RUNNER_TEMP/published-version"
+        run: node tool/scripts/update-download-page.mjs --dir pages --from-release "$RELEASE_TAG"
 
       - name: Commit and push when the page moved
         working-directory: pages
@@ -80,6 +83,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- index.html windows.html
-          # The version the script resolved and validated, not the raw tag.
-          git commit -m "chore(download): publish v$(cat "$RUNNER_TEMP/published-version")"
+          # The generator checks that the selected release matches this tag.
+          git commit -m "chore(download): publish $RELEASE_TAG"
           git push
