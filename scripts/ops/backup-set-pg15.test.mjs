@@ -34,6 +34,7 @@ import {
   acquireBackupLock,
   createBackupSet,
   extractObjectArchive,
+  inspectObjectArchive,
   verifyBackupSet,
   readRuntimeContentFingerprint,
 } from './backup-set.mjs';
@@ -793,6 +794,108 @@ test('backup exclusion releases after success, failure, and a killed owner', {
     if (release) await release();
     harness.stop();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('backup keeps concurrent object and receipt publication for the next backup', {
+  skip: enabled ? false : 'set CUSTOMER_AGENT_BACKUP_PG15_INTEGRATION=1',
+  timeout: 60_000,
+}, async () => {
+  const root = mkdtempSync(path.join(realpathSync('/tmp'), 'customer-agent-backup-upload-'));
+  const harness = new Pg15Harness({ socketDirectory: path.join(root, 'socket') });
+  let client;
+  try {
+    harness.start();
+    const database = harness.createDatabase(databaseName);
+    client = await harness.connect(database.config);
+    await applyMigrationPrefix(client, 75);
+
+    const stackRoot = path.join(root, 'stack');
+    const backupRoot = path.join(root, 'backups');
+    const objectStore = path.join(root, 'object-store');
+    const wrapperBin = path.join(root, 'bin');
+    for (const directory of [
+      stackRoot, backupRoot, wrapperBin,
+      path.join(objectStore, 'objects'), path.join(objectStore, 'batches'), path.join(objectStore, 'tmp'),
+    ]) {
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+    }
+    writeFileSync(path.join(stackRoot, 'profile.json'), JSON.stringify({
+      version: 1,
+      stackRoot,
+      databaseName: database.name,
+      pgPort: harness.port,
+      pgSocketDirectory: harness.socket,
+      objectStoreDirectory: objectStore,
+    }), { mode: 0o600 });
+
+    const objectId = `obj_${'3'.repeat(64)}`;
+    const importBatchId = 'imp_backup_upload_0001';
+    const objectPath = `objects/${objectId}`;
+    const receiptPath = `batches/${importBatchId}.json`;
+    const payload = 'synthetic upload published during tar startup\n';
+    const receipt = JSON.stringify({
+      importBatchId,
+      objectId,
+      sourceType: 'csv',
+      sha256: sha256(payload),
+      sizeBytes: Buffer.byteLength(payload),
+      sourceBindingHash: sha256('synthetic-source-binding'),
+      sourceBindings: [{ domain: 'product', source_version_id: 'srcv_backup_upload' }],
+    });
+    writeFileSync(path.join(wrapperBin, 'tar'), `#!/usr/bin/env node
+const { execFileSync } = require('node:child_process');
+const { renameSync, writeFileSync } = require('node:fs');
+const pending = ${JSON.stringify(path.join(objectStore, 'tmp', 'upload.part'))};
+writeFileSync(pending, ${JSON.stringify(payload)}, { mode: 0o600 });
+renameSync(pending, ${JSON.stringify(path.join(objectStore, objectPath))});
+writeFileSync(pending, ${JSON.stringify(receipt)}, { mode: 0o600 });
+renameSync(pending, ${JSON.stringify(path.join(objectStore, receiptPath))});
+execFileSync('tar', process.argv.slice(2), {
+  stdio: 'inherit', env: { ...process.env, PATH: ${JSON.stringify(process.env.PATH)} },
+});
+`, { mode: 0o755 });
+
+    const environment = {
+      ...harness.environment,
+      CUSTOMER_AGENT_STACK_ROOT: stackRoot,
+      CUSTOMER_AGENT_BACKUP_ROOT: backupRoot,
+      CUSTOMER_AGENT_BACKUP_COPY_TO: '',
+      CUSTOMER_AGENT_BACKUP_KEEP: '1',
+      CUSTOMER_AGENT_BACKUP_USER: harness.owner,
+      CUSTOMER_AGENT_PG15_BIN: pg15Bin(),
+    };
+    const cli = path.join(testDirectory, 'backup-set.mjs');
+    runCli(process.execPath, [cli, 'backup'], {
+      ...environment,
+      PATH: [wrapperBin, environment.PATH].join(path.delimiter),
+    }, [3]);
+    const [first] = backupSets(backupRoot);
+    const beforeUpload = await verifyBackupSet(first);
+    assert.deepEqual(beforeUpload.manifest.objects.files, []);
+    assert.deepEqual(beforeUpload.manifest.objects.receipts, []);
+    const firstArchive = inspectObjectArchive(path.join(first, OBJECTS_ARCHIVE_FILE));
+    assert.deepEqual(firstArchive.map((entry) => entry.name).sort(), ['batches', 'objects']);
+    assert.equal(readFileSync(path.join(objectStore, objectPath), 'utf8'), payload);
+    assert.equal(readFileSync(path.join(objectStore, receiptPath), 'utf8'), receipt);
+
+    const orphanId = `obj_${'4'.repeat(64)}`;
+    writeFileSync(path.join(objectStore, 'objects', orphanId), 'synthetic unreferenced object\n', { mode: 0o600 });
+    runCli(process.execPath, [cli, 'backup'], environment, [3]);
+    const sets = backupSets(backupRoot);
+    assert.equal(sets.length, 2);
+    const second = sets.find((directory) => directory !== first);
+    const afterUpload = await verifyBackupSet(second);
+    assert.deepEqual(afterUpload.manifest.objects.files.map((file) => file.path), [objectPath, `objects/${orphanId}`]);
+    assert.deepEqual(afterUpload.manifest.objects.receipts.map((file) => file.receiptPath), [receiptPath]);
+    assert.deepEqual(afterUpload.manifest.objects.unreferencedObjectIds, [orphanId]);
+  } finally {
+    try {
+      await client?.end();
+    } finally {
+      harness.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
