@@ -164,13 +164,14 @@ business grant 不允许自签。脚本复用同 tenant/app 已存在的规范 `
 
 ## 续期已到期的主账号 FAQ 授权
 
-取得按来源、动作和期限批准的续期决定后，使用 `--renew-faq-roots`。显式提供 `--principal`、`--actions`、`--scopes`、`--sources`、`--grant-ids`、`--expires-days` 和 `--reason`。动作限 `import`、`source-confirm`、`review` 和 `publish`。来源限四个 FAQ 域中处于 `v2-preview` 或 `v2-active` 的 Excel 来源。当前登记须使用 `faq-p1.1` 模板和 `intake-p1.1` 规则，SOP 别名标记 `sop-not-imported` 会使预览失败。
+取得按来源、动作和期限批准的续期决定后，使用 `--renew-faq-roots`。显式提供 `--principal`、`--actions`、`--scopes`、`--sources`、`--grant-ids`、`--expires-days` 和 `--reason`。动作限 `content-manage`、`import`、`source-confirm`、`review` 和 `publish`。其中 `content-manage` 用于查看候选和材料，按来源单独核对。来源限四个 FAQ 域中处于 `v2-preview` 或 `v2-active` 的 Excel 来源。当前登记须使用 `faq-p1.1` 模板和 `intake-p1.1` 规则，SOP 别名标记 `sop-not-imported` 会使预览失败。
 
 先将 `CUSTOMER_AGENT_STACK_ROOT` 指向隔离副本，再加 `--dry-run` 预览。逐一核对每个来源及动作的计划。
 
 - 每个组合提供一条已到期、未撤销的来源级 business 根授权 ID。原始签发者须为规范系统签发主体，接收者和管理者须为主账号。
 - 每个组合提供相符的已到期、未撤销的来源级 allocation 根授权 ID，或复用覆盖此次期限的现有范围级 allocation。原始签发者、接收者和管理者须为主账号。复用的授权显示为 `keep`，带原有 `existingGrantId` 和实际有效期，`coveredSourceId` 指明其覆盖的所选来源。
-- `create` 项的 `previousGrantId` 必须逐条对应批准中的历史 ID。核对 `wouldCreate` 和每条的 `startsAt`、`expiresAt`。预览中的拟写入有效期按预览时间计算。
+- 如果现有范围级 allocation 的期限不足，且批准允许建立来源级 allocation，添加 `--allow-faq-source-allocation`。计划用 `basisBusinessGrantId` 指向获批的来源级 business 历史 ID，用 `overlappingScopeAllocationId` 标识仍有效的范围级 allocation。新 allocation 覆盖同一来源、同一动作和本次完整期限，既有范围授权及其子授权继续沿原期限生效。
+- `create` 项的 `previousGrantId` 或 `basisBusinessGrantId` 必须逐条对应批准中的历史 ID。核对 `wouldCreate` 和每条的 `startsAt`、`expiresAt`。预览中的拟写入有效期按预览时间计算。
 
 获得指定环境的写入授权后，使用同一组选择参数并移除 `--dry-run`。脚本保留原记录和历史，按同一范围及动作新增续期记录，并在提交前逐项验证实际授权。计划不完整、授权发生重叠或 allocation 期限不足时，整批停止。对于已生效的续期，使用相同参数重试返回 `keep` 和数据库保存的有效期。再次到期时，新的续期批准须引用最后一条已到期的授权。执行后用主账号在业务入口核对对应来源和动作。
 

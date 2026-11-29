@@ -326,11 +326,12 @@ test('FAQ renewal requires an explicit plan and cannot combine renewal modes or 
   for (const flag of ['--actions', '--scopes', '--sources', '--expires-days', '--reason', '--grant-ids']) {
     assert.throws(() => parseArguments(withFaqOption(flag, null)));
   }
-  for (const action of ['query', 'rollback', 'candidate-cancel', 'content-manage']) {
+  for (const action of ['query', 'rollback', 'candidate-cancel']) {
     assert.throws(() => parseArguments(withFaqOption('--actions', `import,${action}`)), /FAQ renewal requires/);
   }
   assert.throws(() => parseArguments([...faqRenewalCommand, '--renew-query-roots']), /FAQ renewal requires/);
   assert.throws(() => parseArguments([...faqRenewalCommand, '--repair-query-policy', '1:2']), /FAQ renewal requires/);
+  assert.throws(() => parseArguments([...command, '--allow-faq-source-allocation']), /requires --renew-faq-roots/);
 });
 
 test('FAQ renewal supports one selected source and action, leaving every other grant and source untouched', () => fixture(async client => {
@@ -375,6 +376,56 @@ test('FAQ renewal fails closed if a scope allocation cannot cover the requested 
   const argv = withFaqOption('--expires-days', '2');
   await deniedUnchanged(client, [...argv, '--dry-run'], /FAQ_RENEWAL_ALLOCATION_WINDOW_TOO_SHORT/);
   await deniedUnchanged(client, argv, /FAQ_RENEWAL_ALLOCATION_WINDOW_TOO_SHORT/);
+}));
+
+test('explicit FAQ source allocation covers 365 days and preserves the shorter scope allocation', () => fixture(async client => {
+  await seedFaqRenewal(client, { allocationDays: 1 });
+  const select = withFaqOption('--expires-days', '365');
+  const product = (flag, value) => { select[select.indexOf(flag) + 1] = value; };
+  product('--scopes', 'scope-faq-product');
+  product('--sources', 'source-faq-product');
+  product('--grant-ids', faqGrantIds.filter(id => id.startsWith('faq-product-')).join(','));
+  const argv = [...select, '--allow-faq-source-allocation'];
+  const before = await state(client);
+  const preview = await bootstrapIssuerAuthority(client, [...argv, '--dry-run']);
+  assert.equal(preview.wouldCreate, 8);
+  assert.deepEqual(await state(client), before);
+  const result = await bootstrapIssuerAuthority(client, argv);
+  assert.equal(result.created, 8);
+  await assertRenewalWindows(client, result);
+  const newIds = new Set(result.plan.map(item => item.newGrantId));
+  const after = await state(client);
+  assert.deepEqual(after.grants.filter(g => !newIds.has(g.grant_id)), before.grants);
+  assert.deepEqual(after.history.filter(h => !newIds.has(h.grant_id)), before.history);
+  for (const action of faqActions) {
+    assert.deepEqual(await allowed(client, 'admin', action), ['source-faq-product']);
+    const parent = result.plan.find(item => item.kind === 'allocation' && item.action === action);
+    assert.equal(parent.basisBusinessGrantId, `faq-product-${action}-business`);
+    assert.equal(parent.overlappingScopeAllocationId, `faq-product-${action}-allocation`);
+  }
+  const retry = await bootstrapIssuerAuthority(client, argv);
+  assert.equal(retry.created, 0);
+  assert.equal(retry.kept, 8);
+  assert.equal(retry.expiresAt.toISOString(), result.expiresAt.toISOString());
+  assert.deepEqual(await state(client), after);
+  product('--sources', 'source-sop-alias');
+  await deniedUnchanged(client, [...select, '--allow-faq-source-allocation'], /FAQ_RENEWAL_SOURCE_INELIGIBLE/);
+}));
+
+test('FAQ renewal restores content management only in the explicitly approved source', () => fixture(async client => {
+  await seedFaqRenewal(client);
+  await client.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,
+    action,starts_at,expires_at,reason,steward_id)
+    SELECT grant_id||'-manage',kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,'content-manage',
+      starts_at,expires_at,reason,steward_id FROM content_intake.grants
+    WHERE grant_id IN ('faq-presale-review-allocation','faq-presale-review-business')`);
+  const plan = await bootstrapIssuerAuthority(client, ['--principal', 'admin', '--renew-faq-roots',
+    '--actions', 'content-manage', '--scopes', 'scope-faq-presale', '--sources', 'source-faq-presale',
+    '--grant-ids', 'faq-presale-review-allocation-manage,faq-presale-review-business-manage',
+    '--expires-days', '365', '--reason', 'FAQ content management']);
+  assert.equal(plan.created, 2);
+  assert.deepEqual(await allowed(client, 'admin', 'content-manage'), ['source-faq-presale']);
+  assert.deepEqual(await allowed(client, 'admin', 'review'), []);
 }));
 
 test('FAQ renewal denies an overlapping business grant and a changed approval for an already renewed root', () => fixture(async client => {
