@@ -74,7 +74,7 @@ Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、
 | `apps/desktop/src/renderer/` | 狐狸、查询胶囊、Dashboard、登录 chooser、SOP 投影和其 CSS | Electron 主进程对象、数据库连接、真实客户数据 |
 | `apps/desktop/src/shared/` | 跨边界协议、类型、校验器、几何、状态纯函数，以及把产品字段权重、分词和弃权策略接到 `@customer-agent/retrieval-core` 的检索适配器 | 依赖 DOM、Electron、React 的实现，或把产品策略硬编码进通用检索包 |
 | `apps/desktop/` | 当前唯一 Electron workspace package；拥有源码、测试、配置、桌面资产、打包输入和产品版本 | Application API、DB、真实数据，或第二套 Electron 入口 |
-| `apps/desktop/assets/`、`apps/desktop/fox-head.png` | 品牌主资产与可确定性派生的 app icon 输入 | 截图、构建包、临时导出 |
+| `apps/desktop/assets/` | 品牌主资产与可确定性派生的 app icon 输入 | 截图、构建包、临时导出 |
 | `apps/desktop/scripts/` | 图标生成、桌面打包与包后验 | 运行时业务逻辑、workspace 合同接收 |
 | `apps/api/` | 命名 profile、公开/私有配置分离、Fastify 生命周期、runtime/admin 双 pool、mock/Feishu 登录 provider（配置边界见 API 运行配置）、service readiness、策略读写、受控搜索与事件事务边界、合成 CSV/XLSX 持久接收、冻结 iteration-task 列表/开始/关闭、OpenAPI 1.14.0 ops-loop HTTP（不准、SOP、话术草稿、检索账、软件目录） | 桌面 fixture、renderer、migration owner、未获准的真实组织/审批输入、真实业务数据、桌面 adapter、worker 解析或外部 bind |
 | `apps/api/tests/support/g1a-e0/` | 测试专用仓外输入校验、一次性 PG15 装载、同一 SearchBackend 评测、聚合报告与清理 | HTTP route、事件写入、桌面依赖、长期数据库、真实内容或正式构建产物 |
@@ -435,7 +435,7 @@ SOP 持久图片候选由原 `content-object-store.ts` 拥有私有 obj 文件�
 
 桌面 `main/sop-query-runtime.ts` 拥有独立查询的选择、图推进、失效、短期动作句柄与剪贴板副作用。`shared/sop-query.ts` 定义窄命令、wire 校验与 renderer 投影；SOP 独立 preload 只传动作意图，不提供 URL、token 或任意正文复制。只有显式 loopback `faq-v2` 加 `sopQuery: menokin-sop-query-v1` 的合成 profile 启用此入口。只沿明确边推进，sequence 不补出边；每次选择或复制都重新检查同一内容及原租约。验证与未完成边界见[独立 SOP 查询验证](how-to-verify-sop-query.md)。
 
-统一 taskgraph 桌面由 `main/sop-unified-runtime.ts` 拥有单个历史流程、确认进度、原请求重试、短期动作句柄、过期、媒体工作取消与原生复制。`sop-unified-port.ts` 拥有固定合同路径、wire parser 和完整媒体绑定。Query 的 `ContentIntakeUsage` 继续独占当前完整选择，通过 Main-only qualification 供 SOP 使用。`shared/sop-task-graph.ts` 拥有纯图校验及推进，`shared/sop-unified.ts` 拥有窄 IPC 命令与展示投影，`SopUnifiedView` 只显示投影及发送意图。`sop-image-decoder.ts` 在 Main 解码已核对哈希的图片，GIF 使用无 preload、无 Node 的隐藏 sandbox 文档，拥有取消和截止清理。v11 与 v12 合成 profile 必须分别匹配精确受锁合同，正式运行保持未激活。正常后端及原生复制验证见[continuation 验证说明](how-to-verify-sop-continuation.md#桌面正常后端联合验证)。
+统一 taskgraph 桌面由 `main/sop-unified-runtime.ts` 拥有单个历史流程、确认进度、原请求重试、短期动作句柄、过期、媒体工作取消与原生复制。`sop-unified-port.ts` 拥有固定合同路径、wire parser 和完整媒体绑定。Query 的 `ContentIntakeQuery` 拥有当前店铺。v12 分别用旧 FAQ 合同和 SOP v12 合同发现筛选项、保管商品与场景选择并取得资格。FAQ 查询只使用 FAQ 条件，手动查流程与 SOP 候选共用 Main 的 v12 条件，两个入口均只接收所属的稳定词项 ID。仅获 SOP 资格的店铺仍可查流程。`shared/sop-task-graph.ts` 拥有纯图校验及推进，`shared/sop-unified.ts` 拥有窄 IPC 命令与展示投影，`SopUnifiedView` 只显示投影及发送意图。`sop-image-decoder.ts` 在 Main 解码已核对哈希的图片，GIF 使用无 preload、无 Node 的隐藏 sandbox 文档，拥有取消和截止清理。v11 与 v12 合成 profile 必须分别匹配精确受锁合同，正式运行保持未激活。正常后端及原生复制验证见[continuation 验证说明](how-to-verify-sop-continuation.md#桌面正常后端联合验证)。
 
 预览暂存的回滚恢复由 `linked-preview.ts` 拥有：`stagePreviews` 返回绑定本次快照的 `commit/rollback` 句柄；明确回滚跳过已回滚前驱，成功提交只结算本次快照并截断其前驱链，不影响后继暂存。两个解析调用方各持有自己的句柄；普通发布别名采用不结算待定暂存。service 对未知冻结保存原句柄和完整候选键，同一存活实例重试经当前授权及数据库结果确认后才恢复，不借用可变输入槽，也不承诺重启恢复。同候选版本的删除回执只从当前预览集合收缩，末行取消的空态屏障不能被旧回执扩大。完整取消由 owner 按候选版本清理同数组别名并保留版本屏障；迟到解析不能复活已取消版本，迟到旧取消不能清除更新投影。更高版本才可按准确输入对象重建。
 

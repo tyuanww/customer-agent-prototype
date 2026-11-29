@@ -11,6 +11,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const versionFile = path.join(here, '..', 'VERSION');
 const desktopPackage = path.join(here, '..', 'apps/desktop/package.json');
 const identityScript = path.join(here, '..', 'apps/desktop/scripts/write-build-identity.mjs');
+const sopManifestPath = 'packages/contracts/src/generated/sop-resource-disable/codegen-manifest.generated.json';
+const sopManifest = readFileSync(path.join(here, '..', sopManifestPath), 'utf8');
 
 test('VERSION matches the desktop package version', () => {
   const version = readFileSync(versionFile, 'utf8').trim();
@@ -33,6 +35,8 @@ function identityRepository(t) {
   const desktop = path.join(root, 'apps/desktop');
   mkdirSync(path.join(desktop, 'scripts'), { recursive: true });
   copyFileSync(identityScript, path.join(desktop, 'scripts/write-build-identity.mjs'));
+  mkdirSync(path.dirname(path.join(root, sopManifestPath)), { recursive: true });
+  writeFileSync(path.join(root, sopManifestPath), sopManifest);
   writeFileSync(path.join(root, 'VERSION'), '1.2.3\n');
   writeFileSync(path.join(root, '.gitignore'), '/apps/desktop/build/\n/ignored-output/\n');
   writeFileSync(path.join(root, 'source.txt'), 'original\n');
@@ -57,6 +61,7 @@ function assertIdentity(repository, expected, ...args) {
   assert.deepEqual(JSON.parse(readFileSync(repository.stamp, 'utf8')), {
     productVersion: '1.2.3',
     gitSha: expected,
+    formalSopContractSet: JSON.parse(sopManifest).contract_set_id,
   });
 }
 

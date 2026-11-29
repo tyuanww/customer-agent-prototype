@@ -414,7 +414,7 @@ test.afterAll(async () => {
   await fixture?.host.close();
 });
 
-for (const scenario of ['ordinary', 'parallel-cases', 'blocked', 'lost-query', 'lost-open', 'destroy-online', 'destroy-offline', 'graph', 'required-slow', 'natural-expiry', 'logout', 'revocation', 'late-query', 'optional-slow', 'publication'] as const) {
+for (const scenario of ['ordinary', 'remote-revocation', 'parallel-cases', 'blocked', 'lost-query', 'lost-open', 'destroy-online', 'destroy-offline', 'graph', 'required-slow', 'natural-expiry', 'logout', 'revocation', 'late-query', 'optional-slow', 'publication'] as const) {
   test(`normal88 complete selection, owner media and native clipboard ${scenario}`, async () => {
     if (!fixture) throw new Error('Normal fixture missing');
     const owned = fixture;
@@ -425,7 +425,7 @@ for (const scenario of ['ordinary', 'parallel-cases', 'blocked', 'lost-query', '
     const lostResponse = scenario === 'lost-query' ? 'query' : scenario === 'lost-open' ? 'open' : null;
     if (lostResponse) owned.loseNextResponse(lostResponse);
     const result = await runSopV12BackendProbe({ apiOrigin: owned.host.apiOrigin, identityOrigin: owned.host.identityOrigin,
-      evidenceDirectory: path.join(evidenceDirectory, scenario),
+      evidenceDirectory: path.join(evidenceDirectory, scenario), productRemote: scenario === 'remote-revocation',
       shopId: 'shop-a', selection: { productIds: ['product-extra', 'product-graph'], scenarioIds: ['scenario-graph'] },
       group: scenario === 'optional-slow' ? '少错破SOP' : '品质售后SOP', queryText: '合成入口', expectedMessage: '合成对客原文 A\n版本 1',
       mediaDelayMs: scenario === 'required-slow' || scenario === 'optional-slow' ? 3000 : undefined,
@@ -507,6 +507,10 @@ for (const scenario of ['ordinary', 'parallel-cases', 'blocked', 'lost-query', '
         if (scenario === 'natural-expiry') return exerciseNaturalExpiry(surface, owned);
         if (scenario === 'logout') return exerciseLogout(surface, owned);
         if (scenario === 'revocation') return exerciseRevocation(surface, owned);
+        if (scenario === 'remote-revocation') {
+          await exerciseRevocation(surface, owned);
+          return exerciseGraph(surface);
+        }
         if (scenario === 'publication') return exercisePublication(surface, owned);
         if (scenario === 'optional-slow') return exerciseOptional(surface);
         if (scenario === 'blocked') return exerciseBlocked(surface, owned);

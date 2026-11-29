@@ -91,7 +91,7 @@ vitest run tests/unit/fox-head-assets.test.ts tests/unit/app-identity.test.ts
 
 | 能证明 | 不能证明 |
 | --- | --- |
-| 现有 `apps/desktop/assets/fox-head-master.png`、`apps/desktop/fox-head.png`、Dashboard 深色耳麦、`apps/desktop/assets/app-icon.png` 以及路径候选仍满足合同 | **不等于生成**。它不调用 `pnpm generate:fox-head` / `pnpm generate:app-icons` 去改仓内图标 |
+| 现有 `apps/desktop/assets/fox-head-master.png`、Dashboard 深色耳麦、`apps/desktop/assets/app-icon.png` 以及路径候选仍满足合同 | **不等于生成**。它不调用 `pnpm generate:fox-head` / `pnpm generate:app-icons` 去改仓内图标 |
 | 生成器在临时目录的自检（若测试里用到） | 没有把临时产物写成新的 SSOT |
 
 要重新派生图标，必须显式跑生成脚本，见 [桌面合同](reference-desktop-contracts.md#11-公开-scripts-和模块图)。

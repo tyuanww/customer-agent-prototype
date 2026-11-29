@@ -200,8 +200,13 @@ export function parseApiPrivateBootstrapConfig(
   environment: ApiRuntimeEnvironment,
 ): ApiPrivateBootstrapConfig {
   const issues: ApiConfigIssue[] = [];
-  const queryMode = exactEnvironmentValue(environment, 'CUSTOMER_AGENT_QUERY_MODE', issues) ?? 'unified';
-  if (queryMode !== 'unified' && queryMode !== 'intake-compat') {
+  const hasIntakeConnections = environment.INTAKE_BUSINESS_DATABASE_URL !== undefined
+    || environment.INTAKE_USAGE_DATABASE_URL !== undefined || environment.INTAKE_WORKER_DATABASE_URL !== undefined;
+  const productionIntake = environment.CUSTOMER_AGENT_PROFILE === 'production' && hasIntakeConnections;
+  // Production publishes into the intake catalogue, which the old unified index cannot read.
+  const queryMode = exactEnvironmentValue(environment, 'CUSTOMER_AGENT_QUERY_MODE', issues)
+    ?? (productionIntake ? 'intake-compat' : 'unified');
+  if (queryMode !== 'intake-compat' && (queryMode !== 'unified' || productionIntake)) {
     issues.push(issue('CUSTOMER_AGENT_QUERY_MODE', 'invalid'));
   }
   const sopCandidates = exactEnvironmentValue(environment, 'CUSTOMER_AGENT_SOP_CANDIDATES', issues);
@@ -210,10 +215,7 @@ export function parseApiPrivateBootstrapConfig(
     || environment.CUSTOMER_AGENT_PROFILE !== 'test' && environment.CUSTOMER_AGENT_PROFILE !== 'formal-dev')) {
     issues.push(issue('CUSTOMER_AGENT_SOP_CANDIDATES', 'invalid'));
   }
-  const wantsIntake = queryMode === 'intake-compat'
-    || environment.INTAKE_BUSINESS_DATABASE_URL !== undefined
-    || environment.INTAKE_USAGE_DATABASE_URL !== undefined
-    || environment.INTAKE_WORKER_DATABASE_URL !== undefined;
+  const wantsIntake = queryMode === 'intake-compat' || hasIntakeConnections;
   const wantsReview = environment.CONTENT_REVIEW_DATABASE_URL !== undefined;
   const wantsWorker = environment.CONTENT_WORKER_DATABASE_URL !== undefined;
   const runtimeDefault = environment.AUTH_SESSION_MODE === 'product'

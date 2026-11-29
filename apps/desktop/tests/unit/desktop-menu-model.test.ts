@@ -92,7 +92,7 @@ describe('desktop menu model', () => {
         appPath: '/repo/customer-agent-prototype/apps/desktop',
         resourcesPath: '/Applications/Demo.app/Contents/Resources',
       }),
-    ).toBe(join('/repo/customer-agent-prototype/apps/desktop', 'fox-head.png'));
+    ).toBe(join('/repo/customer-agent-prototype/apps/desktop', 'assets/fox-head-master.png'));
     expect(
       trayIconPath({
         isPackaged: true,
@@ -107,8 +107,8 @@ describe('desktop menu model', () => {
         resourcesPath: '/Electron.app/Contents/Resources',
       }),
     ).toEqual([
-      join('/repo/customer-agent-prototype/apps/desktop/out/main', 'fox-head.png'),
-      join('/repo/customer-agent-prototype/apps/desktop', 'fox-head.png'),
+      join('/repo/customer-agent-prototype/apps/desktop/out/main', 'assets/fox-head-master.png'),
+      join('/repo/customer-agent-prototype/apps/desktop', 'assets/fox-head-master.png'),
     ]);
   });
 });

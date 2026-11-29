@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
+import { createCsvTemplate, CSV_TEMPLATE_VERSION, SOURCE_CONFIRMATION_HEADER, SOURCE_DECLARATION_V1 } from '@customer-agent/content-intake';
 import { createIntakeSyntheticCsv, createIntakeSyntheticHost, createIntakeSyntheticWorkbook,
   INTAKE_SYNTHETIC_FAQ, type IntakeSyntheticHost, type IntakeSyntheticDomain } from './support/intake-synthetic-host.js';
 
@@ -100,6 +101,84 @@ describe.skipIf(!enabled)('native CSV through restricted HTTP/PG15 producers and
     expect((await h.requestAs('agent', '/v1/intake/entitlements', { method: 'POST', headers, body: JSON.stringify(qualification) })).ok).toBe(false);
     const status = await h.status(); expect(status.directPublications).toBe(1); expect(status.approvalFacts).toBe(0); expect(status.reviewBindings).toBe(0);
     for (const purpose of ['business', 'usage', 'organization']) expect(status.purposeQueries[purpose]).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('records the human acquisition evidence for a single aftersale FAQ before publication', async () => {
+    const domain = 'aftersale' as const;
+    let readProvenance: (() => Promise<unknown>) | undefined;
+    const h = await createIntakeSyntheticHost({ prepareCandidate: false, profile: 'purpose-runtime', domain, inputFormat: 'csv',
+      requireSourceDeclaration: true,
+      async configureDatabase(client) {
+        readProvenance = async () => (await client.query(`SELECT candidate_id, candidate_version::integer,
+          candidate_digest, object_sha256, confirmed_by, confirmed_at, acquisition, version_kind, version_value
+          FROM content_intake.source_confirmations`)).rows;
+      },
+    });
+    hosts.push(h);
+    if (!readProvenance) throw new Error('Synthetic provenance reader was not configured');
+    const answer = '这是单条售后 FAQ 的合成答案。';
+    const bytes = createCsvTemplate({ sourceId: 'source-a', brandId: 'brand-a', scope: 'shop-a', scopeKind: 'shop', domain,
+      templateVersion: CSV_TEMPLATE_VERSION }, [{ faq: ['one-aftersale', '合成售后问题', answer, '', '', '合成分类', '', '启用',
+        '', '', '', '', '', '', 'false'] }]);
+    const object = parseContractSchema('IntakeObject', await json(await upload(h, bytes, 'single-aftersale-upload')));
+    const job = await receive(h, object.objectId, 'single-aftersale-receive');
+    expect(job.state).toBe('validated');
+    const url = `/v1/intake/candidates/${job.candidateId}/versions/${job.candidateVersion}`;
+    const candidate = parseContractSchema('IntakeCandidate', await json(await h.requestAs('enabler', url)));
+    const key = candidate.key;
+    const material = parseContractSchema('IntakeCandidatePage', await json(await h.requestAs('enabler', `${url}/material?limit=100`)));
+    expect(material.materialHeader).toMatchObject({ sourceClaim: { versionKind: 'unknown', versionValue: null,
+      acquisition: 'controlled-synthetic-export', fileSha256: hash(bytes) }, contributors: ['enabler'] });
+    const post = (suffix: string, value: unknown, actor: 'enabler' | 'agent' = 'enabler') =>
+      h.requestAs(actor, `${url}/${suffix}`, { method: 'POST',
+        headers: { ...headers, [SOURCE_CONFIRMATION_HEADER]: SOURCE_DECLARATION_V1 }, body: JSON.stringify(value) });
+    const confirmation = { operationId: 'single-aftersale-confirm', key, expectedEvidenceVersion: 0, confirmedVersionKind: 'integer',
+      confirmedVersionValue: '42', acquisition: 'feishu-export', objectSha256: hash(bytes), reason: '合成演练核对导出 revision 和文件指纹' };
+    const oldClient = await h.requestAs('enabler', `${url}/source-confirmation`, { method: 'POST', headers,
+      body: JSON.stringify({ ...confirmation, operationId: 'legacy-default-source', acquisition: material.materialHeader.sourceClaim.acquisition }),
+    });
+    expect(oldClient.status).toBe(409);
+    expect(parseContractSchema('IntakeError', await oldClient.json()).error.details.reason).toBe('UPGRADE_REQUIRED');
+    expect(await readProvenance()).toEqual([]);
+    const wrongSha = await post('source-confirmation', { ...confirmation, operationId: 'wrong-aftersale-sha', objectSha256: 'f'.repeat(64) });
+    expect(wrongSha.status).toBe(409);
+    expect(parseContractSchema('IntakeError', await wrongSha.json()).error.details.reason).toBe('SOURCE_MISMATCH');
+    expect((await post('source-confirmation', confirmation, 'agent')).status).toBe(404);
+    expect(await readProvenance()).toEqual([]);
+
+    const confirmed = parseContractSchema('IntakeCandidate', await json(await post('source-confirmation', confirmation)));
+    expect(confirmed).toMatchObject({ key, sourceEvidenceVersion: 1, state: 'awaiting-evidence', readinessReasons: ['QUALITY_NOT_PASSED'] });
+    expect(await json(await post('source-confirmation', confirmation))).toEqual(confirmed);
+    const confirmedMaterial = await h.requestAs('enabler', `${url}/material?limit=100`);
+    expect(confirmedMaterial.headers.get(SOURCE_CONFIRMATION_HEADER)).toBe('1:feishu-export');
+    expect(parseContractSchema('IntakeCandidatePage', await json(confirmedMaterial))).toEqual(material);
+    const reclassify = await post('source-confirmation', { ...confirmation, operationId: 'reclassify-aftersale', expectedEvidenceVersion: 1,
+      acquisition: 'controlled-synthetic-export' });
+    expect(reclassify.status).toBe(409);
+    expect(parseContractSchema('IntakeError', await reclassify.json()).error.details.reason).toBe('SOURCE_MISMATCH');
+    expect(await readProvenance()).toEqual([{
+      candidate_id: key.candidateId, candidate_version: key.version, candidate_digest: key.digest, object_sha256: hash(bytes),
+      confirmed_by: 'enabler', confirmed_at: expect.any(Date), acquisition: 'feishu-export', version_kind: 'integer', version_value: '42',
+    }]);
+
+    const publish = { operationId: 'single-aftersale-publish', key, baseReleaseId: 'rel_native_base', sourceEvidenceVersion: 1,
+      confirmed: true, title: '合成售后单条发布', summary: '合成演练' };
+    expect((await post('publish', { ...publish, operationId: 'before-aftersale-quality' })).ok).toBe(false);
+    expect((await h.status()).publications).toBe(0);
+    await json(await post('quality/freeze', { operationId: 'single-aftersale-freeze', key }));
+    const quality = parseContractSchema('IntakeQualityStatus', await json(await h.requestAs('enabler', `${url}/quality?digest=${key.digest}`)));
+    const query = new URLSearchParams({ digest: key.digest, viewHash: quality.viewHash, phase: 'initial', limit: '100' });
+    const samples = parseContractSchema('IntakeQualitySamplePage', await json(await h.requestAs('enabler', `${url}/quality/samples?${query}`)));
+    expect(samples.items).toHaveLength(1);
+    const checks = samples.items.map(row => ({ scriptId: row.scriptId, contentHash: row.contentHash, defect: false, reason: '' }));
+    await json(await post('quality/checks', { operationId: 'single-aftersale-checks', key, phase: 'initial', checks }));
+    const receipt = parseContractSchema('IntakeReceipt', await json(await post('publish', publish)));
+    expect(receipt.state).toBe('published');
+    const entitlement = parseContractSchema('IntakeEntitlement', await json(await h.requestAs('agent', '/v1/intake/entitlements',
+      { method: 'POST', headers, body: JSON.stringify({ shopId: 'shop-a', contextGeneration: 1, releaseId: receipt.releaseId, productIds: [], scenarioIds: [] }) })));
+    const snapshot = parseContractSchema('IntakeSnapshot', await json(await h.requestAs('agent',
+      `/v1/intake/snapshot?entitlementId=${entitlement.entitlementId}&limit=100`)));
+    expect(snapshot.faq.map(row => row.entry.answerText)).toEqual([answer]);
   }, 60_000);
 
   it.each(['missing-answer', 'invalid-utf8', 'missing-expiry'] as const)('rejects %s as a whole batch and exports a real readable XLSX report', async failure => {

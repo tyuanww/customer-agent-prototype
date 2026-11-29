@@ -57,7 +57,8 @@ const INTAKE_DESTINATION_MOUNTS: {
     : <section className="dash-module" data-testid="module-sop">
         <h1 className="desk-sr">SOP</h1>
         <p className="content-empty">
-          工作台尚未开放 SOP 学习与执行。{ctx.showManualSopHint ? '点狐狸头打开查询窗，再选择「手动找流程」。' : null}
+          {ctx.workbenchMode !== 'product-remote' || !ctx.showManualSopHint ? '工作台尚未开放 SOP 学习与执行。' : null}
+          {ctx.showManualSopHint ? '点狐狸头打开查询窗，再选择「手动找流程」。' : null}
         </p>
       </section>,
   materials: (ctx) => <MaterialsDestination key={ctx.sessionKey} active={ctx.active === 'materials' || (ctx.active === 'overview' && ctx.workbenchMode !== 'legacy')}

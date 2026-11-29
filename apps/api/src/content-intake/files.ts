@@ -3,13 +3,14 @@ import { IntakeCapacityCommitUnknown, type IntakeCapacity } from './capacity.js'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { isContractValidationError, parseContractSchema, type components } from './contract-view.js';
-import { isParseResult, writeIssueReport, type ParseResult } from '@customer-agent/content-intake';
+import { hasUndeclaredFaqAcquisition, isParseResult, writeIssueReport, type ParseResult } from '@customer-agent/content-intake';
 import type { AuthenticatedUser } from '../auth-service.js';
 import type { ContentObjectStore, PersistedContentObject } from '../content-object-store.js';
 import { parseIntakeUploadMultipart } from '../content-import-multipart.js';
 import { authenticatedProductSession } from '../product-auth-service.js';
 import { authorize, source } from './authority.js';
 import { candidateContext, getJob, jobView, readCandidate } from './candidate.js';
+import { readConfirmedSourceAcquisition } from './evidence.js';
 import { canonical, digest } from './material.js';
 import { graphMaterialHeader } from './sop-graph.js';
 import { readQualityView } from './quality.js';
@@ -275,12 +276,17 @@ export function createIntakeFiles(run: Run, store: ContentObjectStore, capacity:
             }
           }
           page.nextCursor = end < total ? `${end}.${sign(end)}` : null;
-          return parseContractSchema('IntakeCandidatePage', page);
+          return { page: parseContractSchema('IntakeCandidatePage', page), confirmation: null };
         }
         const end = offset + Number(limit);
-        return parseContractSchema('IntakeCandidatePage', { key: view.key, entries: entries.slice(offset, end), differences: differences.slice(offset, end), materialHeader,
-          nextCursor: end < total ? `${end}.${sign(end)}` : null });
-      }, v => parseContractSchema('IntakeCandidatePage', v));
+        const acquisition = view.sourceEvidenceVersion > 0 && hasUndeclaredFaqAcquisition(material)
+          ? await readConfirmedSourceAcquisition(client, view.key, view.sourceEvidenceVersion) : undefined;
+        return {
+          page: parseContractSchema('IntakeCandidatePage', { key: view.key, entries: entries.slice(offset, end),
+            differences: differences.slice(offset, end), materialHeader, nextCursor: end < total ? `${end}.${sign(end)}` : null }),
+          confirmation: acquisition ? { version: view.sourceEvidenceVersion, acquisition } : null,
+        };
+      }, v => v as { page: C['IntakeCandidatePage']; confirmation: { version: number; acquisition: C['IntakeSourceConfirmation']['acquisition'] } | null });
     },
   };
 }

@@ -1578,6 +1578,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     });
   }, [intake]);
 
+  const faqMenuUnavailable = intakeShops.workflow?.faqAvailable === false;
   const runSearch = useCallback(() => {
     if (intake) {
       if (composingRef.current || searchInFlightRef.current) return;
@@ -1651,7 +1652,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
               return;
             case 'STALE':
             case 'UNAVAILABLE':
-              setQueryError({ message: result.message, recovery: 'retry-search' });
+              setQueryError({ message: result.message, recovery: faqMenuUnavailable ? 'refresh-shops' : 'retry-search' });
               break;
             default:
               setQueryError({ message: result.message, recovery: 'none' });
@@ -1789,7 +1790,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
       }
     }, SEARCH_FEEDBACK_MS);
   }, [acceptProductSession, cancelPendingCopy, cancelScheduledResultFocus, filtersOpen, focusQueryInput, query, reportPhase, productState, cancelPendingSearch, refreshAnnounce,
-    intake, intakeShops.shopId, intakeShops.busy, intakeShops.error, intakeShops.shops.length, sessionAction]);
+    intake, faqMenuUnavailable, intakeShops.shopId, intakeShops.busy, intakeShops.error, intakeShops.shops.length, sessionAction]);
 
   const copyScript = useCallback(
     async (script: QueryResult, trigger: HTMLElement | null = null) => {

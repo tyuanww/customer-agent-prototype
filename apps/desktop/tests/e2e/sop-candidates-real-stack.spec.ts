@@ -67,6 +67,23 @@ test('one FAQ submission discovers SOPs and only a chosen candidate opens a case
 
     const candidates = query.getByTestId('sop-candidates').getByRole('button');
     const faq = query.getByTestId('script-card-1');
+    const sopProducts = query.locator('details').filter({ has: query.locator('summary').filter({ hasText: /^SOP 商品/ }) });
+    await sopProducts.locator('summary').click();
+    const sopProduct = sopProducts.getByTitle('product-graph', { exact: true }).getByRole('checkbox');
+    await sopProduct.check();
+    await expect(sopProduct).toBeEnabled();
+    await expect(sopProduct).toBeChecked();
+    const faqProducts = query.locator('details').filter({ has: query.locator('summary').filter({ hasText: /^FAQ 商品/ }) });
+    await expect(faqProducts.getByTitle('product-graph', { exact: true })).toHaveCount(0);
+    await submit('合成入口');
+    await expect(faq).toBeVisible();
+    await expect(query.getByText('正在查找 SOP 候选…', { exact: true })).toHaveCount(0);
+    await expect(candidates).toHaveCount(0);
+    await sopProduct.uncheck();
+    await expect(sopProduct).toBeEnabled();
+    await expect(sopProduct).not.toBeChecked();
+    await sopProducts.locator('summary').click();
+
     await submit('合成入口');
     await expect(faq).toBeVisible();
     await expect(candidates).toHaveCount(2);

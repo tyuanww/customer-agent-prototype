@@ -171,6 +171,7 @@ it('rejects an invalidation read that arrives after a newer session notification
 });
 it('submits source and publication human intent through Main and displays the published release', async () => {
   const f = setup(); f.data.status.state = 'passed'; render(<IntakeManagement />);
+  Object.assign(f.data.material.materialHeader.sourceClaim, { versionKind: 'unknown', versionValue: null });
   try {
     await f.user.click(await screen.findByRole('button', { name: /^(审核|查看) 产品 \/ candidate-a$/ }));
     await f.user.click(screen.getByRole('button', { name: '查看材料' }));
@@ -179,9 +180,11 @@ it('submits source and publication human intent through Main and displays the pu
     expect(screen.getByRole('combobox', { name: '来源版本类型' }).tagName).not.toBe('SELECT');
     await choose(f.user, '来源版本类型', '递增整数');
     await f.user.type(screen.getByRole('textbox', { name: '来源版本' }), '7');
-    await f.user.type(screen.getByRole('textbox', { name: '来源确认说明' }), '人工核对合成导出');
+    await f.user.type(screen.getByRole('textbox', { name: '来源确认说明' }), '人工核对飞书导出');
+    expect(screen.getByRole('button', { name: '确认来源版本' })).toBeDisabled();
+    await f.user.click(screen.getByRole('radio', { name: '飞书导出' }));
     await f.user.click(screen.getByRole('button', { name: '确认来源版本' }));
-    expect(f.command).toHaveBeenCalledWith({ action: 'confirm-source', versionKind: 'integer', versionValue: '7', reason: '人工核对合成导出' });
+    expect(f.command).toHaveBeenCalledWith({ action: 'confirm-source', versionKind: 'integer', versionValue: '7', reason: '人工核对飞书导出', acquisition: 'feishu-export' });
     await waitFor(() => expect(screen.queryByRole('textbox', { name: '来源版本' })).not.toBeInTheDocument());
     expect(screen.getByRole('textbox', { name: '来源版本', hidden: true })).toHaveValue('');
     expect(screen.queryByRole('button', { name: '发起组织审批' })).not.toBeInTheDocument();

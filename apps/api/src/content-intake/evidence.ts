@@ -1,3 +1,4 @@
+import { hasUndeclaredFaqAcquisition } from '@customer-agent/content-intake';
 import { parseContractSchema, type components } from './contract-view.js';
 import type { AuthenticatedUser } from '../auth-service.js';
 import type { CanonicalJsonValue } from '../idempotency.js';
@@ -9,6 +10,15 @@ type C = components['schemas'];
 type Run = ReturnType<typeof createIntakeTransactions>;
 const json = (v: unknown) => v as CanonicalJsonValue;
 const review = (v: unknown) => parseContractSchema('IntakeReview', v);
+type SourceAcquisition = C['IntakeSourceConfirmation']['acquisition'];
+
+export async function readConfirmedSourceAcquisition(client: IntakeTransaction, key: C['IntakeCandidateKey'], evidenceVersion: number) {
+  const { rows } = await client.query<{ acquisition: SourceAcquisition }>(`
+    SELECT acquisition FROM content_intake.source_confirmations
+    WHERE candidate_id=$1 AND candidate_version=$2 AND candidate_digest=$3 AND evidence_version=$4`,
+  [key.candidateId, key.version, key.digest, evidenceVersion]);
+  return rows[0]?.acquisition;
+}
 type Facts = { facts_version: string; revocation_generation: string; state: 'pending' | 'approved' | 'rejected' | 'revoked';
   checked_at: Date; valid_until: Date; reviewer_id: string | null; human_task_id: string | null; decided_at: Date | null };
 
@@ -48,14 +58,14 @@ async function currentBinding(client: IntakeTransaction, key: C['IntakeCandidate
 
 /** Owns source confirmation and read-only legacy approval history. The direct
  * profile never creates packages, observes a provider or renews approval facts. */
-export function createIntakeEvidence(run: Run) {
+export function createIntakeEvidence(run: Run, requireSourceDeclaration = false) {
   const unavailable = (actor: AuthenticatedUser, raw: unknown) => run(actor, 'review-disabled', null, null, async (client, who) => {
     const req = parseContractSchema('IntakeReviewRequest', raw);
     await candidateContext(client, who, req.key, 'content-manage');
     throw new IntakeRejection('MODE_CONFLICT');
   }, review);
   return {
-    async confirmSource(actor: AuthenticatedUser, raw: unknown): Promise<IntakeResult<C['IntakeCandidate']>> {
+    async confirmSource(actor: AuthenticatedUser, raw: unknown, declared = false): Promise<IntakeResult<C['IntakeCandidate']>> {
       // Keep the human reason in the permanent private receipt alongside its result.
       // The frozen upstream source_confirmations table has no reason column.
       const result = await run(actor, 'source-confirm', json(raw), typeof raw === 'object' && raw !== null && typeof Reflect.get(raw,'operationId') === 'string'
@@ -67,7 +77,19 @@ export function createIntakeEvidence(run: Run) {
           throw new IntakeRejection('SOURCE_MISMATCH');
         }
         if (view.sourceEvidenceVersion !== req.expectedEvidenceVersion) throw new IntakeRejection('SOURCE_MISMATCH');
-        if (material.object.sha256 !== req.objectSha256 || material.sourceClaim.acquisition !== req.acquisition) throw new IntakeRejection('SOURCE_MISMATCH');
+        const claim = material.sourceClaim;
+        if (material.object.sha256 !== req.objectSha256 || claim.fileSha256 !== req.objectSha256) {
+          throw new IntakeRejection('SOURCE_MISMATCH');
+        }
+        const undeclaredFaqAcquisition = hasUndeclaredFaqAcquisition(material);
+        if (!undeclaredFaqAcquisition && claim.acquisition !== req.acquisition) throw new IntakeRejection('SOURCE_MISMATCH');
+        if (undeclaredFaqAcquisition && view.sourceEvidenceVersion === 0 && requireSourceDeclaration && !declared) {
+          throw new IntakeRejection('UPGRADE_REQUIRED');
+        }
+        if (undeclaredFaqAcquisition && view.sourceEvidenceVersion > 0) {
+          const existing = await readConfirmedSourceAcquisition(client, req.key, view.sourceEvidenceVersion);
+          if (existing !== req.acquisition) throw new IntakeRejection('SOURCE_MISMATCH');
+        }
         if (!req.reason.trim() || !req.confirmedVersionValue.trim()) throw new IntakeRejection('FILE_INVALID', 'VALIDATION');
         if (req.confirmedVersionKind === 'integer') {
           if (!/^(0|[1-9][0-9]{0,18})$/u.test(req.confirmedVersionValue)) throw new IntakeRejection('SOURCE_ORDER_UNKNOWN', 'VALIDATION');

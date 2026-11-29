@@ -264,6 +264,9 @@ export async function dashboardContentImport(
       return dashboardContentFailure('UNAUTHORIZED', CONTENT_PUBLISH_COPY.noSession);
     }
     if (view.job?.status !== 'resolved' || view.job.actions.import !== true) {
+      if (view.job?.status === 'unresolved' && view.job.reason === 'unavailable') {
+        return dashboardContentFailure('UNAVAILABLE', view.job.label);
+      }
       return dashboardContentFailure(
         'FORBIDDEN',
         view.job?.status === 'resolved' ? PERMISSION_DENIAL_MESSAGE : UNRESOLVED_JOB_LABEL,

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { hasUndeclaredFaqAcquisition, SOURCE_CONFIRMATION_HEADER, SOURCE_DECLARATION_V1 } from '@customer-agent/content-intake';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
-import { isIntakeManagementCommand, type IntakeBatchListFailure, type IntakeManagementCommand, type IntakeManagementView, type IntakeRollbackCommand } from '../shared/content-intake-management';
+import { isIntakeManagementCommand, isIntakeSourceAcquisition, type IntakeSourceAcquisition, type IntakeBatchListFailure, type IntakeManagementCommand, type IntakeManagementView, type IntakeRollbackCommand } from '../shared/content-intake-management';
 import { isIntakeUploadCommand } from '../shared/content-intake-upload';
 import { isDefinitiveRollback } from '../shared/content-intake-recovery';
 import { joinDisplayParts } from '../shared/display-separator';
@@ -8,7 +9,7 @@ import { ContentIntakeUpload } from './content-intake-upload';
 import { loadIntakeAccess, type IntakeAccess } from './content-intake-access';
 import { ContentIntakeRollback } from './content-intake-rollback';
 import { ContentIntakeQuality } from './content-intake-quality';
-import { ProductHttpError } from './product-http';
+import { ProductHttpError, type ProductRequestHeaders } from './product-http';
 import type { ProductSession } from './product-session';
 import type { ProductErrorCode } from '../shared/product-session';
 type C = components['schemas'];
@@ -19,7 +20,7 @@ type WorkflowOperation =
   | { action: 'review-request' | 'review-refresh'; body: C['IntakeReviewRequest'] }
   | { action: 'cancel'; body: C['IntakeCancel'] }
   | { action: 'publish'; body: C['IntakePublish'] | LegacyPublish };
-type Request = (path: string, body?: unknown) => Promise<unknown>;
+type Request = (path: string, body?: unknown, headers?: ProductRequestHeaders) => Promise<unknown>;
 type BatchListFailure = IntakeBatchListFailure & Readonly<{ code: ProductErrorCode }>;
 type OperationBoundary = Readonly<{
   signal: AbortSignal;
@@ -54,6 +55,7 @@ export class ContentIntakeManagement {
   private batchListFailure: BatchListFailure | null = null;
   private selected: C['IntakeCandidate'] | null = null;
   private material: C['IntakeCandidatePage'] | null = null;
+  private sourceConfirmation: { version: number; acquisition: IntakeSourceAcquisition } | null = null;
   /** Page 0 is represented by an empty trail. trail[k] is the cursor that moved from
    * page k to page k+1, so the page on screen is the trail length. A cursor signature
    * is server-owned, so a backward step re-sends a cursor this client already received. */
@@ -90,7 +92,7 @@ export class ContentIntakeManagement {
   lastBatchListFailure(): BatchListFailure | null { return this.batchListFailure; }
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private invalidate() {
-    this.active?.abort(); this.access = null; this.rows = []; this.cursor = null; this.material = null; this.materialTrail = [];
+    this.active?.abort(); this.access = null; this.rows = []; this.cursor = null; this.material = null; this.sourceConfirmation = null; this.materialTrail = [];
     this.quality.cancelRead(); this.review = null; this.rollback.invalidate();
     this.upload.invalidate(false);
     if (this.timer) clearTimeout(this.timer); this.timer = null;
@@ -104,7 +106,7 @@ export class ContentIntakeManagement {
     return this.validAccess()?.capabilities.some(c => (!sourceId || c.scope.sourceId === sourceId) && c.actions.includes(action)) ?? false;
   }
   private clearSelection() {
-    this.quality.cancelRead(); this.selected = null; this.material = null; this.materialTrail = []; this.receipt = null;
+    this.quality.cancelRead(); this.selected = null; this.material = null; this.sourceConfirmation = null; this.materialTrail = []; this.receipt = null;
     this.review = null; this.workflowResult = null; this.offset = 0;
   }
   private unresolved(): IntakeManagementView['pending'] {
@@ -120,12 +122,24 @@ export class ContentIntakeManagement {
     if (this.active || (this.session.view().signedIn && (this.unresolved() || this.rollback.pending())) || this.upload.closeRisk() === 'pending') return 'pending';
     return this.selected || this.rollback.editing() ? 'editing' : this.upload.closeRisk();
   }
+  private currentSourceAcquisition(): IntakeSourceAcquisition | undefined {
+    return this.material && this.sourceConfirmation?.version === this.selected?.sourceEvidenceVersion
+      ? this.sourceConfirmation?.acquisition : undefined;
+  }
+
   view(): IntakeManagementView {
     const session = this.session.view(), access = this.validAccess(), authorized = this.can('content-manage');
     const canRead = !!this.selected && this.can('content-manage', this.selected.sourceId);
     const mutable = canRead && ['awaiting-evidence','ready'].includes(this.selected!.state);
     const canReview = mutable && this.can('review', this.selected!.sourceId);
+    const canConfirmSource = canRead && this.can('source-confirm', this.selected!.sourceId);
     const listFailure = this.batchListFailure;
+    let sourceAcquisition: IntakeManagementView['sourceAcquisition'];
+    if (canConfirmSource && this.material && hasUndeclaredFaqAcquisition(this.material.materialHeader)) {
+      const acquisition = this.currentSourceAcquisition();
+      if (this.selected!.sourceEvidenceVersion === 0) sourceAcquisition = { kind: 'declare' };
+      else sourceAcquisition = acquisition ? { kind: 'confirmed', acquisition } : { kind: 'unavailable' };
+    }
     return structuredClone({ rollback: this.rollback.view(access), signedIn: session.signedIn, displayName: session.signedIn ? session.displayName ?? '已登录' : '未登录',
       authorized, validUntil: access?.validUntil ?? null,
       ...(session.signedIn && listFailure ? {
@@ -136,7 +150,7 @@ export class ContentIntakeManagement {
       selected: canRead ? this.selected : null, material: canRead ? this.material : null,
       materialPage: canRead ? this.materialTrail.length : 0,
       canReview, quality: canReview ? this.quality.page(this.offset) : null, hasDraft: canReview && this.quality.hasDraft(),
-      canConfirmSource: canRead && this.can('source-confirm', this.selected!.sourceId),
+      canConfirmSource, ...(sourceAcquisition ? { sourceAcquisition } : {}),
       canPublish: canRead && this.can('publish', this.selected!.sourceId),
       canRevise: mutable && this.can('import', this.selected!.sourceId) && !this.upload.closeRisk(),
       canCancel: mutable && this.can('candidate-cancel', this.selected!.sourceId),
@@ -184,10 +198,12 @@ export class ContentIntakeManagement {
     const assertActive = () => {
       if (controller.signal.aborted || this.epoch !== epoch || this.disposed) return reject('STALE');
     };
-    const request: Request = async (path, body) => {
-      const r = await this.session.request(epoch, path, { ...(body !== undefined ? { body } : {}), signal: controller.signal, maxResponseBytes: 8 * 1024 * 1024 });
-      assertActive(); return r.value;
+    const send = async (path: string, body?: unknown, headers?: ProductRequestHeaders) => {
+      const r = await this.session.request(epoch, path, { ...(body !== undefined ? { body } : {}),
+        ...(headers ? { headers } : {}), signal: controller.signal, maxResponseBytes: 8 * 1024 * 1024 });
+      assertActive(); return r;
     };
+    const request: Request = async (...args) => (await send(...args)).value;
     let batchReadStage: IntakeBatchListFailure['stage'] = 'access';
     try {
       if (isRollback(c)) {
@@ -295,9 +311,14 @@ export class ContentIntakeManagement {
               if (!this.can('source-confirm', selected.sourceId)) return reject('FORBIDDEN');
               if (!this.material) return reject('VALIDATION');
               const header = this.material.materialHeader;
+              let acquisition: IntakeSourceAcquisition | undefined = header.sourceClaim.acquisition;
+              if (hasUndeclaredFaqAcquisition(header)) {
+                acquisition = selected.sourceEvidenceVersion === 0 ? c.acquisition : this.currentSourceAcquisition();
+              }
+              if (!acquisition || (c.acquisition && c.acquisition !== acquisition)) return reject('VALIDATION');
               this.workflowPending = { action: 'source-confirm', body: parseContractSchema('IntakeSourceConfirmation', { operationId, key,
                 expectedEvidenceVersion: selected.sourceEvidenceVersion, confirmedVersionKind: c.versionKind,
-                confirmedVersionValue: c.versionValue, reason: c.reason, acquisition: header.sourceClaim.acquisition, objectSha256: header.object.sha256 }) };
+                confirmedVersionValue: c.versionValue, reason: c.reason, acquisition, objectSha256: header.object.sha256 }) };
             } else if (c.action === 'publish') {
               if (!this.can('publish', selected.sourceId)) return reject('FORBIDDEN');
               if (selected.publicationPolicy !== 'direct-v1') throw new ProductHttpError('CONFLICT', 'MODE_CONFLICT');
@@ -325,8 +346,13 @@ export class ContentIntakeManagement {
             const cursor = c.previous ? this.materialTrail.at(-1) ?? null : c.next ? this.material?.nextCursor ?? null : null;
             if ((c.previous || c.next) && !cursor) return reject('STALE');
             const q = new URLSearchParams({ limit: '20', ...(cursor ? { cursor } : {}), ...(c.previous ? { previous: 'true' } : {}) });
-            const page = parseContractSchema('IntakeCandidatePage', await request(`${this.address(selected)}/material?${q}`));
+            const response = await send(`${this.address(selected)}/material?${q}`);
+            const page = parseContractSchema('IntakeCandidatePage', response.value);
             if (!sameKey(page.key, selected.key) || page.materialHeader.scope.sourceId !== selected.sourceId) return reject('STALE');
+            const [version, acquisition, extra] = response.sourceConfirmation?.split(':') ?? [];
+            this.sourceConfirmation = extra === undefined && version === String(selected.sourceEvidenceVersion)
+              && selected.sourceEvidenceVersion > 0 && isIntakeSourceAcquisition(acquisition)
+              ? { version: selected.sourceEvidenceVersion, acquisition } : null;
             if (c.previous) this.materialTrail.pop();
             else if (c.next) this.materialTrail.push(cursor!);
             else this.materialTrail = [];
@@ -382,7 +408,7 @@ export class ContentIntakeManagement {
     }
     if (next.approvalEvidenceVersion !== this.review?.evidenceVersion) this.review = null;
     if (!['awaiting-evidence','ready'].includes(next.state)) {
-      this.quality.cancelRead(); this.material = null; this.materialTrail = []; this.review = null; this.receipt = null;
+      this.quality.cancelRead(); this.material = null; this.sourceConfirmation = null; this.materialTrail = []; this.review = null; this.receipt = null;
     }
     this.selected = next;
   }
@@ -398,7 +424,10 @@ export class ContentIntakeManagement {
     }
     const suffix = { 'source-confirm': 'source-confirmation', 'review-request': 'review', 'review-refresh': 'review/refresh', publish: 'publish', cancel: 'cancel' }[operation.action];
     let raw: unknown;
-    try { raw = await request(`${this.address({ key: operation.body.key })}/${suffix}`, operation.body); }
+    try {
+      raw = await request(`${this.address({ key: operation.body.key })}/${suffix}`, operation.body,
+        operation.action === 'source-confirm' ? { [SOURCE_CONFIRMATION_HEADER]: SOURCE_DECLARATION_V1 } : undefined);
+    }
     catch (error) {
       if (firstAttempt && error instanceof ProductHttpError && isDefinitiveRollback(error.code,error.reason)
         && this.workflowPending === operation) this.workflowPending = null;
@@ -419,6 +448,7 @@ export class ContentIntakeManagement {
       const candidate = parseContractSchema('IntakeCandidate', raw);
       if (!sameKey(candidate.key, operation.body.key) || candidate.sourceId !== this.selected?.sourceId
         || candidate.sourceEvidenceVersion !== operation.body.expectedEvidenceVersion + 1) return reject('STALE');
+      this.sourceConfirmation = { version: candidate.sourceEvidenceVersion, acquisition: operation.body.acquisition };
       result = { operationId: operation.body.operationId, action: operation.action, state: 'confirmed', releaseId: null };
     } else {
       const review = parseContractSchema('IntakeReview', raw);

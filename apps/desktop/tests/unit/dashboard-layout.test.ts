@@ -131,7 +131,7 @@ describe('dashboard layout contract', () => {
     const asset = readFileSync(
       path.join(root, 'src/renderer/assets/dashboard-fox-headset-dark.png'),
     );
-    const sharedFox = readFileSync(path.join(root, 'fox-head.png'));
+    const sharedFox = readFileSync(path.join(root, 'assets/fox-head-master.png'));
     expect(asset.subarray(1, 4).toString('ascii')).toBe('PNG');
     expect(asset.readUInt32BE(16)).toBe(1254);
     expect(asset.readUInt32BE(20)).toBe(1254);

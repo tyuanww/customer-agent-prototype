@@ -214,15 +214,15 @@ macOS 台前调度可能把后台透明窗限制在 Electron `screen.workArea` �
 
 | 角色 | 路径 | 谁用 |
 | --- | --- | --- |
-| Raster canonical | `apps/desktop/assets/fox-head-master.png`（1254 RGBA） | `pnpm generate:fox-head` 的输入 |
-| 共享透明狐狸 | `apps/desktop/fox-head.png`（与 master 字节一致派生） | Float / Query / Tray / Dashboard 浅色 |
+| 透明狐狸 master | `apps/desktop/assets/fox-head-master.png`（1254 RGBA） | Float / Query / 开发态 Tray / Dashboard 浅色 / `pnpm generate:fox-head` 输入 |
+| 安装包 Tray | `resources/fox-head.png` | 打包时按原字节复制 master |
 | Dashboard 深色耳麦 | `apps/desktop/src/renderer/assets/dashboard-fox-headset-dark.png` | 只改耳麦，狐狸本体不反色 |
 | App / Dock master | `apps/desktop/assets/app-icon.png`（1024，近白 squircle） | 开发态 `app.dock.setIcon`；再派生 build 图标 |
 | 打包图标 | `apps/desktop/build/icon.png`、`apps/desktop/build/icon.ico`、`apps/desktop/build/icon.icns` | electron-builder / 包内 Resources |
 
-`pnpm generate:fox-head` **默认**在写出共享 PNG 与深色耳麦后调用 `generateAppIcons`，因此也会派生 App / Dock master、PNG 与 ICO；仅在 macOS 上继续生成 ICNS。`--skip-icons` 才跳过。`--qa` 另写 `evidence/qa/2026-08-17-approved-fox/` 五张小图，那些小图不是 canonical。
+`pnpm generate:fox-head` **默认**在写出深色耳麦后调用 `generateAppIcons`，因此也会派生 App / Dock master、PNG 与 ICO；仅在 macOS 上继续生成 ICNS。`--skip-icons` 才跳过。`--qa` 另写 `evidence/qa/2026-08-17-approved-fox/` 五张小图，那些小图不是 canonical。
 
-开发态不要把透明 `apps/desktop/fox-head.png` 设为 Dock 图标；Tray 不要用白底 Dock 图。
+开发态不要把透明 master 设为 Dock 图标；Tray 不要用白底 Dock 图。
 
 ---
 

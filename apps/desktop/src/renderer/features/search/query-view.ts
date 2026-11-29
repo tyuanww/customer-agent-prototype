@@ -143,7 +143,7 @@ export type SessionNoticeSource = 'status' | 'login' | 'logout';
 export const SESSION_NOTICE_TEXT = {
   unsigned: '请先登录',
   loggedOut: '已退出，请先登录',
-  success: '登录成功，可以直接查询',
+  success: '登录成功',
   expired: '登录已失效，请重新登录',
   waiting: '请在登录页完成授权。如果没有点到授权，可以再次点击登录。',
 } as const;
@@ -182,10 +182,13 @@ export function sessionNoticeForResult(input: {
     return { kind: 'unsigned', text: SESSION_NOTICE_TEXT.unsigned };
   }
   if (value.signedIn) {
+    if (value.job?.status === 'unresolved' && value.job.reason === 'unavailable') {
+      return { kind: 'failed', text: `已登录。${value.job.label}` };
+    }
     if (source === 'login') {
       const permission = value.job?.status === 'resolved' ? value.job.permission : null;
       if (value.job?.status === 'resolved' && permission !== 'ready' && permission !== 'unknown') {
-        return { kind: 'failed', text: PERMISSION_DENIAL_MESSAGE };
+        return { kind: 'failed', text: value.job.notice ?? PERMISSION_DENIAL_MESSAGE };
       }
       return { kind: 'success', text: SESSION_NOTICE_TEXT.success };
     }

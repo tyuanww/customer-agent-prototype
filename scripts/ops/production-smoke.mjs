@@ -9,7 +9,9 @@ const DEFAULT_API_ORIGIN = 'https://agent-auth.jianghua.site';
 const DEFAULT_IDENTITY_ORIGIN = 'https://agent-pass.jianghua.site';
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 8_000;
+const HEADER_SEPARATOR = '\x1e';
 const VERSION = /^\d+\.\d+\.\d+$/u;
+const QUERY_MODES = new Set(['unified', 'intake-compat']);
 const READY_CHECKS = Object.freeze(['auth', 'content', 'database', 'schema', 'storage']);
 
 function invalid(code) {
@@ -50,6 +52,7 @@ export function parseOptions(argv) {
         'api-origin': { type: 'string', default: DEFAULT_API_ORIGIN },
         'identity-origin': { type: 'string', default: DEFAULT_IDENTITY_ORIGIN },
         'expected-version': { type: 'string' },
+        'expected-query-mode': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
       strict: true,
@@ -62,8 +65,10 @@ export function parseOptions(argv) {
   const apiOrigin = publicOrigin(parsed.values['api-origin']);
   const identityOrigin = publicOrigin(parsed.values['identity-origin']);
   const expectedVersion = parsed.values['expected-version'];
+  const expectedQueryMode = parsed.values['expected-query-mode'];
   if (!apiOrigin || !identityOrigin || apiOrigin === identityOrigin
-    || (expectedVersion !== undefined && !VERSION.test(expectedVersion))) {
+    || (expectedVersion !== undefined && !VERSION.test(expectedVersion))
+    || (expectedQueryMode !== undefined && !QUERY_MODES.has(expectedQueryMode))) {
     return invalid('INVALID_ARGUMENTS');
   }
   return Object.freeze({
@@ -72,10 +77,15 @@ export function parseOptions(argv) {
     apiOrigin,
     identityOrigin,
     ...(expectedVersion === undefined ? {} : { expectedVersion }),
+    ...(expectedQueryMode === undefined ? {} : { expectedQueryMode }),
   });
 }
 
-async function readJsonProbe(url) {
+function parseJson(value) {
+  try { return JSON.parse(value); } catch { return undefined; }
+}
+
+async function readJsonProbe(url, { readQueryMode = false } = {}) {
   let output;
   try {
     output = await promisify(execFile)('curl', [
@@ -89,7 +99,7 @@ async function readJsonProbe(url) {
       '--request', 'GET',
       '--header', 'accept: application/json',
       '--user-agent', 'customer-agent-production-smoke/1.0',
-      '--write-out', '\n%{http_code}',
+      '--write-out', readQueryMode ? `${HEADER_SEPARATOR}%{header_json}\n%{http_code}` : '\n%{http_code}',
       url.href,
     ], {
       encoding: 'utf8',
@@ -98,7 +108,7 @@ async function readJsonProbe(url) {
         ['PATH', process.env.PATH],
         ['SSL_CERT_FILE', process.env.SSL_CERT_FILE],
       ].filter((entry) => entry[1] !== undefined)),
-      maxBuffer: MAX_RESPONSE_BYTES + 1024,
+      maxBuffer: MAX_RESPONSE_BYTES + 4096,
       timeout: (PROBE_TIMEOUT_MS + 2) * 1000,
     });
   } catch (error) {
@@ -112,14 +122,13 @@ async function readJsonProbe(url) {
   if (!Number.isSafeInteger(status) || status < 100 || status > 599) {
     return Object.freeze({ status: 0, json: undefined, error: 'INVALID_STATUS' });
   }
-  try {
-    return Object.freeze({
-      status,
-      json: JSON.parse(output.stdout.slice(0, separator)),
-    });
-  } catch {
-    return Object.freeze({ status, json: undefined });
-  }
+  const bodyEnd = readQueryMode ? output.stdout.lastIndexOf(HEADER_SEPARATOR, separator - 1) : separator;
+  if (bodyEnd < 0) return Object.freeze({ status, json: undefined, error: 'INVALID_OUTPUT' });
+  const headers = readQueryMode ? parseJson(output.stdout.slice(bodyEnd + 1, separator)) : undefined;
+  const modes = headers?.['x-customer-agent-query-mode'];
+  const queryMode = Array.isArray(modes) && modes.length === 1 && QUERY_MODES.has(modes[0]) ? modes[0] : undefined;
+  return Object.freeze({ status, json: parseJson(output.stdout.slice(0, bodyEnd)),
+    ...(queryMode === undefined ? {} : { queryMode }) });
 }
 
 export async function collectObservation(options, fetchJson = readJsonProbe) {
@@ -127,7 +136,7 @@ export async function collectObservation(options, fetchJson = readJsonProbe) {
   const identity = options.identityOrigin;
   const [apiHealth, apiReady, identityHealth, unauthSources, unauthUsage] = await Promise.all([
     fetchJson(new URL('/health', api)),
-    fetchJson(new URL('/ready', api)),
+    fetchJson(new URL('/ready', api), { readQueryMode: options.expectedQueryMode !== undefined }),
     fetchJson(new URL('/health', identity)),
     fetchJson(new URL('/v1/intake/sources', api)),
     fetchJson(new URL('/v1/events/usage', api)),
@@ -146,7 +155,7 @@ function exactKeys(value, keys) {
     && Object.keys(value).sort().join('\0') === [...keys].sort().join('\0');
 }
 
-export function validateObservation(observation, expectedVersion) {
+export function validateObservation(observation, expectedVersion, expectedQueryMode) {
   const health = observation.apiHealth.json;
   const ready = observation.apiReady.json;
   const identity = observation.identityHealth.json;
@@ -160,6 +169,9 @@ export function validateObservation(observation, expectedVersion) {
       && typeof health.version === 'string'
       && VERSION.test(health.version),
     ...(expectedVersion === undefined ? {} : { apiVersionMatches: healthVersion === expectedVersion }),
+    ...(expectedQueryMode === undefined ? {} : {
+      apiQueryModeMatches: observation.apiReady.queryMode === expectedQueryMode,
+    }),
     apiReady: observation.apiReady.status === 200
       && exactKeys(ready, ['status', 'checks'])
       && ready.status === 'ready'
@@ -183,6 +195,10 @@ export function validateObservation(observation, expectedVersion) {
     ok: Object.values(checks).every(Boolean),
     version: typeof healthVersion === 'string' && VERSION.test(healthVersion) ? healthVersion : null,
     expectedVersion: expectedVersion ?? null,
+    ...(expectedQueryMode === undefined ? {} : {
+      expectedQueryMode,
+      queryMode: observation.apiReady.queryMode ?? null,
+    }),
     checks,
     probes: Object.freeze(probes),
   });
@@ -199,6 +215,7 @@ function printHelp() {
     `  --api-origin <origin>        default ${DEFAULT_API_ORIGIN}`,
     `  --identity-origin <origin>   default ${DEFAULT_IDENTITY_ORIGIN}`,
     '  --expected-version <x.y.z>   require this deployed API version for release verification',
+    '  --expected-query-mode <unified|intake-compat>   require the readiness query mode (curl 7.84+)',
     '  --help, -h',
     '',
   ].join('\n'));
@@ -218,6 +235,7 @@ async function main() {
     const report = validateObservation(
       await collectObservation(options),
       options.expectedVersion,
+      options.expectedQueryMode,
     );
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return report.ok ? 0 : 1;

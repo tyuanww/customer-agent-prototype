@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 export const ICO_FRAME_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+export const FOX_HEAD_MASTER_RELATIVE_PATH = 'assets/fox-head-master.png';
 export const APP_ICON_MASTER_RELATIVE_PATH = 'assets/app-icon.png';
 export const APP_ICON_MASTER_SIZE = 1024;
 export const APP_ICON_PLATE_SIZE = 896;
@@ -378,7 +379,7 @@ export function composeAppIconMaster(foxPixels, foxWidth, foxHeight) {
 
 export function generateAppIconMaster(options = {}) {
   const projectRoot = options.root ?? root;
-  const sourceIcon = options.source ?? join(projectRoot, 'fox-head.png');
+  const sourceIcon = options.source ?? join(projectRoot, FOX_HEAD_MASTER_RELATIVE_PATH);
   const destination = options.destination ?? join(projectRoot, APP_ICON_MASTER_RELATIVE_PATH);
   if (!existsSync(sourceIcon)) {
     throw new Error(`缺少仓内狐狸图标：${sourceIcon}`);
@@ -480,10 +481,9 @@ export function generateWindowsIco(sourcePath, outputPath) {
 
 export function generateAppIcons(options = {}) {
   const projectRoot = options.root ?? root;
-  const foxSource = options.source ?? join(projectRoot, 'fox-head.png');
   const masterPath = options.master ?? join(projectRoot, APP_ICON_MASTER_RELATIVE_PATH);
   const outDir = options.outDir ?? join(projectRoot, 'build');
-  generateAppIconMaster({ root: projectRoot, source: foxSource, destination: masterPath });
+  generateAppIconMaster({ root: projectRoot, source: options.source, destination: masterPath });
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'icon.png'), readFileSync(masterPath));
   generateWindowsIco(masterPath, join(outDir, 'icon.ico'));

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { emptyIntakeQueryContext, type IntakeQuerySelection, type IntakeQueryContext } from '@shared/content-intake-query';
+import { emptyIntakeQueryContext, type IntakeQueryConditionRequest, type IntakeQueryView } from '@shared/content-intake-query';
 import { intakeScopeFailure, type QueryError } from './query-view-model';
 
 /** Menu intent state only. Main must authorize even IDs returned by this hook. */
 export function useIntakeShops(enabled: boolean, signedIn: boolean, epoch: number, reset: (expiredError?: QueryError) => void) {
-  const [context, setContext] = useState<IntakeQueryContext>(emptyIntakeQueryContext);
+  const [context, setContext] = useState<IntakeQueryView>(emptyIntakeQueryContext);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<QueryError | null>(null);
   const sequence = useRef(0);
@@ -25,15 +25,21 @@ export function useIntakeShops(enabled: boolean, signedIn: boolean, epoch: numbe
     }
     finally { if (request === sequence.current) { resetRef.current(); setBusy(false); } }
   }, [enabled, signedIn]);
-  const selectConditions = useCallback(async (selection: IntakeQuerySelection) => {
+  const selectConditions = useCallback(async (intent: IntakeQueryConditionRequest) => {
     const api = window.customerAgent?.intakeQuery;
     if (!enabled || !signedIn || !api) return;
     const request = ++sequence.current;
     resetRef.current(); setBusy(true); setError(null);
     // Reflect the checkbox intent immediately; search stays disabled until Main accepts it.
-    setContext(current => ({ ...current, ...selection }));
+    const selection = { productIds: intent.productIds, scenarioIds: intent.scenarioIds };
+    setContext(current => {
+      if (!('purpose' in intent)) return { ...current, ...selection };
+      return current.workflow?.filters
+        ? { ...current, workflow: { ...current.workflow, filters: { ...current.workflow.filters, ...selection } } }
+        : current;
+    });
     try {
-      const value = await api.selectConditions(selection);
+      const value = await api.selectConditions(intent);
       if (request !== sequence.current) return;
       if (value.ok) setContext(value);
       else { setContext(emptyIntakeQueryContext()); setError(intakeScopeFailure(value)); }

@@ -78,7 +78,7 @@
         "to": "synthetic-offline.json"
       },
       {
-        "from": "fox-head.png",
+        "from": "assets/fox-head-master.png",
         "to": "fox-head.png"
       },
       {

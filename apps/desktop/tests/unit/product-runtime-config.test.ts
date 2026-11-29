@@ -481,6 +481,43 @@ describe('formal v12 SOP profile', () => {
   });
 });
 
+describe('managed remote SOP opt-in', () => {
+  const remote = { mode: 'product-remote', apiOrigin: 'https://api.example.com', identityOrigin: 'https://identity.example.com' };
+  const env = { CUSTOMER_AGENT_DESKTOP_API_ORIGIN: remote.apiOrigin, CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: remote.identityOrigin };
+  const v12 = { sopQuery: 'menokin-sop-unified-v12', sopContractSet: SOP_RESOURCE_CONTRACT };
+  const v12Env = { CUSTOMER_AGENT_DESKTOP_SOP_QUERY: v12.sopQuery, CUSTOMER_AGENT_DESKTOP_SOP_CONTRACT_SET: v12.sopContractSet };
+
+  it('uses the precise v12 contract only when the managed file opts in', () => {
+    const directory = userDataDirectory();
+    write(directory, remote);
+    expect(resolveProductProfile(true, directory, { ...env, ...v12Env })).toEqual(remote);
+    write(directory, { ...remote, ...v12 });
+    expect(resolveProductProfile(true, directory, LOOPBACK_ENV)).toEqual({ ...remote, ...v12 });
+    expect(developmentProductProfile(env)).toEqual(remote);
+    expect(developmentProductProfile({ ...env, ...v12Env })).toEqual({ ...remote, ...v12 });
+  });
+
+  it.each([
+    { sopQuery: ['menokin-sop-unified-v12'] },
+    { sopQuery: 'menokin-sop-query-v1', sopContractSet: undefined },
+    { sopQuery: 'menokin-sop-unified-v11', sopContractSet: SOP_UNIFIED_CONTRACT },
+    { sopContractSet: undefined },
+    { sopContractSet: 'cs-ai-c11-openapi-1.30.0-schema-1.34-0405c5651564' },
+    { sopCandidateContractSet: SOP_CANDIDATE_CONTRACT_SET_ID },
+    { identityOrigin: 'http://127.0.0.1:43101' },
+    { apiOrigin: 'http://127.0.0.1:43100' },
+  ])('rejects remote packaged opt-in with %j', overrides => {
+    const directory = userDataDirectory();
+    write(directory, { ...remote, ...v12, ...overrides });
+    expect(() => readPackagedProductProfile(directory)).toThrow(PackagedProfileError);
+  });
+
+  it('rejects mixed-scheme and W5 development modes for the v12 remote opt-in', () => {
+    expect(() => developmentProductProfile({ ...env, ...v12Env, CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: 'http://127.0.0.1:43101' })).toThrow();
+    expect(() => developmentProductProfile({ ...env, ...v12Env, CUSTOMER_AGENT_DESKTOP_SOP_CANDIDATE_CONTRACT_SET: SOP_CANDIDATE_CONTRACT_SET_ID })).toThrow();
+  });
+});
+
 describe('W5 candidate profile', () => {
   it('requires an exact W5 set on the explicit loopback v12 profile', () => {
     const v12 = {

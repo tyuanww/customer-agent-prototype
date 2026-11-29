@@ -317,6 +317,7 @@ function assembleApiApp(options: ApiAppOptions, allowUnscopedLegacyOps: boolean)
       store: intakeDependencies.store,
       terminalPool: intakeDependencies.worker,
       principalLabels: syntheticPrincipalLabels,
+      requireSourceDeclaration: config.profile === 'production',
       report,
     });
     app.addHook('onClose', async () => {

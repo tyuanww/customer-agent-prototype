@@ -1,7 +1,7 @@
 import type { components } from '@customer-agent/contracts';
-import { Button, Collapse, ConfigProvider, Input, Modal, Segmented, Select, Table, type ButtonProps, type TableColumnsType } from 'antd';
+import { Button, Collapse, ConfigProvider, Input, Modal, Radio, Segmented, Select, Table, type ButtonProps, type TableColumnsType } from 'antd';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { INTAKE_BATCH_LIST_FAILURE_MESSAGES, type IntakeManagementCommand, type IntakeManagementReply, type IntakeManagementView, type QualityPage } from '@shared/content-intake-management';
+import { INTAKE_BATCH_LIST_FAILURE_MESSAGES, isIntakeSourceAcquisition, type IntakeManagementCommand, type IntakeManagementReply, type IntakeManagementView, type IntakeSourceAcquisition, type QualityPage } from '@shared/content-intake-management';
 import { asyncFailure, type AsyncResource } from '@shared/async-resource';
 import { WORKBENCH_EMPTY } from '@shared/workbench-empty';
 import { READ_DISCARDED, useAsyncResource, type DashboardRead } from './use-async-resource';
@@ -153,23 +153,26 @@ function CandidateWorkflow({ view, disabled, apply, onDirty, sectionId, open, ch
   apply: (command: IntakeManagementCommand) => void; onDirty: (id: string, dirty: boolean) => void }) {
   const [versionKind, setVersionKind] = useState<'integer' | 'opaque'>('opaque');
   const [versionValue, setVersionValue] = useState(''), [reason, setReason] = useState('');
+  const [acquisition, setAcquisition] = useState<IntakeSourceAcquisition | null>(null);
   const [title, setTitle] = useState(''), [summary, setSummary] = useState('');
   const candidate = view.selected!, result = view.workflowResult;
   const mutable = ['awaiting-evidence', 'ready'].includes(candidate.state);
-  const sourceDirty = !!versionValue || !!reason, publishDirty = !!title || !!summary;
+  const sourceDirty = !!versionValue || !!reason || acquisition !== null, publishDirty = !!title || !!summary;
   const legacy = candidate.publicationPolicy === 'approval-v1';
-  const sourceValid = !!versionValue.trim() && !!reason.trim() && [...versionValue].length <= 128 && [...reason].length <= 512
+  const needsAcquisition = view.sourceAcquisition?.kind === 'declare';
+  const sourceValid = view.sourceAcquisition?.kind !== 'unavailable' && (!needsAcquisition || acquisition !== null)
+    && !!versionValue.trim() && !!reason.trim() && [...versionValue].length <= 128 && [...reason].length <= 512
     && (versionKind !== 'integer' || /^(0|[1-9][0-9]{0,18})$/u.test(versionValue));
   useEffect(() => {
-    onDirty('workflow-source', !!versionValue || !!reason);
+    onDirty('workflow-source', sourceDirty);
     return () => onDirty('workflow-source', false);
-  }, [versionValue, reason, onDirty]);
+  }, [sourceDirty, onDirty]);
   useEffect(() => {
     onDirty('workflow-publish', !!title || !!summary);
     return () => onDirty('workflow-publish', false);
   }, [title, summary, onDirty]);
   useEffect(() => {
-    if (result?.action === 'source-confirm' && result.state === 'confirmed') { setVersionValue(''); setReason(''); }
+    if (result?.action === 'source-confirm' && result.state === 'confirmed') { setVersionValue(''); setReason(''); setAcquisition(null); }
     if (result?.action === 'publish' && result.state === 'published') { setTitle(''); setSummary(''); }
   }, [result?.operationId, result?.action, result?.state]);
   return <section aria-label="来源确认与发布">
@@ -178,6 +181,14 @@ function CandidateWorkflow({ view, disabled, apply, onDirty, sectionId, open, ch
     {view.canConfirmSource ? <fieldset disabled={disabled || view.hasDraft || publishDirty || !mutable || !view.material}>
       <legend>确认本次导出对应的来源版本</legend>
       {!view.material && <p>请先查看材料，核对本次上传内容。</p>}
+      {view.sourceAcquisition?.kind === 'confirmed' && <p>已确认来源类型 {view.sourceAcquisition.acquisition === 'feishu-export' ? '飞书导出' : '受控合成导出'}</p>}
+      {view.sourceAcquisition?.kind === 'unavailable' && <p role="status">未读到已确认的来源类型。请刷新材料后再确认。</p>}
+      {needsAcquisition && <>
+        <div id={`${sectionId}-acquisition-label`}>来源类型（必填）</div>
+        <Radio.Group name={`${sectionId}-acquisition`} role="radiogroup" aria-labelledby={`${sectionId}-acquisition-label`} aria-required="true"
+          value={acquisition} options={[{ value: 'feishu-export', label: '飞书导出' }, { value: 'controlled-synthetic-export', label: '受控合成导出' }]}
+          onChange={event => { if (isIntakeSourceAcquisition(event.target.value)) setAcquisition(event.target.value); }} />
+      </>}
       <label>来源版本<Input aria-label="来源版本" value={versionValue} onChange={e => setVersionValue(e.target.value)} /></label>
       <label>来源确认说明<Input.TextArea aria-label="来源确认说明" value={reason} autoSize={{ minRows: 2, maxRows: 6 }} onChange={e => setReason(e.target.value)} /></label>
       <Collapse ghost size="small" items={[{ key: 'format', label: '来源版本格式与填写限制', children: <>
@@ -186,7 +197,11 @@ function CandidateWorkflow({ view, disabled, apply, onDirty, sectionId, open, ch
           options={[{ value: 'opaque', label: '版本标识' }, { value: 'integer', label: '递增整数' }]} /></label>
         <p>版本最多 128 字；说明最多 512 字。递增整数须为 0 或不带前导零的正整数。</p>
       </> }]} />
-      <ActionButton type="primary" disabled={!sourceValid} onClick={() => apply({ action: 'confirm-source', versionKind, versionValue, reason })}>确认来源版本</ActionButton>
+      <ActionButton type="primary" disabled={!sourceValid} onClick={() => apply({ action: 'confirm-source', versionKind, versionValue, reason,
+        ...(needsAcquisition && acquisition ? { acquisition } : {}) })}>确认来源版本</ActionButton>
+      {sourceDirty && <ActionButton onClick={() => { setVersionKind('opaque'); setVersionValue(''); setReason(''); setAcquisition(null); }}>
+        清空来源输入
+      </ActionButton>}
     </fieldset> : <p>当前没有此来源的确认权限。</p>}
     </div>
     {legacy && <section hidden={open !== 'legacy'} aria-label="历史审批记录"><h2>历史审批记录</h2>

@@ -102,8 +102,8 @@ describe.skipIf(!enabled).sequential('persisted intake catalog through the actua
     started = undefined;
   }, 30_000);
 
-  it('serves the published FAQ through explicit intake composition and disables ordinary search without events', async () => {
-    started = await startApi({ environment: { ...environment, CUSTOMER_AGENT_QUERY_MODE: 'intake-compat' } });
+  it('serves the published FAQ in production without an explicit query mode and disables ordinary search', async () => {
+    started = await startApi({ environment: { ...environment, CUSTOMER_AGENT_PROFILE: 'production' } });
     const ready = await fetch(`${started.address}/ready`);
     expect(ready.status, JSON.stringify(await ready.clone().json())).toBe(200);
     expect(ready.headers.get('x-customer-agent-query-mode')).toBe('intake-compat');

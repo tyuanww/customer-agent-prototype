@@ -121,7 +121,7 @@ function foxFill(pixels: Buffer, width: number, height: number) {
 
 describe('brand icon assets', () => {
   it('keeps a 1024 app-icon master that is not the transparent fox-head', () => {
-    const foxPath = path.join(root, 'fox-head.png');
+    const foxPath = path.join(root, 'assets/fox-head-master.png');
     const masterPath = path.join(root, APP_ICON_MASTER_RELATIVE_PATH);
     expect(existsSync(foxPath)).toBe(true);
     expect(existsSync(masterPath)).toBe(true);
@@ -214,7 +214,7 @@ describe('brand icon assets', () => {
     expect(generator).not.toMatch(/https?:\/\//);
     expect(macIcon).toContain('assets/app-icon.png');
     expect(macIcon).toContain("CDPATH=''");
-    expect(macIcon).not.toContain('fox-head.png');
+    expect(macIcon).not.toMatch(/fox-head(?:-master)?\.png/);
     expect(gitignore).toContain('build/icon.icns');
     expect(gitignore).toContain('build/icon.png');
     expect(gitignore).toContain('build/icon.ico');
@@ -236,15 +236,15 @@ describe('brand icon assets', () => {
       path.join(devLocation.appPath, APP_ICON_MASTER_RELATIVE_PATH),
       path.join('/repo/customer-agent-prototype/apps/desktop', APP_ICON_MASTER_RELATIVE_PATH),
     ]);
-    expect(appIconCandidates(devLocation).join('\n')).not.toContain('fox-head.png');
+    expect(appIconCandidates(devLocation).join('\n')).not.toMatch(/fox-head(?:-master)?\.png/);
     expect(appIconCandidates(devLocation).join('\n')).not.toContain('build/icon.png');
     expect(trayIconCandidates(devLocation)).toEqual([
-      path.join(devLocation.appPath, 'fox-head.png'),
-      '/repo/customer-agent-prototype/apps/desktop/fox-head.png',
+      path.join(devLocation.appPath, 'assets/fox-head-master.png'),
+      '/repo/customer-agent-prototype/apps/desktop/assets/fox-head-master.png',
     ]);
     expect(trayIconCandidates(devLocation).join('\n')).not.toContain('app-icon.png');
     const packagedMacCandidates = packagedAppIconCandidates(packagedMac, 'darwin');
-    expect(packagedMacCandidates.join('\n')).not.toContain('fox-head.png');
+    expect(packagedMacCandidates.join('\n')).not.toMatch(/fox-head(?:-master)?\.png/);
     expect(packagedMacCandidates).toEqual([
       '/Applications/Demo.app/Contents/Resources/icon.icns',
     ]);

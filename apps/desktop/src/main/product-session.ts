@@ -19,7 +19,7 @@ import {
   type ProductNoticeDecisionResult,
   type ProductNoticeResult,
 } from '../shared/product-notice';
-import { ProductHttp, ProductHttpError } from './product-http';
+import { ProductHttp, ProductHttpError, type ProductRequestHeaders } from './product-http';
 import { readOperatorDisplayName } from './operator-display-names';
 
 type StoredSession = { access_token: string; expires_at: string };
@@ -74,21 +74,22 @@ export class ProductSession {
   enableRemoteJobObservation(): void { this.remoteJob = true; }
   private async observeJob(userId: string, token: StoredSession): Promise<SessionJobView> {
     let snapshot: JobSnapshot | null = null;
-    try {
-      snapshot = await this.jobSnapshotFor(userId);
-    } catch { snapshot = null; }
-    if (snapshot === null && this.remoteJob) snapshot = await this.readRemoteJob(token);
-    return observeSessionJob(snapshot);
-  }
-  private async readRemoteJob(token: StoredSession): Promise<JobSnapshot | null> {
+    let localUnavailable = false;
+    try { snapshot = await this.jobSnapshotFor(userId); }
+    catch { localUnavailable = true; }
+    if (snapshot || !this.remoteJob) return observeSessionJob(snapshot, localUnavailable ? 'unavailable' : 'missing');
     try {
       const { value } = await this.http.request('/v1/auth/job', {
         token: token.access_token, timeoutMs: 8_000,
       });
       const parsed = parseRosterJobResponse(value);
-      if (!parsed) return null;
-      return { title: parsed.title, directory: parsed.directory, permissionState: parsed.permission_state, actions: parsed.actions };
-    } catch { return null; }
+      if (!parsed) return observeSessionJob(null, 'unavailable');
+      return observeSessionJob({ title: parsed.title, directory: parsed.directory,
+        permissionState: parsed.permission_state, actions: parsed.actions });
+    } catch (error) {
+      const isMissing = error instanceof ProductHttpError && error.code === 'GONE' && error.reason === 'NOT_FOUND';
+      return observeSessionJob(null, isMissing ? 'missing' : 'unavailable');
+    }
   }
   private invalidate() {
     this.epoch++; this.operation?.abort(); this.operation = null; this.token = null; this.user = null; this.job = null;
@@ -166,7 +167,7 @@ export class ProductSession {
   /** Main-only capability. Credentials remain private; late responses cannot cross identities. */
   async request(epoch: number, path: string, options: {
     body?: unknown; form?: FormData; signal?: AbortSignal; method?: string; timeoutMs?: number; maxResponseBytes?: number; responseType?: 'xlsx';
-    headers?: Partial<Record<'x-client-id' | 'x-snapshot-lease' | 'if-none-match' | 'idempotency-key' | 'x-intake-contract-set' | 'x-sop-continuation', string>>;
+    headers?: ProductRequestHeaders;
   } = {}) {
     if (!this.view().signedIn || !this.token) throw new ProductHttpError('UNAUTHORIZED');
     if (epoch !== this.epoch) throw new ProductHttpError('STALE');

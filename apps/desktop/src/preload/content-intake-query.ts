@@ -2,7 +2,7 @@ import { ipcRenderer } from 'electron';
 import { IPC_CHANNELS as C } from '../shared/ipc-channels';
 import { exactKeys } from '../shared/product-session';
 import { intakeQueryFailure, isIntakeFailure, isIntakeContextResult, isIntakeSearchResult,
-  isIntakeSelection, isIntakeShopRequest, isIntakeSearchRequest, isIntakeCopyRequest, isIntakeQueryInvalidationEvent,
+  isIntakeQueryConditionRequest, isIntakeShopRequest, isIntakeSearchRequest, isIntakeCopyRequest, isIntakeQueryInvalidationEvent,
   isIntakeSopCandidateRequest, isIntakeSopCandidatesEvent,
   type IntakeQueryApi, type IntakeQueryInvalidationEvent, type IntakeQueryResult, type IntakeSopCandidatesEvent } from '../shared/content-intake-query';
 
@@ -27,7 +27,7 @@ export const intakeQuery: IntakeQueryApi = {
   access: () => invoke(C.INTAKE_QUERY_ACCESS, [], isIntakeContextResult),
   selectShop: request => isIntakeShopRequest(request) ? invoke(C.INTAKE_QUERY_SELECT, [request], isIntakeContextResult)
     : Promise.resolve(intakeQueryFailure('VALIDATION')),
-  selectConditions: request => isIntakeSelection(request) ? invoke(C.INTAKE_QUERY_CONDITIONS, [request], isIntakeContextResult)
+  selectConditions: request => isIntakeQueryConditionRequest(request) ? invoke(C.INTAKE_QUERY_CONDITIONS, [request], isIntakeContextResult)
     : Promise.resolve(intakeQueryFailure('VALIDATION')),
   search: request => isIntakeSearchRequest(request) ? invoke(C.INTAKE_QUERY_SEARCH, [request], isIntakeSearchResult)
     : Promise.resolve(intakeQueryFailure('VALIDATION')),

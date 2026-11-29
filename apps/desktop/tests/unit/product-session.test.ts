@@ -9,6 +9,7 @@ const user = { user_id: 'usr_synthetic_agent', role: 'agent', auth_mode: 'mock' 
 function fixture(options: {
   store?: Partial<SessionStore>;
   respond?: (path: string) => Response | Promise<Response>;
+  respondJob?: () => Response;
   identity?: { user_id: string; role: string; auth_mode: string };
   jobSnapshotFor?: (userId: string) => JobSnapshot | null;
 } = {}) {
@@ -23,6 +24,7 @@ function fixture(options: {
     }
     const path = new URL(String(url)).pathname; requests.push({ path, init: init ?? {} });
     if (options.respond) return options.respond(path);
+    if (path === '/v1/auth/job' && options.respondJob) return options.respondJob();
     if (path === '/v1/auth/login-requests') return Response.json({ login_id: `login_${'i'.repeat(43)}`, authorize_url: 'http://127.0.0.1:4101/authorize?state=s', expires_at: new Date(Date.now() + 300_000).toISOString() }, { status: 201 });
     if (path.endsWith('/exchange')) return Response.json({ ...stored, token_type: 'Bearer' });
     if (path.endsWith('/logout')) return new Response(null, { status: 204 });
@@ -151,6 +153,28 @@ describe('product session lifetime', () => {
     expect(result.ok && result.signedIn).toBe(true);
     expect(JSON.stringify(result)).not.toContain('sensitive');
   });
+  it('distinguishes missing job records, failed reads and a recovered denied job while staying signed in', async () => {
+    const responses = [
+      Response.json({ error: { code: 'NOT_FOUND', message: '职务未识别' } }, { status: 404 }),
+      Response.json({ error: { code: 'OVERLOADED', message: '服务暂不可用' } }, { status: 503 }),
+      Response.json({ title: 'invalid response' }),
+      Response.json({ title: '客服坐席', directory: one('客服坐席'), permission_state: 'denied', message: '没有权限，请找人开通。',
+        actions: { query: false, import: false, publish: false, rollback: false } }),
+    ];
+    const f = fixture({ respondJob: () => responses.shift()! });
+    f.session.enableRemoteJobObservation();
+    const event = vi.fn(); f.session.subscribe(event);
+    expect(await f.session.login()).toMatchObject({ signedIn: true, job: { reason: 'missing' } });
+    const unavailable = await f.session.status();
+    expect(isProductSessionResult(unavailable)).toBe(true);
+    expect(unavailable).toMatchObject({ signedIn: true, job: { reason: 'unavailable', actions: { query: false } } });
+    expect(event).toHaveBeenLastCalledWith(unavailable);
+    expect(await f.session.status()).toEqual(unavailable);
+    const recovered = await f.session.status();
+    expect(recovered).toMatchObject({ signedIn: true, job: { status: 'resolved', permission: 'denied', rights: { search: false } } });
+    expect(event).toHaveBeenLastCalledWith(recovered);
+  });
+
   it('fails closed when encrypted persistence is unavailable', async () => {
     const f = fixture({ store: { write: () => { throw new Error('secure storage unavailable'); } } });
     expect(await f.session.login()).toMatchObject({ ok: false }); expect(f.session.view().signedIn).toBe(false);

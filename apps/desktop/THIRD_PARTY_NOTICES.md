@@ -13,7 +13,7 @@ grant a license to the Customer Agent Demo itself.
 
 应用图标链是机械派生，不引入网络资源或第三方图标库：
 
-`assets/fox-head-master.png`（canonical fox）→ 共享透明 `fox-head.png`
+`assets/fox-head-master.png`（canonical fox）
 → `scripts/generate-app-icons.mjs` 合成 `assets/app-icon.png`
 → `build/icon.png` / `build/icon.ico`；在 macOS 上再由
 `scripts/generate-mac-icon.sh` 从 `assets/app-icon.png` 生成 `build/icon.icns`。

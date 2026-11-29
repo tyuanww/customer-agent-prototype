@@ -349,8 +349,12 @@ describe('DashboardApp', () => {
     expect(screen.queryByText(/手动找流程/)).not.toBeInTheDocument();
   });
 
-  it.each([true, false])('guides a signed-in seat only when the manual SOP entry is %s', async (manualSopEntry) => {
-    window.dashboardWorkbench = { mode: async () => ({ ok: true, kind: 'faq-v2', manualSopEntry }) };
+  it.each([
+    { kind: 'faq-v2', manualSopEntry: true },
+    { kind: 'faq-v2', manualSopEntry: false },
+    { kind: 'product-remote', manualSopEntry: true },
+  ] as const)('guides a signed-in seat for $kind when the manual entry is $manualSopEntry', async ({ kind, manualSopEntry }) => {
+    window.dashboardWorkbench = { mode: async () => ({ ok: true, kind, manualSopEntry }) };
     const job = observeSessionJob({ title: '客服坐席', directory: [{ name: '客服坐席', enabled: true }] });
     let signedIn = true;
     window.dashboardContent = {
@@ -367,6 +371,10 @@ describe('DashboardApp', () => {
     const guide = screen.queryByText(/点狐狸头打开查询窗，再选择「手动找流程」。/);
     if (manualSopEntry) expect(guide).toBeVisible();
     else expect(guide).not.toBeInTheDocument();
+    if (kind === 'product-remote' && manualSopEntry) {
+      expect(screen.getByRole('tab', { name: 'SOP' })).not.toHaveAccessibleDescription('尚未开放');
+      expect(screen.getByTestId('module-sop')).not.toHaveTextContent('尚未开放');
+    }
     expect(screen.queryByRole('button', { name: '手动找流程' })).not.toBeInTheDocument();
 
     signedIn = false;

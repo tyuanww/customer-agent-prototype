@@ -75,6 +75,7 @@ export type SopV12BackendProbe = {
   apiOrigin: string;
   identityOrigin: string;
   evidenceDirectory: string;
+  productRemote?: boolean;
   shopId: string;
   selection: IntakeQuerySelection;
   group: C['MenokinSopQuerySopQueryRequest']['sop_group'];
@@ -88,13 +89,48 @@ export type SopV12BackendProbe = {
   afterCopy?(surface: { app: ElectronApplication; sop: Page; query: Page; evidence: SopBackendOpeningEvidence }): Promise<void>;
 };
 
+const REMOTE_PROFILE = { api: 'https://sop-api.invalid', identity: 'https://sop-id.invalid' };
+
+async function directRemoteTransportToFixture(app: ElectronApplication, input: SopV12BackendProbe) {
+  await app.evaluate(({ net }, { remote, api, identity }) => {
+    // Exercise the remote profile's Chromium transport selection. Only these
+    // reserved test origins are mapped to the owned loopback fixture.
+    net.fetch = (async (source, init) => {
+      const url = new URL(source instanceof Request ? source.url : String(source));
+      const origin = url.origin === remote.api ? api : url.origin === remote.identity ? identity : null;
+      if (!origin) throw new Error('Remote SOP fixture origin is not allowed');
+      const response = await globalThis.fetch(new URL(url.pathname + url.search, origin), init);
+      const headers = new Headers(response.headers);
+      const location = headers.get('location');
+      if (location && new URL(location).origin === api) {
+        const callback = new URL(location);
+        headers.set('location', new URL(callback.pathname + callback.search, remote.api).href);
+        return new Response(response.body, { status: response.status, headers });
+      }
+      if (url.pathname === '/v1/auth/login-requests' && response.ok) {
+        const login = await response.json();
+        const authorize = new URL(login.authorize_url);
+        if (authorize.origin !== identity) throw new Error('Remote SOP fixture identity origin mismatch');
+        headers.delete('content-length');
+        return new Response(JSON.stringify({ ...login,
+          authorize_url: new URL(authorize.pathname + authorize.search, remote.identity).href }),
+        { status: response.status, headers });
+      }
+      return response;
+    }) satisfies typeof fetch;
+  }, { remote: REMOTE_PROFILE, api: input.apiOrigin, identity: input.identityOrigin });
+}
+
 /** Uses a caller-owned normal backend. This probe supplies no HTTP responses or database rows. */
 export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
-  const env = { ...process.env, DEMO_E2E: '1', CUSTOMER_AGENT_DESKTOP_API_ORIGIN: input.apiOrigin,
-    CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: input.identityOrigin, CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE: 'faq-v2',
-    CUSTOMER_AGENT_DESKTOP_SOP_QUERY: 'menokin-sop-unified-v12', CUSTOMER_AGENT_DESKTOP_SOP_CONTRACT_SET: SOP_RESOURCE_CONTRACT };
+  const env = { ...process.env, DEMO_E2E: '1',
+    CUSTOMER_AGENT_DESKTOP_API_ORIGIN: input.productRemote ? REMOTE_PROFILE.api : input.apiOrigin,
+    CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: input.productRemote ? REMOTE_PROFILE.identity : input.identityOrigin,
+    CUSTOMER_AGENT_DESKTOP_SOP_QUERY: 'menokin-sop-unified-v12', CUSTOMER_AGENT_DESKTOP_SOP_CONTRACT_SET: SOP_RESOURCE_CONTRACT,
+    ...(input.productRemote ? {} : { CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE: 'faq-v2' }) };
+  if (input.productRemote) delete env.CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE;
   const profile = developmentProductProfile(env);
-  expect(profile).toMatchObject({ mode: 'synthetic-local', sopContractSet: SOP_RESOURCE_CONTRACT });
+  expect(profile).toMatchObject({ mode: input.productRemote ? 'product-remote' : 'synthetic-local', sopContractSet: SOP_RESOURCE_CONTRACT });
   mkdirSync(input.evidenceDirectory, { recursive: true });
   const directory = mkdtempSync(path.join(input.evidenceDirectory, 'v12-user-data-'));
   writeFileSync(path.join(directory, 'synthetic-stack.json'), JSON.stringify(profile));
@@ -114,6 +150,7 @@ export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
       packaged: nativeApp.isPackaged, userData: nativeApp.getPath('userData'), appPath: nativeApp.getAppPath(),
     }));
     expect(runtime.packaged).toBe(packaged);
+    if (input.productRemote) await directRemoteTransportToFixture(app, input);
     expect(realpathSync(runtime.userData)).toBe(realpathSync(directory));
     writeFileSync(path.join(input.evidenceDirectory, 'launch.json'), JSON.stringify({ executablePath, ...runtime,
       environmentOriginsDifferFromProfile: packaged, profile }, null, 2));
@@ -175,7 +212,7 @@ export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
       await expect(shop).toBeEnabled();
       await shop.selectOption(input.shopId);
       for (const [label, ids] of [['商品', input.selection.productIds], ['场景', input.selection.scenarioIds]] as const) {
-        await query.locator('summary').filter({ hasText: label }).click();
+        await query.locator('summary').filter({ hasText: new RegExp(`^SOP ${label}`) }).click();
         for (const id of ids) {
           const option = query.getByTitle(id, { exact: true }).getByRole('checkbox');
           await option.check();

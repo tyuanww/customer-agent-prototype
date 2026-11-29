@@ -70,25 +70,52 @@ test('the CLI reports health before deployment and rejects an unmet release targ
     [`${API_ORIGIN}/v1/intake/sources`, probes.unauthSources],
     [`${API_ORIGIN}/v1/events/usage`, probes.unauthUsage],
   ];
-  writeFileSync(path.join(bin, 'curl'), [
-    '#!/bin/sh',
-    'for url do :; done',
-    'case "$url" in',
-    ...responses.map(([url, probe]) => `'${url}') printf '%s\\n%s' '${JSON.stringify(probe.json) ?? ''}' '${probe.status}' ;;`),
-    '*) exit 2 ;;',
-    'esac',
-  ].join('\n'), { mode: 0o700 });
-  const run = (...args) => promisify(execFile)(process.execPath, [
-    SMOKE_SCRIPT, '--api-origin', API_ORIGIN, '--identity-origin', IDENTITY_ORIGIN, ...args,
-  ], { encoding: 'utf8', env: { PATH: bin } });
+  const run = (readyHeaders, ...args) => {
+    writeFileSync(path.join(bin, 'curl'), [
+      '#!/bin/sh',
+      'mode=0',
+      'for url do case "$url" in *"%{header_json}"*) mode=1 ;; esac; done',
+      'case "$url" in',
+      ...responses.map(([url, probe]) => `'${url}')\n  printf '%s\\n' '${JSON.stringify(probe.json) ?? ''}'\n  if [ "$mode" = 1 ]; then printf '\\036%s\\n' '${JSON.stringify(readyHeaders, null, 2)}'; fi\n  printf '%s' '${probe.status}' ;;`),
+      '*) exit 2 ;;',
+      'esac',
+    ].join('\n'), { mode: 0o700 });
+    return promisify(execFile)(process.execPath, [
+      SMOKE_SCRIPT, '--api-origin', API_ORIGIN, '--identity-origin', IDENTITY_ORIGIN, ...args,
+    ],   { encoding: 'utf8', env: { PATH: bin } });
+  };
+  const compatibleHeaders = { 'x-customer-agent-query-mode': ['intake-compat'] };
 
-  const health = JSON.parse((await run()).stdout);
+  const health = JSON.parse((await run({})).stdout);
   assert.equal(health.ok, true);
   assert.equal(health.version, '0.3.42');
   assert.equal(health.expectedVersion, null);
   assert.equal(Object.hasOwn(health.checks, 'apiVersionMatches'), false);
+  assert.equal(Object.hasOwn(health.checks, 'apiQueryModeMatches'), false);
 
-  await assert.rejects(run('--expected-version', '0.3.43'), error => {
+  const compatible = JSON.parse((await run(compatibleHeaders, '--expected-query-mode', 'intake-compat')).stdout);
+  assert.equal(compatible.ok, true);
+  assert.equal(compatible.queryMode, 'intake-compat');
+  await assert.rejects(run(compatibleHeaders, '--expected-query-mode', 'unified'), error => {
+    assert.equal(error.code, 1);
+    const report = JSON.parse(error.stdout);
+    assert.equal(report.checks.apiReady, true);
+    assert.equal(report.checks.apiQueryModeMatches, false);
+    return true;
+  });
+
+  for (const modes of [undefined, ['unrecognized'], ['intake-compat', 'unified']]) {
+    await assert.rejects(run({ 'x-customer-agent-query-mode': modes }, '--expected-query-mode', 'intake-compat'), error => {
+      assert.equal(error.code, 1);
+      const report = JSON.parse(error.stdout);
+      assert.equal(report.checks.apiReady, true);
+      assert.equal(report.checks.apiQueryModeMatches, false);
+      assert.equal(report.queryMode, null);
+      return true;
+    });
+  }
+
+  await assert.rejects(run({}, '--expected-version', '0.3.43'), error => {
     assert.equal(error.code, 1);
     const release = JSON.parse(error.stdout);
     assert.equal(release.expectedVersion, '0.3.43');
@@ -97,6 +124,13 @@ test('the CLI reports health before deployment and rejects an unmet release targ
     assert.deepEqual(Object.keys(release.checks).filter(key => !release.checks[key]), ['apiVersionMatches']);
     return true;
   });
+});
+
+test('fails when the required query mode header is absent', () => {
+  const report = validateObservation(observation(), undefined, 'intake-compat');
+  assert.equal(report.ok, false);
+  assert.equal(report.queryMode, null);
+  assert.equal(report.checks.apiQueryModeMatches, false);
 });
 
 test('fails when readiness omits a dependency or reports a degraded check', () => {
@@ -206,6 +240,7 @@ test('parses only distinct public HTTPS origins and semantic versions', () => {
     '--identity-origin', API_ORIGIN,
   ]).ok, false);
   assert.equal(parseOptions(['--expected-version', 'latest']).ok, false);
+  assert.equal(parseOptions(['--expected-query-mode', 'legacy']).ok, false);
   assert.equal(parseOptions(['--expected-version', '']).ok, false);
   assert.equal(parseOptions(['--', '--help']).help, true);
 });

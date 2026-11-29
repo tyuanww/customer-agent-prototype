@@ -55,6 +55,20 @@ it('represents a legacy SOP source and refuses the FAQ preset for it', async () 
   expect(f.requests.some(r=>r.path==='/v1/intake/grants/preview')).toBe(false);
  } finally { main.dispose(); }
 });
+it('keeps the source and grant history available when the issuer cannot use a grantable action', async () => {
+  const fixture = intakePermissionsData(['query'], { businessActions: [] });
+  const main = new ContentIntakePermissions(fixture.session);
+  try {
+    const view = await main.command({ action: 'refresh' });
+    expect(view.sources).toHaveLength(1);
+    expect(view.source).not.toBeNull();
+    expect(view.actions).toEqual([]);
+    await expect(main.command(fixture.command(view.people[0]!.selection))).rejects.toMatchObject({ code: 'STALE' });
+    expect(fixture.requests.some(request => request.path === '/v1/intake/grants/preview')).toBe(false);
+  } finally {
+    main.dispose();
+  }
+});
 it('rejects the FAQ preset locally when either action is unavailable', async () => {
  const f=intakePermissionsData(['import']),main=new ContentIntakePermissions(f.session);
  try {

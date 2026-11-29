@@ -66,7 +66,7 @@ const SOP_REPAIR_SUFFIX = [
   '0084_sop_unified_storage',
   '0085_sop_unified_lifecycle',
   '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle',
-  '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch',
+  '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy',
 ] as const;
 
 interface CountRow extends QueryResultRow { count: number }
@@ -227,7 +227,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         '0084_sop_unified_storage',
         '0085_sop_unified_lifecycle',
         '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle',
-        '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch',
+        '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy',
       ]);
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
     } finally { await client.end(); }
@@ -804,7 +804,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       expect(report).toMatchObject({
         status: 'PASS',
         migrationCount: generatedMigrationCatalogue.migrations.length,
-        inventory: { tables: 137, views: 7, functions: 382 },
+        inventory: { tables: 137, views: 7, functions: 383 },
         capabilityRoles: { total: 17, safe: 17, memberships: 0 },
         phase1PolicyHardOff: true,
         compatibility: {
@@ -886,7 +886,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
     }
   }, 180_000);
 
-  it('applies only the batched SOP stop trigger after verifying the exact 90-migration prefix', async () => {
+  it('validates the exact 90-migration prefix before applying its successors', async () => {
     const client = await harness.connect(harness.createDatabase('sop_entry_stop_batch_upgrade').config);
     try {
       await applyMigrationPrefix(client, 90);
@@ -902,9 +902,9 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         DISABLE TRIGGER import_batches_restore_snapshots`);
 
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(migration => migration.id)).toEqual(['0091_sop_entry_stop_batch']);
+      expect(upgraded.applied.map(migration => migration.id)).toEqual(['0091_sop_entry_stop_batch', '0092_production_admin_query_policy']);
       expect(await verifyDatabaseMigrations(client)).toMatchObject({
-        status: 'PASS', migrationCount: 91, triggerFingerprint: {
+        status: 'PASS', migrationCount: 92, triggerFingerprint: {
           difference: 'import_batches_tgenabled',
           disabledTriggers: ['backend_review_sync_wait_on_batch_failed', 'import_batches_restore_snapshots'],
         },
@@ -931,7 +931,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       });
 
       const sop = await applyDatabaseMigrations(client);
-      expect(sop.applied.map(({ id }) => id)).toEqual(['0083_sop_pipeline_projection', '0084_sop_unified_storage', '0085_sop_unified_lifecycle', '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle', '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch']);
+      expect(sop.applied.map(({ id }) => id)).toEqual(['0083_sop_pipeline_projection', '0084_sop_unified_storage', '0085_sop_unified_lifecycle', '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle', '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy']);
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
 
       const privileges = await client.query<{

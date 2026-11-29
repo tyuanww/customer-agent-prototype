@@ -38,6 +38,7 @@ export function accessBlock(
     return { need, ask: '管理员', detail: '请重新登录后再查看职务。' };
   }
   if (job.status === 'unresolved') {
+    if (job.reason === 'unavailable') return { need, detail: job.label };
     return { need, ask: '管理员', detail: '你的职务还没有登记，请联系管理员。' };
   }
   if (job.permission === 'expired') return { need, ask: '管理员', detail: '登录状态需要确认，请重新登录。' };

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { SOURCE_CONFIRMATION_HEADER, SOURCE_DECLARATION_V1 } from '@customer-agent/content-intake';
 import { validateContractSchema } from './contract-view.js';
 import { qualityReceipt } from './quality-access.js';
 import { QUALITY_LIMITS } from './quality.js';
@@ -50,9 +51,10 @@ export const contentIntakeManagementRoutes: FastifyPluginAsync<{
   approval?: ApprovalAdapter;
   principalLabels?: IntakePrincipalLabels;
   terminalPool?: IntakePool;
+  requireSourceDeclaration?: boolean;
   seatService?: SeatService;
   report?: (diagnosticId: string, error: unknown) => void;
-}> = async (app, { auth, pool, store, approval, principalLabels, terminalPool, seatService, report }) => {
+}> = async (app, { auth, pool, store, approval, principalLabels, terminalPool, requireSourceDeclaration, seatService, report }) => {
   const actor = intakeHttpBoundary(app, auth, report, (who, request) => {
     const route = request.routeOptions.url ?? '', resource = params(request), policy = policyForRoute(request.method, route, 'product');
     return service.negotiate(who, { ...(resource.sourceId ? { sourceId: resource.sourceId } : {}),
@@ -62,7 +64,7 @@ export const contentIntakeManagementRoutes: FastifyPluginAsync<{
       ...(resource.jobId ? { jobId: resource.jobId } : {}), ...(policy.kind === 'requires' ? { action: policy.anyOf[0] } : {}) });
   });
   const service = createContentIntakeService(pool, store, report, approval,
-    { requireProductSession: true, ...(principalLabels ? { principalLabels } : {}), ...(terminalPool ? { terminalPool } : {}) });
+    { requireProductSession: true, ...(requireSourceDeclaration ? { requireSourceDeclaration } : {}), ...(principalLabels ? { principalLabels } : {}), ...(terminalPool ? { terminalPool } : {}) });
   app.get('/v1/intake/policy', { exposeHeadRoute: false }, async (request, reply) => {
     if (!noQuery(request)) return intakeFailure(reply, 'VALIDATION', 'FILE_INVALID');
     return sendIntake(reply, await service.policy(actor(request)), 'IntakePolicy');
@@ -145,12 +147,21 @@ export const contentIntakeManagementRoutes: FastifyPluginAsync<{
     if (!noQuery(request)) return intakeFailure(reply, 'VALIDATION', 'FILE_INVALID');
     return sendIntake(reply, await service.candidate(actor(request), params(request).candidateId!, version(request)), 'IntakeCandidate');
   });
-  app.get('/v1/intake/candidates/:candidateId/versions/:version/material', { exposeHeadRoute: false }, async (request, reply) =>
-    sendIntake(reply, await service.material(actor(request), params(request).candidateId!, version(request), materialPageQuery(request)), 'IntakeCandidatePage'));
+  app.get('/v1/intake/candidates/:candidateId/versions/:version/material', { exposeHeadRoute: false }, async (request, reply) => {
+    const result = await service.material(actor(request), params(request).candidateId!, version(request), materialPageQuery(request));
+    if (!result.ok) return intakeFailure(reply, result.code, result.reason, result.diagnosticId);
+    const { page, confirmation } = result.value;
+    if (confirmation) reply.header(SOURCE_CONFIRMATION_HEADER, `${confirmation.version}:${confirmation.acquisition}`);
+    return sendIntake(reply, { ok: true, value: page }, 'IntakeCandidatePage');
+  });
   app.get('/v1/intake/candidates/:candidateId/versions/:version/sop/media/:mediaObjectId', { exposeHeadRoute: false }, async (request, reply) =>
     sendIntake(reply, await service.candidateMedia(actor(request), params(request).candidateId!, version(request), params(request).mediaObjectId!, request.query), 'IntakeSopCandidateMediaPayload'));
+  app.post('/v1/intake/candidates/:candidateId/versions/:version/source-confirmation', { bodyLimit: 65_536 }, async (request, reply) => {
+    if (!candidateCommand(request)) return intakeFailure(reply, 'VALIDATION', 'FILE_INVALID');
+    const declared = request.headers[SOURCE_CONFIRMATION_HEADER] === SOURCE_DECLARATION_V1;
+    return sendIntake(reply, await service.confirmSource(actor(request), request.body, declared), 'IntakeCandidate');
+  });
   for (const [path, method, schema, status] of [
-    ['source-confirmation', 'confirmSource', 'IntakeCandidate', 200],
     ['review', 'requestReview', 'IntakeReview', 202],
     ['review/refresh', 'refreshReview', 'IntakeReview', 202],
     ['publish', 'publish', 'IntakeReceipt', 202],

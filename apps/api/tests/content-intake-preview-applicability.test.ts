@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { mediaObjectId, previewApplies, previewFromBytes } from '../src/content-intake/linked-preview.js';
-import { sourceUsesSopWorkbook } from '../src/content-intake/sop-source.js';
+import { sourceUsesSopWorkbook } from '@customer-agent/content-intake';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jN5EAAAAASUVORK5CYII=', 'base64');
 

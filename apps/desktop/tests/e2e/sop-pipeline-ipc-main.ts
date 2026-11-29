@@ -33,7 +33,7 @@ const projection = projectSopPipeline(session, 1);
 const payload = buildSopClipboardPayload(session, [{
   mediaId: 'med-a',
   mime: 'image/png',
-  bytes: readFileSync('fox-head.png'),
+  bytes: readFileSync('assets/fox-head-master.png'),
 }]);
 
 async function run(): Promise<void> {

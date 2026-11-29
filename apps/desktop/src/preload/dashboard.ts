@@ -241,8 +241,10 @@ function isContentJob(value: unknown): boolean {
   if (job.notice !== noticeFor) return false;
   if (job.status === 'unresolved') {
     return exactKeys(job, ['status', 'reason', 'label', 'rights', 'permission', 'notice', 'actions'])
-      && (job.reason === 'blank' || job.reason === 'unknown' || job.reason === 'duplicate' || job.reason === 'missing')
-      && job.label === '职务未识别'
+      && (job.reason === 'unavailable'
+        ? job.label === '暂时无法读取职务，请稍后重试。' && job.permission === null
+        : (job.reason === 'blank' || job.reason === 'unknown' || job.reason === 'duplicate' || job.reason === 'missing')
+          && job.label === '职务未识别')
       && flags.every((flag) => flag === false)
       && bits.query === false && bits.import === false && bits.publish === false && bits.rollback === false;
   }

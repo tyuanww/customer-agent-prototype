@@ -11,6 +11,7 @@ export type ProductSessionView = {
 };
 
 export const UNRESOLVED_JOB_LABEL = '职务未识别';
+export const JOB_UNAVAILABLE_LABEL = '暂时无法读取职务，请稍后重试。';
 export { FACTS_EXPIRED_MESSAGE, ROSTER_DENIAL_MESSAGE as PERMISSION_DENIAL_MESSAGE, ROSTER_PENDING_MESSAGE } from '@customer-agent/job-roster';
 
 /** Which sentence each state carries is owned by `@customer-agent/job-roster`, so the API
@@ -36,8 +37,8 @@ export type SessionJobView =
   }
   | {
     readonly status: 'unresolved';
-    readonly reason: 'blank' | 'unknown' | 'duplicate' | 'missing';
-    readonly label: typeof UNRESOLVED_JOB_LABEL;
+    readonly reason: 'blank' | 'unknown' | 'duplicate' | 'missing' | 'unavailable';
+    readonly label: typeof UNRESOLVED_JOB_LABEL | typeof JOB_UNAVAILABLE_LABEL;
     readonly rights: BoardRights;
     readonly permission: RosterPermissionState | null;
     readonly notice: string | null;
@@ -62,9 +63,11 @@ export type JobSnapshot = {
   readonly actions?: SessionActions;
 };
 
-export function observeSessionJob(snapshot: JobSnapshot | null): SessionJobView {
+export function observeSessionJob(snapshot: JobSnapshot | null, failure: 'missing' | 'unavailable' = 'missing'): SessionJobView {
   if (snapshot === null) {
-    return { status: 'unresolved', reason: 'missing', label: UNRESOLVED_JOB_LABEL, rights: { ...NO_JOB_RIGHTS }, permission: null, notice: null, actions: { ...NO_SESSION_ACTIONS } };
+    return { status: 'unresolved', reason: failure,
+      label: failure === 'unavailable' ? JOB_UNAVAILABLE_LABEL : UNRESOLVED_JOB_LABEL,
+      rights: { ...NO_JOB_RIGHTS }, permission: null, notice: null, actions: { ...NO_SESSION_ACTIONS } };
   }
   const lookup = resolveJobTitle(snapshot.title, snapshot.directory);
   const permission = snapshot.permissionState ?? null;
@@ -149,10 +152,13 @@ export function isSessionJob(value: unknown): value is SessionJobView {
   if (!isSessionActions(job.actions)) return false;
   if (job.status === 'unresolved') {
     return exactKeys(job, ['status', 'reason', 'label', 'rights', 'permission', 'notice', 'actions'])
-      && (job.reason === 'blank' || job.reason === 'unknown' || job.reason === 'duplicate' || job.reason === 'missing')
-      && job.label === UNRESOLVED_JOB_LABEL
+      && (job.reason === 'unavailable'
+        ? job.label === JOB_UNAVAILABLE_LABEL && job.permission === null
+        : (job.reason === 'blank' || job.reason === 'unknown' || job.reason === 'duplicate' || job.reason === 'missing')
+          && job.label === UNRESOLVED_JOB_LABEL)
       && row.publish === false && row.grant === false && row.uploadSop === false
-      && row.search === false && row.readCatalog === false;
+      && row.search === false && row.readCatalog === false
+      && Object.values(job.actions).every(flag => flag === false);
   }
   if (job.status !== 'resolved' || !exactKeys(job, ['status', 'title', 'role', 'label', 'rights', 'permission', 'notice', 'actions'])) return false;
   if (typeof job.title !== 'string' || job.label !== job.title) return false;

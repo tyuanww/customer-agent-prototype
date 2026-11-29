@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
-import { INTAKE_POLICY, SOP_TEMPLATE_VERSION, parseFamilyReference, type ParseResult } from '@customer-agent/content-intake';
+import { INTAKE_POLICY, SOP_TEMPLATE_VERSION, UNDECLARED_UPLOAD_SOURCE_CLAIM, parseFamilyReference, type ParseResult } from '@customer-agent/content-intake';
 import { canonicalJson, type CanonicalJsonValue } from '../idempotency.js';
 import { IntakeRejection } from './transaction.js';
 import { sourceInputFormat } from './input-format.js';
@@ -129,7 +129,7 @@ export function materialFromParse(input: {
   if (disables + input.recentDisables >= 2) critical = true;
   const material = parseContractSchema('IntakeMaterial', {
     canonicalEncodingVersion: 'candidate-p1.1', scope: source.scope, sourceVersion: source.version,
-    sourceClaim: { versionKind: 'unknown', versionValue: null, acquisition: 'controlled-synthetic-export', fileSha256: input.object.sha256 },
+    sourceClaim: { ...UNDECLARED_UPLOAD_SOURCE_CLAIM, fileSha256: input.object.sha256 },
     templateVersion: source.templateVersion, ruleVersion: source.ruleVersion, mappingVersion: source.mappingVersion,
     selectedSheets: format.selectedSheets, object: input.object,
     entries: [...entries.values()].sort((a, b) => a.businessEntryId < b.businessEntryId ? -1 : a.businessEntryId > b.businessEntryId ? 1 : 0),

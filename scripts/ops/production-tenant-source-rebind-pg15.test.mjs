@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
+import { releaseDeadline } from '../../apps/api/dist/content-intake/usage.js';
 import { applyDatabaseMigrations } from '../../packages/database/dist/index.js';
 import { Pg15Harness } from '../../packages/database/dist/testkit/index.js';
 import {
@@ -39,6 +40,7 @@ afterEach(async () => {
 async function seedLegacyRelease({
   approvedBy = 'synthetic-owner',
   publishedBy = 'usr_synthetic_owner',
+  includeItem = true,
 } = {}) {
   const approvedBySql = client.escapeLiteral(approvedBy);
   const publishedBySql = client.escapeLiteral(publishedBy);
@@ -105,7 +107,7 @@ async function seedLegacyRelease({
       secondary_reviewer_role, secondary_review_evd, placeholder_keys,
       questions_json, search_document, search_fallback_text,
       owner_acceptance_record_sha256
-    ) VALUES (
+    ) SELECT
       'rel_legacy', 'script_rebind', 1, repeat('a', 64), 'synthetic answer', 'Synthetic title',
       'aftersale', 'SRC-STACK-AFTERSALE', 'srcv_stack_aftersale', 'ROLE-CONTENT-LEAD',
       clock_timestamp() + interval '1 year', clock_timestamp() - interval '1 day', NULL,
@@ -137,7 +139,7 @@ async function seedLegacyRelease({
         'intent_id', 'intent_rebind'
       )),
       to_tsvector('simple', 'synthetic'), 'synthetic', NULL
-    );
+    WHERE ${includeItem ? 'true' : 'false'};
     INSERT INTO content_intake.release_catalogs(release_id, format_version)
     VALUES ('rel_legacy', 'intake-v2.1');
     INSERT INTO public.announcements(announcement_id, release_id, title, summary)
@@ -152,6 +154,7 @@ async function seedLegacyRelease({
 async function databaseState() {
   return (await client.query(`
     SELECT
+      (SELECT current_release_id FROM public.content_current WHERE id = 1) AS current_release_id,
       (SELECT count(*)::int FROM public.authoritative_source_versions) AS sources,
       (SELECT count(*)::int FROM public.content_releases) AS releases,
       (SELECT count(*)::int FROM public.release_items) AS items,
@@ -160,6 +163,106 @@ async function databaseState() {
       (SELECT count(*)::int FROM content_intake.release_lineage) AS lineage,
       (SELECT count(*)::int FROM content_intake.release_rollback_lineage) AS rollback_lineage
   `)).rows[0];
+}
+
+async function seedIntakeSource(domain = 'aftersale') {
+  await client.query('BEGIN');
+  await client.query(`
+    INSERT INTO content_intake.scopes(scope_id, tenant_id, app_id, brand_id, shop_id, domain)
+    VALUES ('scope-rebind', 'tenant-menokin', 'app-rebind', 'brand-rebind', 'shop-rebind', $1)
+  `, [domain]);
+  await client.query(`
+    INSERT INTO content_intake.sources(source_id, scope_id, current_mapping_version, mode)
+    VALUES ('source-rebind', 'scope-rebind', 1, 'v2-preview');
+    INSERT INTO content_intake.source_mappings(
+      source_id, version, template_version, rule_version, mapping_version, structure_digest
+    ) VALUES ('source-rebind', 1, 'faq-p1.1', 'intake-p1.1', 'mapping-p1.1', repeat('d', 64));
+    INSERT INTO content_intake.store_sets(tenant_id, app_id, version, approved_at, provenance)
+    VALUES ('tenant-menokin', 'app-rebind', 1, clock_timestamp(), 'synthetic-test');
+    INSERT INTO content_intake.store_set_members(
+      tenant_id, app_id, version, scope_id, source_id, content_valid_until
+    ) VALUES ('tenant-menokin', 'app-rebind', 1, 'scope-rebind', 'source-rebind', 'infinity');
+    INSERT INTO content_intake.store_set_current(tenant_id, app_id, version)
+    VALUES ('tenant-menokin', 'app-rebind', 1);
+    COMMIT;
+  `);
+}
+
+async function seedPublishedIntakeEntry() {
+  const sourceId = 'source-rebind';
+  const objectId = `obj_${'e'.repeat(64)}`;
+  const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const sha256 = 'e'.repeat(64);
+  const material = {
+    canonicalEncodingVersion: 'candidate-p1.1',
+    scope: {
+      tenantId: 'tenant-menokin', appId: 'app-rebind', brandId: 'brand-rebind',
+      shopId: 'shop-rebind', domain: 'product', sourceId,
+    },
+    object: { objectId, sourceId, mime, sha256, bytes: 10 },
+    sourceClaim: {
+      fileSha256: sha256, versionKind: 'integer', versionValue: '1', acquisition: 'controlled-synthetic-export',
+    },
+    contributors: ['principal-rebind'],
+    baseReleaseId: 'rel_legacy',
+    risk: { level: 'routine', explicitDisableCount: 0 },
+    sourceVersion: 1,
+    templateVersion: 'faq-p1.1',
+    ruleVersion: 'intake-p1.1',
+    mappingVersion: 'mapping-p1.1',
+    selectedSheets: ['来源', 'FAQ', '相似问法'],
+    entries: [{
+      businessEntryId: 'native-rebind', scriptVersion: 1, operation: 'upsert', title: 'Synthetic intake',
+      answerText: 'Synthetic intake answer', effectiveFrom: '2026-01-01T00:00:00Z', effectiveTo: null,
+      questions: [], productRefs: [], scenarioRefs: [], applicabilityNote: '',
+      familySourceId: null, familyBusinessEntryId: null, brandNonOverridable: false,
+      category: 'product', internalNote: '', riskNote: '', attachmentNote: '',
+    }],
+  };
+  await client.query(`
+    BEGIN;
+    INSERT INTO backend_identity.subject_bindings(
+      binding_id, provider, tenant, subject, user_id, subject_hash, enabled, role
+    ) VALUES ('binding-rebind', 'synthetic', 'tenant-menokin', 'rebind', 'user-rebind', repeat('b', 64), true, 'owner');
+    INSERT INTO content_intake.principals(
+      principal_id, user_id, tenant_id, app_id, identity_scope, person_key, current_facts_version
+    ) VALUES ('principal-rebind', 'user-rebind', 'tenant-menokin', 'app-rebind', 'synthetic', 'rebind', 1);
+    INSERT INTO content_intake.principal_facts(
+      principal_id, facts_version, department_ids, job_id, enabled, checked_at, valid_until, facts_digest
+    ) VALUES ('principal-rebind', 1, ARRAY['dept-rebind'], 'job-rebind', true,
+      clock_timestamp() - interval '1 minute', clock_timestamp() + interval '1 hour', repeat('e', 64));
+  `);
+  await client.query(`
+    INSERT INTO content_intake.objects(
+      object_id, source_id, actor_id, tenant_id, app_id, object_key, sha256, bytes, mime, purpose, received_at
+    ) VALUES ($1,$2,'principal-rebind','tenant-menokin','app-rebind','intake/rebind-fixture',$3,10,$4,'input',clock_timestamp())
+  `, [objectId, sourceId, sha256, mime]);
+  await client.query(`
+    INSERT INTO content_intake.candidate_versions(
+      candidate_id, version, source_id, scope_id, source_version, object_id, file_sha256, actor_id,
+      base_release_id, canonical_encoding, canonical_material, material, risk, explicit_disable_count,
+      created_at, updated_at, publication_policy
+    ) VALUES ('candidate-rebind',1,$1,'scope-rebind',1,$2,$3,'principal-rebind','rel_legacy','candidate-p1.1',
+      $4::text,$4::text::jsonb,'routine',0,clock_timestamp(),clock_timestamp(),'direct-v1')
+  `, [sourceId, objectId, sha256, JSON.stringify(material)]);
+  await client.query(`
+    INSERT INTO content_intake.source_confirmations(
+      candidate_id, candidate_version, candidate_digest, source_id, evidence_version,
+      version_kind, version_value, acquisition, confirmed_by, confirmed_at, object_sha256
+    )
+    SELECT candidate_id, version, digest, source_id, 1, 'integer', '1', 'controlled-synthetic-export',
+      actor_id, clock_timestamp(), file_sha256
+    FROM content_intake.candidate_versions WHERE candidate_id = 'candidate-rebind';
+    UPDATE content_intake.candidate_versions SET source_evidence_version = 1, state = 'ready'
+    WHERE candidate_id = 'candidate-rebind';
+    UPDATE content_intake.candidate_versions SET state = 'publishing' WHERE candidate_id = 'candidate-rebind';
+    UPDATE content_intake.candidate_versions SET state = 'published' WHERE candidate_id = 'candidate-rebind';
+    INSERT INTO content_intake.release_lineage(
+      release_id, source_id, business_entry_id, script_version,
+      candidate_id, candidate_version, content_valid_until, publication_policy
+    ) VALUES ('rel_legacy','source-rebind','native-rebind',1,'candidate-rebind',1,'infinity','direct-v1');
+    COMMIT;
+  `);
 }
 
 async function promoteLegacyReleaseAsCurrentChild() {
@@ -302,6 +405,80 @@ test('rejects sources without the registered synthetic owner approval', {
     }),
     { code: 'SOURCE_SET_INVALID' },
   );
+});
+
+test('rejects rebinding an intake-visible legacy item with no readable lineage', {
+  skip: !enabled,
+}, async () => {
+  await seedLegacyRelease();
+  await seedIntakeSource();
+  const before = await databaseState();
+  const options = { releaseId: 'rel_legacy', tenant: 'tenant-menokin', backupId: 'synthetic-backup' };
+
+  await assert.rejects(applyTenantSourceRebind(client, options), { code: 'RELEASE_LINEAGE_INCOMPLETE' });
+  assert.deepEqual(await databaseState(), before);
+  await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  try {
+    await assert.rejects(inspectTenantSourceRebind(client, options), { code: 'RELEASE_LINEAGE_INCOMPLETE' });
+  } finally {
+    await client.query('ROLLBACK');
+  }
+});
+
+test('rejects an already rebound current release with an unproven intake overlap', {
+  skip: !enabled,
+}, async () => {
+  await seedLegacyRelease();
+  const options = { releaseId: 'rel_legacy', tenant: 'tenant-menokin', backupId: 'synthetic-backup' };
+  const rebound = await applyTenantSourceRebind(client, options);
+  await seedIntakeSource();
+  const before = await databaseState();
+  assert.equal(before.current_release_id, rebound.releaseId);
+  await assert.rejects(applyTenantSourceRebind(client, options), { code: 'RELEASE_LINEAGE_INCOMPLETE' });
+  assert.deepEqual(await databaseState(), before);
+});
+
+test('preserves usable native intake lineage beside a legacy-only domain', {
+  skip: !enabled,
+}, async () => {
+  await seedLegacyRelease();
+  await seedIntakeSource('product');
+  await seedPublishedIntakeEntry();
+  const options = { releaseId: 'rel_legacy', tenant: 'tenant-menokin', backupId: 'synthetic-backup' };
+  const rebound = await applyTenantSourceRebind(client, options);
+  assert.equal(rebound.itemCount, 1);
+  assert.equal(rebound.lineageCount, 1);
+  assert.equal(await releaseDeadline(client, rebound.releaseId, options.tenant), Infinity);
+  const lineage = await client.query(`
+    SELECT lineage.source_id, lineage.business_entry_id, lineage.script_version::int,
+      entry->>'answerText' AS answer
+    FROM content_intake.release_lineage lineage
+    JOIN content_intake.candidate_versions candidate
+      ON (candidate.candidate_id, candidate.version) = (lineage.candidate_id, lineage.candidate_version)
+    CROSS JOIN LATERAL jsonb_array_elements(candidate.material->'entries') entry
+    WHERE lineage.release_id = $1 AND entry->>'businessEntryId' = lineage.business_entry_id
+  `, [rebound.releaseId]);
+  assert.deepEqual(lineage.rows, [{
+    source_id: 'source-rebind', business_entry_id: 'native-rebind', script_version: 1,
+    answer: 'Synthetic intake answer',
+  }]);
+  const retry = await applyTenantSourceRebind(client, options);
+  assert.equal(retry.status, 'already-ready');
+  assert.equal(retry.plan.releaseId, rebound.releaseId);
+});
+
+test('rebinds a current release with no expected wording as an empty release', {
+  skip: !enabled,
+}, async () => {
+  await seedLegacyRelease({ includeItem: false });
+  await seedIntakeSource();
+  const options = { releaseId: 'rel_legacy', tenant: 'tenant-menokin', backupId: 'synthetic-backup' };
+  const rebound = await applyTenantSourceRebind(client, options);
+  assert.equal(rebound.status, 'rebound');
+  assert.equal(rebound.itemCount, 0);
+  assert.equal(rebound.lineageCount, 0);
+  assert.equal((await databaseState()).current_release_id, rebound.releaseId);
+  assert.equal(await releaseDeadline(client, rebound.releaseId, options.tenant), Infinity);
 });
 
 test('rejects a current release without the synthetic pilot publisher', {

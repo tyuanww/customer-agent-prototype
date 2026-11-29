@@ -1,6 +1,6 @@
 import type { AnimationEventHandler } from 'react';
 import type { FoxExpression } from '@shared/fox-presence';
-import foxHeadUrl from '../../../fox-head.png';
+import foxHeadUrl from '../../../assets/fox-head-master.png';
 
 export const FOX_SLEEP_POSE_SCALE_X = 1.06;
 export const FOX_SLEEP_POSE_SCALE_Y = 0.82;

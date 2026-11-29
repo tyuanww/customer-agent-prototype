@@ -55,7 +55,7 @@ pnpm test:backup:integration
 
 ## 桌面正常后端联合验证
 
-桌面 `menokin-sop-unified-v12` 仅在显式 loopback `faq-v2` 合成 profile 中启用，配置必须携带当前受锁合同的精确 `sopContractSet`。Main 从 Query 既有完整选择取得普通资格，保留商品及场景条件，分别绑定查询 Q、首开证明、continuation 和历史发布。renderer 只接收展示投影及短期动作句柄。
+桌面 `menokin-sop-unified-v12` 支持显式 loopback `faq-v2` 合成 profile 和受管 `product-remote` profile。配置必须携带当前受锁合同的精确 `sopContractSet`。Main 从 Query 既有完整选择取得普通资格，保留商品及场景条件，分别绑定查询 Q、首开证明、continuation 和历史发布。renderer 只接收展示投影及短期动作句柄。
 
 以下入口创建自有临时 PG15、对象存储、正常 API 和合成身份服务，经正常六表上传、解析、来源确认、质量与发布后驱动实际 Electron 窗口。执行前需要本机已有 PG15、Node 24 和项目锁定的 pnpm。
 
@@ -67,10 +67,37 @@ CUSTOMER_AGENT_SOP_V12_NORMAL=1 CUSTOMER_AGENT_SOP_V12_EVIDENCE="$sop_evidence_d
 printf '%s\n' "$sop_evidence_dir"
 ```
 
-当前十四项覆盖完整选择与三个媒体 owner、原生剪贴板、query/open 提交后丢响应的原请求重试、在线及离线窗口销毁、多话术与完整图推进、必需图片延迟、自然过期重登、明确登出、撤权换链、迟到查询、可选图片迟到、发布停用回退及正常 C blocked。blocked 用例验证旧内容清空、零图片、无第二次成功首开及无新增原生复制。日志、每项 opening 与后台诊断写入指定证据目录。测试只读取本次写入的合成剪贴板内容，自有服务及临时库由 fixture 回收。
+现有用例覆盖完整选择与三个媒体 owner、原生剪贴板、query/open 提交后丢响应的原请求重试、在线及离线窗口销毁、多话术与完整图推进、必需图片延迟、自然过期重登、明确登出、撤权换链、迟到查询、可选图片迟到、发布停用回退及正常 C blocked。blocked 用例验证旧内容清空、零图片、无第二次成功首开及无新增原生复制。日志、每项 opening 与后台诊断写入指定证据目录。测试只读取本次写入的合成剪贴板内容，自有服务及临时库由 fixture 回收。
 
 GIF 在 Main 控制的隐藏 sandbox 文档中解码，该文档没有 preload 或 Node 权限，仅允许 data 图片，并在取消、完成或五秒截止时销毁。两个媒体工作者按 active、节点及工作身份丢弃迟到结果。可选图片允许明确失败，必需图片未就绪时阻止推进。明确资源停用终结旧 handle，普通新发布保留原历史 pin。
 
 `tests/e2e/sop-unified.spec.ts` 的合成 HTTP double 和组件、纯状态单元分别保留独立证据。上述正常后端用例证明合成运行链，完整 Gate B、最终 packaged 构建、真实设备和真实业务验收继续按各自矩阵记录。
 
-PG-free 的 `sop-unified.spec.ts` 由共享验证映射接入 Linux Electron 和 Windows 原生进程回收 lane，包含实际 GIF 解码、原生复制及窗口销毁。Windows 打包完成后再运行其 Electron 用例。正常 PG/HTTP 十四项通过上述显式入口执行，证据按用例及环境分别记录。
+PG-free 的 `sop-unified.spec.ts` 由共享验证映射接入 Linux Electron 和 Windows 原生进程回收 lane，包含实际 GIF 解码、原生复制及窗口销毁。Windows 打包完成后再运行其 Electron 用例。正常 PG/HTTP 用例通过上述显式入口执行，证据按用例及环境分别记录。
+
+
+## 受管正式配置和资料验收
+
+在受管 `product-remote` 配置中，保留原 API 与身份服务的两个 HTTPS 来源。完成正式来源、流程和坐席验收后，可为已批准的设备在其 `synthetic-stack.json` 添加下列字段。切回默认时删除这两个字段并重启。内容回退继续走服务端既有流程。
+
+```json
+{
+  "sopQuery": "menokin-sop-unified-v12",
+  "sopContractSet": "cs-ai-c11-openapi-1.30.1-schema-1.35-5fb5c1285056"
+}
+```
+
+正式配置只挂「手动找流程」。自动候选 W5 继续使用独立合成配置。受管字段只控制桌面入口，服务端继续按店铺、完整选项、来源、岗位、业务授权、当前发布和查询事实检查每笔 SOP。接口的成功响应必须返回请求使用的合同集。材料不满足条件时沿原拒绝路径，历史流程仍按已有续办资格处理。
+
+### 来源与资料前置
+
+1. 在获准的只读环境用精确合同调用 `GET /v1/intake/authorization` 和 `GET /v1/intake/sources`，分页核对主管和普通坐席的授权。记录 SOP 来源处于 `v2-preview`、发布者实际具备办理各阶段所需的授权、普通坐席只可查阅获批店铺和来源。有证据的旧 `legacy / sop-v1` 来源单独保留。
+2. 正式 v12 使用真实 SOP 域的新来源版本。以服务器已有 `sourceGraphFormat` 核对模板、规则、映射版本和结构指纹，登记业务认可的 graph mapping，并核对当前店铺集合、精确来源授权和当前发布基线。需要新增来源或推进集合时，按既有授权和发布流程执行，并回读原有 FAQ 查询与发布给定的范围。历史 `bootstrap-sop-v2.mjs` 的 FAQ 类型替身属于旧合同。
+3. 按 [正式六表结构](reference-intake-pages.md#sop-归一化来源) 整理获批工作簿。目录、严重性顺序、D/E 节点、话术、分支、图片和适用范围均由业务确认。用现有资料 API 精确合同走上传、解析、来源确认、质量检查和确认发布。Windows 工作台的资料审核尚未挂 v12 图候选界面，这段可在获批受控操作入口验收。
+4. 查询使用的业务事实由负责人按现有受控入口登记。业务事实绑定实际发布和原始材料。用授权坐席验证查询、打开流程、推进、复制和撤权，有对照账号时核对拒绝结果。记录正式 release ID、时间、设备和候选版本。
+
+本机可用以下筛选从正常工作簿发布跑到 Electron 远程 profile 的撤权，记录由测试参数指定。测试在 Electron transport 中仅将两个保留域名映射到自有 HTTP fixture，数据库、文件和授权都在独立 PG15 中。正式 HTTPS 入口、正式工作簿、Windows 和 macOS 安装包各按实际设备与业务输入签收。
+
+```sh
+CUSTOMER_AGENT_SOP_V12_NORMAL=1 pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/sop-v12-normal.spec.ts --workers=1 --grep remote-revocation
+```
