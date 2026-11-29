@@ -124,7 +124,7 @@ CUSTOMER_AGENT_STACK_ROOT="${CONTROLLED_COPY_STACK_ROOT:?请先指定隔离副�
 
 实际执行须处于已授权的对应副本或生产范围，再使用相同选择参数去掉 `--dry-run`；现有授权已覆盖时不重复确认。脚本在一个 READ COMMITTED 事务内获取 `backend_review.lock_content()`，重新校验全部前提后提交。并发执行会串行检查。任一插入或后验失败会回滚整批写入。
 
-脚本保留两种明确行为：
+普通 bootstrap 支持两种调用方式。
 
 - 不传 `--sources` 时，保持原 allocation-only 调用形状。`--actions` 默认全部八个动作，`--scopes` 默认当前 tenant/app 的全部范围。仍要求唯一受控主账号，不允许给任意主体初始化。此模式不产生 business 权限。
 - 传 `--sources` 时，只为白名单来源和动作补齐来源级 allocation 与根 business。已有可用的 scope allocation 会复用，不新建更大的 allocation。所有 business grant 的 recipient 和 steward 都是主账号。
@@ -161,6 +161,18 @@ business grant 不允许自签。脚本复用同 tenant/app 已存在的规范 `
 续期保留原记录，为仍在当前策略及门店集合中的已到期查询根新增同范围记录。新期限从执行时起算。已撤销的根、依赖父授权的记录和已有其他有效授权的同范围同来源均拒绝。新增授权要求来源有效期覆盖所求期限。
 
 逐条核对 `plan` 的 `startsAt` 和 `expiresAt`。对拟新增授权，预览显示拟写入时间，执行结果显示数据库保存的时间。相同参数重试仅在已有续期记录仍符合当前策略和门店集合时返回 `keep`，显示该续期记录的实际窗口。已生效的续期记录随策略更新后仍可读回。批次中存在不同截止时间时，顶层 `expiresAt` 为 `null`，以逐条回执为准。执行后用主账号从正式业务入口核对查询来源并完成实机查询。
+
+## 续期已到期的主账号 FAQ 授权
+
+取得按来源、动作和期限批准的续期决定后，使用 `--renew-faq-roots`。显式提供 `--principal`、`--actions`、`--scopes`、`--sources`、`--grant-ids`、`--expires-days` 和 `--reason`。动作限 `import`、`source-confirm`、`review` 和 `publish`。来源限四个 FAQ 域中处于 `v2-preview` 或 `v2-active` 的 Excel 来源。当前登记须使用 `faq-p1.1` 模板和 `intake-p1.1` 规则，SOP 别名标记 `sop-not-imported` 会使预览失败。
+
+先将 `CUSTOMER_AGENT_STACK_ROOT` 指向隔离副本，再加 `--dry-run` 预览。逐一核对每个来源及动作的计划。
+
+- 每个组合提供一条已到期、未撤销的来源级 business 根授权 ID。原始签发者须为规范系统签发主体，接收者和管理者须为主账号。
+- 每个组合提供相符的已到期、未撤销的来源级 allocation 根授权 ID，或复用覆盖此次期限的现有范围级 allocation。原始签发者、接收者和管理者须为主账号。复用的授权显示为 `keep`，带原有 `existingGrantId` 和实际有效期，`coveredSourceId` 指明其覆盖的所选来源。
+- `create` 项的 `previousGrantId` 必须逐条对应批准中的历史 ID。核对 `wouldCreate` 和每条的 `startsAt`、`expiresAt`。预览中的拟写入有效期按预览时间计算。
+
+获得指定环境的写入授权后，使用同一组选择参数并移除 `--dry-run`。脚本保留原记录和历史，按同一范围及动作新增续期记录，并在提交前逐项验证实际授权。计划不完整、授权发生重叠或 allocation 期限不足时，整批停止。对于已生效的续期，使用相同参数重试返回 `keep` 和数据库保存的有效期。再次到期时，新的续期批准须引用最后一条已到期的授权。执行后用主账号在业务入口核对对应来源和动作。
 
 ## 登记私有口令
 

@@ -226,6 +226,190 @@ const renewalCommand = (ids = 'expired-one', sources = 'source-one') => [
   '--renew-query-roots', '--grant-ids', ids, '--reason', 'test approval',
 ];
 
+const faqActions = ['import', 'source-confirm', 'review', 'publish'];
+const faqDomains = ['presale', 'campaign', 'aftersale', 'product'];
+const faqGrantIds = faqDomains.flatMap(domain => faqActions.flatMap(action =>
+  domain === 'product' ? [`faq-${domain}-${action}-business`]
+    : [`faq-${domain}-${action}-business`, `faq-${domain}-${action}-allocation`]));
+const faqRenewalCommand = [
+  '--principal', 'admin', '--renew-faq-roots', '--actions', faqActions.join(','),
+  '--scopes', faqDomains.map(domain => `scope-faq-${domain}`).join(','),
+  '--sources', faqDomains.map(domain => `source-faq-${domain}`).join(','),
+  '--grant-ids', faqGrantIds.join(','), '--expires-days', '1', '--reason', 'FAQ approval',
+];
+
+async function seedFaqRenewal(client, { allocationDays = 3, mappingVersion = 'not-imported' } = {}) {
+  await client.query('BEGIN');
+  try {
+    await client.query(`
+      INSERT INTO content_intake.scopes(scope_id,tenant_id,app_id,brand_id,shop_id,domain)
+        SELECT 'scope-faq-'||domain,'tenant-test','app-test','brand-faq',NULL,domain FROM unnest($1::text[]) domain`,
+    [faqDomains]);
+    await client.query(`
+      INSERT INTO content_intake.sources(source_id,scope_id,current_mapping_version,mode)
+        SELECT 'source-faq-'||domain,'scope-faq-'||domain,1,'v2-preview' FROM unnest($1::text[]) domain
+        UNION ALL SELECT 'source-sop-alias','scope-faq-product',1,'v2-preview'`, [faqDomains]);
+    await client.query(`
+      INSERT INTO content_intake.source_mappings(source_id,version,template_version,rule_version,mapping_version,structure_digest)
+        SELECT source_id,1,'faq-p1.1','intake-p1.1',
+          CASE WHEN source_id='source-sop-alias' THEN 'sop-not-imported' ELSE $1 END,repeat('d',64)
+        FROM content_intake.sources WHERE scope_id LIKE 'scope-faq-%'`, [mappingVersion]);
+    await client.query(`
+      INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,action,
+        starts_at,expires_at,reason,steward_id)
+        SELECT 'faq-'||domain||'-'||action||'-'||kind,kind,
+          CASE kind WHEN 'allocation' THEN 'admin' ELSE $3 END,'admin','tenant-test','app-test','scope-faq-'||domain,
+          CASE WHEN reusable THEN NULL ELSE 'source-faq-'||domain END,action,
+          clock_timestamp()-interval '2 days',
+          clock_timestamp()+(CASE WHEN reusable THEN make_interval(days=>$4) ELSE interval '-1 day' END),
+          'prior FAQ approval','admin'
+        FROM unnest($1::text[]) domain CROSS JOIN unnest($2::text[]) action
+        CROSS JOIN (VALUES ('allocation'),('business')) AS kinds(kind)
+        CROSS JOIN LATERAL (SELECT domain='product' AND kind='allocation' AS reusable) shape`,
+    [faqDomains, faqActions, signer, allocationDays]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  }
+}
+
+test('FAQ renewal adds exact source successors, keeps product allocations and leaves history intact on retry', () => fixture(async client => {
+  await seedFaqRenewal(client);
+  const before = await state(client);
+  const preview = await bootstrapIssuerAuthority(client, [...faqRenewalCommand, '--dry-run']);
+  assert.equal(preview.status, 'DRY_RUN');
+  assert.equal(preview.created, 0);
+  assert.equal(preview.wouldCreate, 28);
+  assert.equal(preview.kept, 4);
+  assert.deepEqual(await state(client), before);
+
+  const result = await bootstrapIssuerAuthority(client, faqRenewalCommand);
+  assert.equal(result.created, 28);
+  const creates = result.plan.filter(item => item.decision === 'create');
+  assert.deepEqual(creates.map(item => item.previousGrantId).sort(), [...faqGrantIds].sort());
+  assert.deepEqual(result.plan.filter(item => item.decision === 'keep').map(item => item.existingGrantId).sort(),
+    faqActions.map(action => `faq-product-${action}-allocation`).sort());
+  assert.deepEqual(creates.map(item => item.newGrantId),
+    preview.plan.filter(item => item.decision === 'create').map(item => item.newGrantId));
+  await assertRenewalWindows(client, { plan: creates });
+
+  const after = await state(client);
+  const ids = new Set(creates.map(item => item.newGrantId));
+  assert.deepEqual(after.grants.filter(row => !ids.has(row.grant_id)), before.grants);
+  assert.deepEqual(after.history.filter(row => !ids.has(row.grant_id)), before.history);
+  assert.equal(after.history.filter(row => ids.has(row.grant_id)).length, 28);
+  for (const item of creates) {
+    const original = before.grants.find(row => row.grant_id === item.previousGrantId);
+    const added = after.grants.find(row => row.grant_id === item.newGrantId);
+    for (const field of ['kind','action','tenant_id','app_id','scope_id','source_id','issuer_id','recipient_id',
+      'steward_id','parent_grant_id','roster_job_id','policy_version','store_set_version']) assert.equal(added[field], original[field]);
+    assert.equal(added.reason, 'FAQ approval');
+  }
+  for (const action of faqActions) {
+    assert.deepEqual(await allowed(client, 'admin', action), faqDomains.map(domain => `source-faq-${domain}`).sort());
+  }
+  assert.deepEqual(await allowed(client), []);
+  const retry = await bootstrapIssuerAuthority(client, faqRenewalCommand);
+  assert.equal(retry.created, 0);
+  assert.equal(retry.kept, 32);
+  assert.deepEqual(await state(client), after);
+}));
+
+function withFaqOption(flag, value) {
+  const option = faqRenewalCommand.indexOf(flag);
+  return [...faqRenewalCommand.slice(0, option), ...(value === null ? [] : [flag, value]),
+    ...faqRenewalCommand.slice(option + 2)];
+}
+
+test('FAQ renewal requires an explicit plan and cannot combine renewal modes or other actions', () => {
+  for (const flag of ['--actions', '--scopes', '--sources', '--expires-days', '--reason', '--grant-ids']) {
+    assert.throws(() => parseArguments(withFaqOption(flag, null)));
+  }
+  for (const action of ['query', 'rollback', 'candidate-cancel', 'content-manage']) {
+    assert.throws(() => parseArguments(withFaqOption('--actions', `import,${action}`)), /FAQ renewal requires/);
+  }
+  assert.throws(() => parseArguments([...faqRenewalCommand, '--renew-query-roots']), /FAQ renewal requires/);
+  assert.throws(() => parseArguments([...faqRenewalCommand, '--repair-query-policy', '1:2']), /FAQ renewal requires/);
+});
+
+test('FAQ renewal supports one selected source and action, leaving every other grant and source untouched', () => fixture(async client => {
+  await seedFaqRenewal(client, { mappingVersion: 'mapping-p1.1' });
+  const before = await state(client);
+  const argv = ['--principal', 'admin', '--renew-faq-roots', '--actions', 'review', '--scopes', 'scope-faq-presale',
+    '--sources', 'source-faq-presale', '--grant-ids', 'faq-presale-review-business,faq-presale-review-allocation',
+    '--expires-days', '1', '--reason', 'narrow approval'];
+  const result = await bootstrapIssuerAuthority(client, argv);
+  assert.equal(result.created, 2);
+  assert.deepEqual(await allowed(client, 'admin', 'review'), ['source-faq-presale']);
+  for (const action of ['import', 'source-confirm', 'publish', 'query']) {
+    assert.deepEqual(await allowed(client, 'admin', action), []);
+  }
+  const after = await state(client);
+  const ids = new Set(result.plan.map(item => item.newGrantId));
+  assert.deepEqual(after.grants.filter(row => !ids.has(row.grant_id)), before.grants);
+  assert.deepEqual(after.history.filter(row => !ids.has(row.grant_id)), before.history);
+}));
+
+test('FAQ renewal denies missing or wrongly named roots, the SOP alias and legacy sources', () => fixture(async client => {
+  await seedFaqRenewal(client);
+  const denied = (flag, value, code) => deniedUnchanged(client, withFaqOption(flag, value), code);
+  await denied('--grant-ids', faqGrantIds.slice(1).join(','), /FAQ_RENEWAL_ROOTS_INELIGIBLE/);
+  await denied('--grant-ids', [...faqGrantIds, 'missing-grant'].join(','), /FAQ_RENEWAL_ROOTS_INELIGIBLE/);
+  await denied('--grant-ids', [...faqGrantIds, 'faq-product-review-allocation'].join(','), /FAQ_RENEWAL_ROOTS_INELIGIBLE/);
+  await denied('--sources', 'source-faq-presale,source-faq-campaign,source-faq-aftersale,source-sop-alias',
+    /FAQ_RENEWAL_SOURCE_INELIGIBLE/);
+  await client.query(`UPDATE content_intake.sources SET mode='legacy',mode_version=mode_version+1
+    WHERE source_id='source-faq-product'`);
+  await deniedUnchanged(client, faqRenewalCommand, /FAQ_RENEWAL_SOURCE_INELIGIBLE/);
+  await client.query(`UPDATE content_intake.sources SET mode='v2-active',mode_version=mode_version+1
+    WHERE source_id='source-faq-product'`);
+  assert.equal((await bootstrapIssuerAuthority(client, [...faqRenewalCommand, '--dry-run'])).wouldCreate, 28);
+  await client.query(`UPDATE content_intake.grants SET version=version+1, revoked_at=clock_timestamp(),
+    last_change_reason='withdrawn' WHERE grant_id='faq-presale-review-business'`);
+  await deniedUnchanged(client, faqRenewalCommand, /FAQ_RENEWAL_ROOTS_INELIGIBLE/);
+}));
+
+test('FAQ renewal fails closed if a scope allocation cannot cover the requested period', () => fixture(async client => {
+  await seedFaqRenewal(client, { allocationDays: 1 });
+  const argv = withFaqOption('--expires-days', '2');
+  await deniedUnchanged(client, [...argv, '--dry-run'], /FAQ_RENEWAL_ALLOCATION_WINDOW_TOO_SHORT/);
+  await deniedUnchanged(client, argv, /FAQ_RENEWAL_ALLOCATION_WINDOW_TOO_SHORT/);
+}));
+
+test('FAQ renewal denies an overlapping business grant and a changed approval for an already renewed root', () => fixture(async client => {
+  await seedFaqRenewal(client);
+  await client.query(`
+    INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,action,
+      starts_at,expires_at,reason,steward_id)
+    SELECT 'overlapping-faq-business',kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,NULL,action,
+      clock_timestamp()+interval '1 hour',clock_timestamp()+interval '1 day','another approval',steward_id
+    FROM content_intake.grants WHERE grant_id='faq-product-review-business'`);
+  await deniedUnchanged(client, faqRenewalCommand, /FAQ_RENEWAL_CONFLICT/);
+  await client.query(`UPDATE content_intake.grants SET version=version+1, revoked_at=clock_timestamp(),
+    last_change_reason='withdrawn' WHERE grant_id='overlapping-faq-business'`);
+  assert.equal((await bootstrapIssuerAuthority(client, faqRenewalCommand)).created, 28);
+  await deniedUnchanged(client, withFaqOption('--reason', 'different approval'), /FAQ_RENEWAL_CONFLICT/);
+}));
+
+test('FAQ renewal rolls back every new root when the postcondition finds a different effective source', () => fixture(async client => {
+  await seedFaqRenewal(client);
+  await client.query(`
+    CREATE FUNCTION pg_temp.redirect_faq_import() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.source_id='source-faq-product' AND NEW.action='import' AND NEW.kind='business'
+      THEN NEW.source_id := 'source-sop-alias'; END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER redirect_faq_import BEFORE INSERT ON content_intake.grants
+      FOR EACH ROW EXECUTE FUNCTION pg_temp.redirect_faq_import()`);
+  try {
+    await deniedUnchanged(client, faqRenewalCommand, /FAQ_RENEWAL_POSTCONDITION_FAILED/);
+  } finally {
+    await client.query('DROP TRIGGER redirect_faq_import ON content_intake.grants');
+  }
+}));
+
 async function insertRenewalRoots(client, { active = false, parent = null } = {}) {
   await client.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,
     scope_id,source_id,action,starts_at,expires_at,reason,steward_id,policy_version,store_set_version,parent_grant_id)
@@ -579,7 +763,7 @@ test('admin can issue candidate query through API authority; revoke and bootstra
   assert.deepEqual(await allowed(client, candidate), []);
 }));
 
-test('real CLI uses an isolated stack profile and serializes persisted renewal windows', () => fixture(async client => {
+test('real CLI uses an isolated stack profile and serializes query and FAQ renewal windows', () => fixture(async client => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'bootstrap-profile-'));
   try {
     await client.query(`ALTER DATABASE "${database.name}" OWNER TO stack_owner`);
@@ -605,6 +789,27 @@ test('real CLI uses an isolated stack profile and serializes persisted renewal w
     assert.equal(retry.expiresAt, applied.expiresAt);
     assert.deepEqual(retry.plan[0], { ...applied.plan[0], decision: 'keep', existingGrantId: persisted.grant_id });
     assert.deepEqual(await state(client), after);
+
+    const noProfile = { ...process.env };
+    delete noProfile.CUSTOMER_AGENT_STACK_ROOT;
+    assert.throws(() => execFileSync(process.execPath, ['scripts/ops/bootstrap-issuer-authority.mjs', ...faqRenewalCommand], {
+      encoding: 'utf8', env: noProfile, stdio: 'pipe', timeout: 20000,
+    }), /FAQ renewal requires an explicit stack profile/);
+    await seedFaqRenewal(client);
+    const beforeFaq = await state(client);
+    const faqPreview = run([...faqRenewalCommand, '--dry-run']);
+    assert.equal(faqPreview.wouldCreate, 28);
+    assert.deepEqual(await state(client), beforeFaq);
+    const faqApplied = run(faqRenewalCommand);
+    assert.equal(faqApplied.created, 28);
+    const afterFaq = await state(client);
+    for (const item of faqApplied.plan) {
+      const entry = afterFaq.grants.find(g => g.grant_id === (item.existingGrantId ?? item.newGrantId));
+      assert.equal(item.startsAt, new Date(entry.starts_at).toISOString());
+      assert.equal(item.expiresAt, new Date(entry.expires_at).toISOString());
+    }
+    assert.equal(run(faqRenewalCommand).kept, 32);
+    assert.deepEqual(await state(client), afterFaq);
   } finally {
     await client.query(`ALTER DATABASE "${database.name}" OWNER TO gate_owner`);
     rmSync(root, { recursive: true, force: true });
