@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { AuthService } from '../auth-service.js';
 import { authenticateRequestHeaders } from '../auth-service.js';
+import { intakeFailure } from '../content-intake/http-boundary.js';
 import {
   sendForbiddenOrPolicyDenied,
   sendOverloaded,
@@ -112,6 +113,12 @@ export function installAccessAdmission(
       accessRevision: evaluation.accessRevision,
       reason: evaluationDenyReason(evaluation, policy.anyOf),
     });
+    // Intake discovery distinguishes absent grants only when the evaluator has
+    // a decision and the tenant has the current policy discovery requires.
+    if (policy.reportNoGrant === 'intake-scope'
+      && evaluation.decision !== null && evaluation.snapshot.policyVersion !== null) {
+      return intakeFailure(reply.header('cache-control', 'no-store'), 'FORBIDDEN', 'SCOPE_DENIED');
+    }
     return sendForbiddenOrPolicyDenied(reply, 'FORBIDDEN');
   });
 }

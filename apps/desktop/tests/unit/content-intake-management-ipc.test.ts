@@ -78,8 +78,18 @@ it('projects a failed batch read after invalidation until retry or a session cha
   });
   const data = intakeManagementData();
   let unavailable: 'authorization' | 'candidates' | null = null;
-  const request = vi.spyOn(session, 'request').mockImplementation(async (_epoch, path) => {
+  let denyAuthorization: 'first' | 'fence' | 'ambiguous' | null = null;
+  let authorizationReads = 0;
+  const denialHttp = new ProductHttp('http://127.0.0.1:43100', async () => Response.json({ error: {
+    code: 'FORBIDDEN', message: '资料请求未完成。',
+    ...(denyAuthorization !== 'ambiguous' ? { details: { reason: 'SCOPE_DENIED', diagnosticId: 'synthetic-diagnostic' } } : {}),
+  } }, { status: 403 }));
+  const request = vi.spyOn(session, 'request').mockImplementation(async (_epoch, path, options) => {
     if (unavailable && path.startsWith(`/v1/intake/${unavailable}?`)) throw new ProductHttpError('UNAVAILABLE');
+    if (path.startsWith('/v1/intake/authorization?') && denyAuthorization) {
+      authorizationReads++;
+      if (denyAuthorization !== 'fence' || authorizationReads === 2) return denialHttp.request(path, options);
+    }
     return { status: 200, value: data.respond(path) };
   });
   const owned = registerContentIntakeManagementIpc(session, () => dashboard, () => 'http://127.0.0.1:5173/');
@@ -102,8 +112,26 @@ it('projects a failed batch read after invalidation until retry or a session cha
     expect(await list()).toMatchObject({ ok: false, code: 'UNAVAILABLE', message: '资料权限暂时无法读取。' });
     expect(await current()).toMatchObject({ ok: false, message: '资料权限暂时无法读取。',
       view: { batchListFailure: { stage: 'access', retryFirstBatchPage: true } } });
+    unavailable = null;
+    for (const denial of ['ambiguous', 'fence'] as const) {
+      denyAuthorization = denial;
+      authorizationReads = 0;
+      expect(await list()).toMatchObject({ ok: false, message: '资料权限暂时无法读取。',
+        view: { candidates: [], authorized: false } });
+    }
+    request.mockClear();
+    denyAuthorization = 'first';
+    expect(await list()).toMatchObject({ ok: true,
+      view: { signedIn: true, accessStatus: 'denied', authorized: false, candidates: [], selected: null, upload: { authorized: false } } });
+    expect(await current()).toMatchObject({ ok: true, view: { accessStatus: 'denied' } });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]?.[1]).toBe('/v1/intake/authorization?limit=100');
+    denyAuthorization = null;
+    expect(await list()).toMatchObject({ ok: true, view: { accessStatus: 'confirmed', authorized: true, candidates: [expect.anything()] } });
+    denyAuthorization = 'first';
+    expect(await list()).toMatchObject({ ok: true, view: { accessStatus: 'denied', authorized: false, candidates: [], selected: null } });
     sessionView = { ...sessionView, sessionEpoch: 2, userId: 'another-synthetic' };
     listeners.forEach(listener => listener(sessionView));
-    expect(await current()).toMatchObject({ ok: true, view: { signedIn: true, authorized: false, candidates: [] } });
+    expect(await current()).toMatchObject({ ok: true, view: { signedIn: true, accessStatus: 'unknown', authorized: false, candidates: [] } });
   } finally { owned.dispose(); }
 });

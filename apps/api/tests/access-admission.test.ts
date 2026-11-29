@@ -92,6 +92,49 @@ describe('access admission', () => {
     expect(denied.body).not.toContain('tenant-1');
   });
 
+  it('uses the intake authorization contract to distinguish verified no-grant from unavailable authority', async () => {
+    const app = Fastify({ logger: false, exposeHeadRoutes: false });
+    apps.push(app);
+    const auth = createMockAuthService();
+    let state: 'allowed' | 'no-grant' | 'facts-expired' | 'unknown-role' | 'missing-policy' | 'unavailable' = 'no-grant';
+    const evaluator = createAccessEvaluator(async () => {
+      if (state === 'unavailable') throw new Error('authority unavailable');
+      const source = snapshot(state === 'allowed');
+      return { ...source, facts: state === 'facts-expired' ? null : source.facts,
+        roles: state === 'unknown-role' ? [] : ['agent'], roleActions: ['query'],
+        policyVersion: state === 'missing-policy' ? null : source.policyVersion };
+    });
+    installAccessAdmission(app, { authService: auth, evaluator, profile: 'mock', assertPublicRoutes: false });
+    let reads = 0;
+    app.get('/v1/intake/authorization', async () => { reads++; return { authorized: true }; });
+    app.get('/v1/intake/sources', async () => { reads++; return { sources: [] }; });
+    const token = auth.createMockSession({ user_id: 'user-1', role: 'agent' }).token;
+    const headers = { authorization: `Bearer ${token}` };
+    const read = () => app.inject({ method: 'GET', url: '/v1/intake/authorization?limit=100', headers });
+
+    const denied = await read();
+    expect(denied.statusCode).toBe(403);
+    expect(denied.headers['cache-control']).toBe('no-store');
+    expect(denied.json()).toMatchObject({ error: { code: 'FORBIDDEN', details: { reason: 'SCOPE_DENIED', diagnosticId: expect.any(String) } } });
+    expect(denied.body).not.toMatch(/principal-1|tenant-1|source-1/);
+    const other = await app.inject({ method: 'GET', url: '/v1/intake/sources', headers });
+    expect(other.statusCode).toBe(403);
+    expect(other.json().error.details).toBeUndefined();
+    for (const failure of ['facts-expired', 'unknown-role', 'missing-policy'] as const) {
+      state = failure;
+      const stale = await read();
+      expect(stale.statusCode).toBe(403);
+      expect(stale.json().error.details).toBeUndefined();
+    }
+    state = 'unavailable';
+    expect((await read()).statusCode).toBe(503);
+    expect((await app.inject({ method: 'GET', url: '/v1/intake/authorization' })).statusCode).toBe(401);
+    expect(reads).toBe(0);
+    state = 'allowed';
+    expect((await read()).statusCode).toBe(200);
+    expect(reads).toBe(1);
+  });
+
   it('keeps an admitted handler running but rejects every new request after revocation', async () => {
     const app = Fastify({ logger: false, exposeHeadRoutes: false });
     apps.push(app);

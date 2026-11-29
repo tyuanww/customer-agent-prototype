@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { IntakeManagement } from '../../src/renderer/features/dashboard/IntakeManagement';
 import { renderIntakeDestinations, type IntakeDestinationContext } from '../../src/renderer/features/dashboard/intake-destinations';
 import { ContentIntakeManagement } from '../../src/main/content-intake-management';
+import { ProductHttpError } from '../../src/main/product-http';
 import type { ProductSession } from '../../src/main/product-session';
 import type { IntakeManagementReply } from '../../src/shared/content-intake-management';
 import { intakeManagementData } from '../fixtures/intake-management-data';
@@ -849,6 +850,25 @@ it('shows the overview permission refresh after invalidation without implying de
     await f.user.click(screen.getByRole('button', { name: '刷新资料权限' }));
     expect(await screen.findByRole('button', detail)).toBeEnabled();
     expect(f.command).toHaveBeenLastCalledWith({ action: 'list', next: false });
+  } finally { f.main.dispose(); }
+});
+
+it('shows confirmed lack of permission instead of a read failure in the overview', async () => {
+  const f = setup();
+  const respond = f.data.respond;
+  f.data.respond = (path, body) => {
+    if (path.startsWith('/v1/intake/authorization?')) throw new ProductHttpError('FORBIDDEN', 'SCOPE_DENIED');
+    return respond(path, body);
+  };
+  render(<IntakeManagement presentation="overview" onOpenReview={() => undefined} />);
+  try {
+    expect(await screen.findByText('取得资料查看权限后，会显示可处理的批次。')).toBeVisible();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    const detail = { name: '查看详情 产品 / candidate-a / 修订 1' };
+    expect(screen.queryByRole('button', detail)).not.toBeInTheDocument();
+    f.data.respond = respond;
+    await f.user.click(screen.getByRole('button', { name: '刷新资料权限' }));
+    expect(await screen.findByRole('button', detail)).toBeEnabled();
   } finally { f.main.dispose(); }
 });
 

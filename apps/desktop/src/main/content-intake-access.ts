@@ -2,6 +2,7 @@ import { SOP_RULE_VERSION } from '@customer-agent/content-intake';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
 import { parseContractSchema as parseSopSchema, type components as SopComponents } from '@customer-agent/contracts/sop-resource-disable';
 import { intakeAccessDenial, IntakeUsageError, type IntakeUsageSession } from './content-intake-usage';
+import { ProductHttpError } from './product-http';
 import { SOP_RESOURCE_CONTRACT } from '../shared/sop-unified';
 
 type C = components['schemas'];
@@ -63,12 +64,18 @@ export async function loadIntakeAccess(session: IntakeUsageSession, signal?: Abo
     if (bytes >= MAX_BYTES) throw new IntakeUsageError('LIMIT');
     return result.value;
   }
-  async function authorizations() {
+  async function authorizations(initialRead: boolean) {
     let cursor: string | null = null, meta: Omit<S['IntakeAuthorization'], 'capabilities' | 'nextCursor'> | null = null;
     const cursors = new Set<string>(), ids = new Set<string>(), capabilities: S['IntakeAuthorization']['capabilities'] = [];
     do {
       if (cursors.size >= 50) throw new IntakeUsageError('LIMIT');
-      const raw = await request('authorization', cursor);
+      const raw: unknown = await request('authorization', cursor).catch((error: unknown) => {
+        // Only a definitive admission refusal on the initial read is a known
+        // absence of grants; a refusal mid-read invalidates the whole snapshot.
+        if (initialRead && cursor === null && error instanceof ProductHttpError
+          && error.code === 'FORBIDDEN' && error.reason === 'SCOPE_DENIED') throw new IntakeUsageError('NO_GRANT');
+        throw error;
+      });
       const page = view === 'sop' ? parseSopSchema('IntakeAuthorization', raw) : parseContractSchema('IntakeAuthorization', raw);
       const { capabilities: rows, nextCursor, ...header } = page;
       if (meta && JSON.stringify(meta) !== JSON.stringify(header)) throw new IntakeUsageError('STALE');
@@ -85,7 +92,7 @@ export async function loadIntakeAccess(session: IntakeUsageSession, signal?: Abo
     return { ...meta!, capabilities };
   }
   try {
-    const before = await authorizations();
+    const before = await authorizations(true);
     const deadline = performance.now() + Math.max(0, Date.parse(before.validUntil) - Date.now());
     const sources: S['IntakeSource'][] = [], ids = new Set<string>(), cursors = new Set<string>();
     let cursor: string | null = null;
@@ -104,7 +111,7 @@ export async function loadIntakeAccess(session: IntakeUsageSession, signal?: Abo
     // The two frozen contracts have no common read token. A complete second
     // authority read detects observable rights changes, not an atomic multi-HTTP
     // snapshot. Source-only changes are rechecked when usage obtains qualification.
-    const after = await authorizations();
+    const after = await authorizations(false);
     if (JSON.stringify(before) !== JSON.stringify(after)) throw new IntakeUsageError('STALE');
     if (Date.now() >= Date.parse(after.validUntil) || performance.now() >= deadline) throw new IntakeUsageError('EXPIRED');
     const capabilities = new Map(after.capabilities.map(c => [c.scope.sourceId, c]));

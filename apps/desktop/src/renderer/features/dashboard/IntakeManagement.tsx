@@ -528,7 +528,7 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
   const visibleCandidates = candidates.filter(row => candidateVisible(row.candidate.state, candidateFilter, sameCandidate(row.candidate, view?.selected ?? null)));
   const selectionBlocked = dirty || !!view?.hasDraft || uploadDraft;
   const rowDisabled = disabled || selectionBlocked;
-  const accessKnown = !!view?.validUntil;
+  const accessKnown = view?.accessStatus === 'confirmed' || view?.accessStatus === 'denied';
   const canOpenUpload = !!upload && (upload.authorized || upload.phase !== 'idle' || !!upload.pending || upload.canReset || upload.busy);
   const showUpload = uploadOpen && canOpenUpload;
   const reviewRecoveryPending = !!(view?.pending || view?.rollback.pending);

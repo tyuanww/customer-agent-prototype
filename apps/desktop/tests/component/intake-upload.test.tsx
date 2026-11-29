@@ -20,7 +20,7 @@ function upload(overrides: Partial<IntakeUploadView> = {}): IntakeUploadView {
 }
 function management(state: IntakeUploadView): IntakeManagementView {
   return { rollback: { available: false, impact: null, review: null, pending: null, result: null, hasReview: false, canExecute: false }, signedIn: true, displayName: '合成上传人', authorized: true, validUntil: state.validUntil,
-    candidates: [], moreCandidates: false, selected: null, material: null, materialPage: 0, canReview: false, quality: null, hasDraft: false,
+    accessStatus: 'confirmed', candidates: [], moreCandidates: false, selected: null, material: null, materialPage: 0, canReview: false, quality: null, hasDraft: false,
     canConfirmSource: false, canPublish: false, canRevise: false, canCancel: false, review: null, workflowResult: null, pending: null, receipt: null, upload: state };
 }
 async function declare(user: ReturnType<typeof userEvent.setup>) {
@@ -264,7 +264,7 @@ it('keeps the batch read error after recovering a previously uncertain upload', 
   const user = userEvent.setup();
   const pending = management(upload({ phase: 'unknown', pending: 'upload', canSubmit: false, canRetry: true }));
   const batchListFailure = { stage: 'batches' as const, retryFirstBatchPage: true };
-  const failed = { ...pending, batchListFailure, authorized: false, validUntil: null,
+  const failed = { ...pending, batchListFailure, authorized: false, accessStatus: 'unknown' as const, validUntil: null,
     upload: upload({ phase: 'unknown', authorized: false, file: null, principals: [], pending: 'upload', canSubmit: false, canRetry: true }) };
   const recovered = { ...management(upload({ phase: 'validated', canSubmit: false, canOpen: true,
     job: { state: 'validated', totalIssues: 0, excludedMediaCount: 0, excludedSheetCount: 0, issues: [] } })), batchListFailure };
