@@ -14,6 +14,9 @@ import { createSeatServiceFromEnv, seatHome, type SeatService } from './seats.js
 import type { IntakePool } from './transaction.js';
 import type { ApprovalAdapter } from './approval-adapter.js';
 import type { IntakePrincipalLabels } from './discovery.js';
+import { faqAiRoutes } from './faq-ai/http.js';
+import type { VerifiedFaqAi } from './faq-ai/startup.js';
+import type { FaqAiScope } from '../runtime-config/faq-ai.js';
 import { intakeFailure, intakeHttpBoundary, intakePageQuery, materialPageQuery, sendIntake } from './http-boundary.js';
 import { policyForRoute } from '../access/policy.js';
 
@@ -39,22 +42,56 @@ function candidateCommand(request: FastifyRequest): boolean {
     && 'version' in body.key && body.key.version === version(request);
 }
 
-/** Explicitly registered by the isolated synthetic host only. The plugin creates
- * its own session-required service, so an internal DTO-only fixture service cannot
- * accidentally be exposed. No production factory imports this module.
- *
- * Accepted jobs persist before 202. A bounded serial queue drives the existing
- * parser; shutdown aborts/settles it. After a crash, replay the exact receive
- * command to resume a reading/parsing job using its durable receipt. */
-export const contentIntakeManagementRoutes: FastifyPluginAsync<{
+type ManagementDependencies = {
   auth: ProductAuthService; pool: IntakePool; store: ContentObjectStore;
   approval?: ApprovalAdapter;
   principalLabels?: IntakePrincipalLabels;
   terminalPool?: IntakePool;
   requireSourceDeclaration?: boolean;
+  faqAi?: { kind: 'managed'; verified: VerifiedFaqAi } | { kind: 'synthetic'; scope: FaqAiScope };
   seatService?: SeatService;
   report?: (diagnosticId: string, error: unknown) => void;
-}> = async (app, { auth, pool, store, approval, principalLabels, terminalPool, requireSourceDeclaration, seatService, report }) => {
+};
+
+/** Both management paths serialize work through the same parser and settle on close. */
+export const contentIntakeManagementRoutes: FastifyPluginAsync<ManagementDependencies> = async (app, options) => {
+  const { auth, pool, store, approval, principalLabels, terminalPool, requireSourceDeclaration, faqAi, seatService, report } = options;
+  const publicationScope = faqAi?.kind === 'managed' ? faqAi.verified.scope : faqAi?.scope;
+  const service = createContentIntakeService(pool, store, report, approval,
+    { requireProductSession: true, ...(requireSourceDeclaration ? { requireSourceDeclaration } : {}),
+      ...(principalLabels ? { principalLabels } : {}), ...(terminalPool ? { terminalPool } : {}),
+      ...(publicationScope ? { faqAiPublication: publicationScope } : {}) });
+  const stopping = new AbortController();
+  const queuedParses = new Map<string, ReturnType<typeof service.parse>>();
+  let tail = Promise.resolve();
+  const parse: typeof service.parse = (actor, jobId) => {
+    const queued = queuedParses.get(jobId);
+    if (queued) return queued;
+    const task = tail.then(() => service.parse(actor, jobId, stopping.signal))
+      .finally(() => { queuedParses.delete(jobId); });
+    queuedParses.set(jobId, task);
+    tail = task.then(() => undefined, error => {
+      try { report?.('intake_parse_queue', error); } catch { /* Keep draining after a diagnostic sink failure. */ }
+    });
+    return task;
+  };
+  app.addHook('onClose', async () => { stopping.abort(); await tail; });
+  await app.register(managementRoutes, { auth, pool, service, parse, stopping: stopping.signal,
+    ...(seatService ? { seatService } : {}), ...(report ? { report } : {}),
+  });
+  if (faqAi?.kind === 'managed') {
+    await app.register(faqAiRoutes, {
+      prefix: '/v1/intake/faq-ai', auth, pool, scope: faqAi.verified.scope, parse,
+      report: report ?? (() => undefined),
+    });
+  }
+};
+
+const managementRoutes: FastifyPluginAsync<Pick<ManagementDependencies, 'auth' | 'pool' | 'seatService' | 'report'> & {
+  service: ReturnType<typeof createContentIntakeService>;
+  parse: ReturnType<typeof createContentIntakeService>['parse'];
+  stopping: AbortSignal;
+}> = async (app, { auth, pool, seatService, report, service, parse, stopping }) => {
   const actor = intakeHttpBoundary(app, auth, report, (who, request) => {
     const route = request.routeOptions.url ?? '', resource = params(request), policy = policyForRoute(request.method, route, 'product');
     return service.negotiate(who, { ...(resource.sourceId ? { sourceId: resource.sourceId } : {}),
@@ -63,8 +100,6 @@ export const contentIntakeManagementRoutes: FastifyPluginAsync<{
         qualityOperation: route.includes('/quality/operations/') } : {}),
       ...(resource.jobId ? { jobId: resource.jobId } : {}), ...(policy.kind === 'requires' ? { action: policy.anyOf[0] } : {}) });
   });
-  const service = createContentIntakeService(pool, store, report, approval,
-    { requireProductSession: true, ...(requireSourceDeclaration ? { requireSourceDeclaration } : {}), ...(principalLabels ? { principalLabels } : {}), ...(terminalPool ? { terminalPool } : {}) });
   app.get('/v1/intake/policy', { exposeHeadRoute: false }, async (request, reply) => {
     if (!noQuery(request)) return intakeFailure(reply, 'VALIDATION', 'FILE_INVALID');
     return sendIntake(reply, await service.policy(actor(request)), 'IntakePolicy');
@@ -89,11 +124,8 @@ export const contentIntakeManagementRoutes: FastifyPluginAsync<{
   });
   app.get('/v1/intake/candidates', { exposeHeadRoute: false }, async (request, reply) =>
     sendIntake(reply, await service.candidates(actor(request), intakePageQuery(request)), 'IntakeCandidateList'));
-  const stopping = new AbortController();
   let pending = 0;
-  let tail = Promise.resolve();
   const jobs = new Set<string>();
-  app.addHook('onClose', async () => { stopping.abort(); await tail; });
   app.addContentTypeParser('multipart/form-data', (_request, payload, done) => done(null, payload));
   app.post('/v1/intake/sources/:sourceId/objects', { bodyLimit: CONTENT_UPLOAD_MAX_BYTES + 16 * 1024 }, async (request, reply) => {
     if (!noQuery(request) || !(request.headers['content-type'] ?? '').toLowerCase().startsWith('multipart/form-data;')) {
@@ -106,7 +138,7 @@ export const contentIntakeManagementRoutes: FastifyPluginAsync<{
     if (!noQuery(request) || (request.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() !== 'application/json') {
       return intakeFailure(reply, 'VALIDATION', 'FILE_INVALID');
     }
-    if (stopping.signal.aborted || pending >= MAX_PENDING_PARSE) return intakeFailure(reply, 'OVERLOADED', 'QUOTA_EXCEEDED');
+    if (stopping.aborted || pending >= MAX_PENDING_PARSE) return intakeFailure(reply, 'OVERLOADED', 'QUOTA_EXCEEDED');
     pending++;
     let queued = false;
     try {
@@ -115,13 +147,8 @@ export const contentIntakeManagementRoutes: FastifyPluginAsync<{
       if (result.ok && !jobs.has(result.value.jobId)) {
         const id = result.value.jobId;
         jobs.add(id); queued = true;
-        tail = tail.then(async () => {
-          // parse normalizes failures and performs worker-only terminal bookkeeping.
-          // Business/session authority is checked both before work and at freeze.
-          await service.parse(who, id, stopping.signal);
-        }).catch(error => {
-          try { report?.('intake_parse_queue', error); } catch { /* Keep draining after a diagnostic sink failure. */ }
-        }).finally(() => { jobs.delete(id); pending--; });
+        const settled = () => { jobs.delete(id); pending--; };
+        void parse(who, id).then(settled, settled);
       }
       return sendIntake(reply, result, 'IntakeParseJob', 202);
     } finally { if (!queued) pending--; }

@@ -79,6 +79,7 @@ export async function readReleaseStartupConfiguration(releaseRoot, stackRoot, ca
   const binding = {
     mode, profile: runtime.profile, authMode: runtime.authMode, sessionMode: runtime.sessionMode,
     host: runtime.host, port: runtime.port, objectStoreDir: bootstrap.objectStoreDir,
+    ...(bootstrap.faqAi === undefined ? {} : { faqAi: bootstrap.faqAi }),
     productIdentity: bootstrap.productIdentity === undefined ? undefined : {
       kind: bootstrap.productIdentity.kind,
       providerOrigin: bootstrap.productIdentity.providerOrigin,

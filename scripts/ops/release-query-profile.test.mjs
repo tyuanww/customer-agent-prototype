@@ -77,6 +77,22 @@ test('query profile uses stack-derived pools and returns only non-secret evidenc
   assert.equal((await readReleaseQueryProfile(value.releaseRoot, value.stackRoot)).configurationSha256, result.configurationSha256);
 });
 
+test('managed FAQ AI source binding changes release evidence without exposing the scope values', async t => {
+  const value = fixture(t);
+  value.writeFeishu();
+  const base = 'CUSTOMER_AGENT_PROFILE=production\nCUSTOMER_AGENT_QUERY_MODE=intake-compat\n';
+  value.writeEnvironment(base);
+  const disabled = await readReleaseQueryProfile(value.releaseRoot, value.stackRoot);
+  const enabled = base + 'INTAKE_FAQ_AI_MODE=managed-menokin-product\nINTAKE_FAQ_AI_TENANT_ID=tenant-proof\nINTAKE_FAQ_AI_APP_ID=app-proof\n';
+  value.writeEnvironment(enabled + 'INTAKE_FAQ_AI_SOURCE_ID=source-one\n');
+  const first = await readReleaseQueryProfile(value.releaseRoot, value.stackRoot);
+  value.writeEnvironment(enabled + 'INTAKE_FAQ_AI_SOURCE_ID=source-two\n');
+  const second = await readReleaseQueryProfile(value.releaseRoot, value.stackRoot);
+  assert.notEqual(first.configurationSha256, disabled.configurationSha256);
+  assert.notEqual(first.configurationSha256, second.configurationSha256);
+  assert.doesNotMatch(JSON.stringify(first), /(?:tenant-proof|app-proof|source-one)/u);
+});
+
 test('mode, database and pool changes invalidate the resolved configuration fingerprint', async t => {
   const value = fixture(t);
   const initial = await readReleaseQueryProfile(value.releaseRoot, value.stackRoot);

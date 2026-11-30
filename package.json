@@ -18,6 +18,7 @@
     "dev:intake:synthetic": "pnpm build:services && node scripts/intake-synthetic/run.ts",
     "dev:sop-candidates:synthetic": "pnpm build:services && node --experimental-transform-types scripts/intake-synthetic/sop-candidates-host.ts",
     "test:intake:synthetic": "pnpm build:services && CUSTOMER_AGENT_INTAKE_SYNTHETIC_TEST=1 node --test scripts/intake-synthetic/host.test.ts scripts/intake-synthetic/cli.test.ts && CUSTOMER_AGENT_INTAKE_SYNTHETIC_TEST=1 node --experimental-transform-types --test scripts/intake-synthetic/sop-consumer.test.ts",
+    "test:intake:faq-ai": "pnpm build:services && node --test scripts/intake-synthetic/faq-ai.test.ts scripts/intake-synthetic/faq-ai-expansion.test.ts scripts/intake-synthetic/faq-ai-publication.test.ts",
     "test:intake:desktop": "pnpm build && CUSTOMER_AGENT_INTAKE_SYNTHETIC_E2E=1 pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/content-intake-real-stack.spec.ts tests/e2e/content-intake-rollback-real-stack.spec.ts tests/e2e/content-intake-permissions-real-stack.spec.ts tests/e2e/content-intake-permissions-denied-real-stack.spec.ts tests/e2e/content-intake-shop-directory-real-stack.spec.ts tests/e2e/content-intake-workspace-real-stack.spec.ts tests/e2e/dashboard-handoff-real-stack.spec.ts tests/e2e/settings-accounts-real-stack.spec.ts",
     "test:seat-administration-revocation": "node .cursor/skills/verify-seat-administration-revocation/scripts/check.mjs",
     "lint": "eslint .",

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as rawHttpRequest } from 'node:http';
 import { createServer as createNetServer, type AddressInfo, type Server } from 'node:net';
 import path from 'node:path';
@@ -39,6 +39,7 @@ import { createUnifiedSopQueryOperation } from '../../dist/sop-unified-query-ope
 import { createSyntheticSopQueryFactWriter } from '../../dist/sop-unified-query-facts.js';
 import { createOwnerReviewedSopQueryFactWriter, type OwnerReviewedSopFactSource } from '../../dist/sop-owner-reviewed-query-facts.js';
 import type { RegisteredSyntheticSopFacts } from '../../src/sop-unified-query-facts.js';
+import { faqAiDevelopmentRoutes } from '../../experiments/faq-ai/http.ts';
 import { nativeOrganizationFixture } from './intake-organization-native.ts';
 import { seedIntakeSyntheticDirectory } from './intake-synthetic-directory.ts';
 import { INTAKE_SYNTHETIC_IDENTITIES, seedIntakeSyntheticHost } from './intake-synthetic-seed.ts';
@@ -66,10 +67,10 @@ export const INTAKE_SYNTHETIC_FAQ = Object.freeze([
   { title: '合成洁面保存', answer: '合成洁面示例：置于阴凉处。\n使用后盖好瓶盖。' },
 ]);
 
-type SyntheticFileOptions = { missingAnswer?: boolean; answerSuffix?: string; domain?: IntakeSyntheticDomain; missingExpiry?: boolean };
-function syntheticRows({ missingAnswer = false, answerSuffix = '', domain = 'product', missingExpiry = false }: SyntheticFileOptions) {
+type SyntheticFileOptions = { missingAnswer?: boolean; answerSuffix?: string; domain?: IntakeSyntheticDomain; missingExpiry?: boolean; riskNote?: string };
+function syntheticRows({ missingAnswer = false, answerSuffix = '', domain = 'product', missingExpiry = false, riskNote = '' }: SyntheticFileOptions) {
   return INTAKE_SYNTHETIC_FAQ.map((faq, i) => [`faq-${i}`, faq.title, missingAnswer && i === 1 ? '' : faq.answer + answerSuffix,
-    '', '', '合成分类', '', '启用', domain === 'campaign' ? '2026-01-01T00:00:00Z' : '', domain === 'campaign' && !missingExpiry ? '2099-01-01T00:00:00Z' : '', '', '合成内部说明', '', '', 'false']);
+    '', '', '合成分类', '', '启用', domain === 'campaign' ? '2026-01-01T00:00:00Z' : '', domain === 'campaign' && !missingExpiry ? '2099-01-01T00:00:00Z' : '', '', '合成内部说明', riskNote, '', 'false']);
 }
 /** Original bytes for native file-picker journeys; all text is synthetic. */
 export function createIntakeSyntheticWorkbook(options: SyntheticFileOptions = {}) {
@@ -85,10 +86,11 @@ type PreparedHost = HostState & { candidate: C['IntakeCandidate']; object: C['In
 type SyntheticProfile = 'existing' | 'purpose-runtime';
 type HostOptions = { afterSopAttachmentRead?: () => Promise<void>; includeSopContinuation?: boolean; includeSopQuery?: boolean; profile?: SyntheticProfile; domain?: IntakeSyntheticDomain; duplicateShopNames?: boolean; inputFormat?: 'xlsx' | 'csv'; includeSopSource?: boolean;
   includeSeats?: boolean;
+  includeFaqAi?: true | 'publication';
   requireSourceDeclaration?: boolean;
   includeSopCandidates?: boolean;
   includeLegacySearch?: boolean;
-  configureDatabase?: (client: Awaited<ReturnType<Pg15Harness['connect']>>) => Promise<void>;
+  configureDatabase?: (client: Awaited<ReturnType<Pg15Harness['connect']>>, harness: Pg15Harness) => Promise<void>;
   wrapBusinessPool?: (pool: IntakePool) => IntakePool; wrapUsagePool?: (pool: IntakePool) => IntakePool; observeError?: (error: unknown) => void;
   observeSyntheticRequest?: (actor: DesktopSyntheticIdentity, headers: Headers) => void };
 
@@ -175,7 +177,13 @@ export function createIntakeSyntheticHost(options?: { prepareCandidate?: boolean
 }
 
 async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: SyntheticProfile, domain: IntakeSyntheticDomain, duplicateShopNames: boolean, inputFormat: 'xlsx' | 'csv', includeSopSource: boolean,
-  hooks: Pick<HostOptions, 'configureDatabase' | 'wrapBusinessPool' | 'wrapUsagePool' | 'observeError' | 'observeSyntheticRequest' | 'includeLegacySearch' | 'includeSopQuery' | 'includeSopContinuation' | 'afterSopAttachmentRead' | 'includeSeats' | 'includeSopCandidates' | 'requireSourceDeclaration'> = {}) {
+  hooks: Pick<HostOptions, 'configureDatabase' | 'wrapBusinessPool' | 'wrapUsagePool' | 'observeError' | 'observeSyntheticRequest' | 'includeLegacySearch' | 'includeSopQuery' | 'includeSopContinuation' | 'afterSopAttachmentRead' | 'includeSeats' | 'includeSopCandidates' | 'requireSourceDeclaration' | 'includeFaqAi'> = {}) {
+  if (hooks.includeFaqAi && (profile !== 'purpose-runtime' || domain !== 'product' || hooks.includeSopCandidates)) {
+    throw new Error('FAQ AI fixture requires an isolated purpose-runtime product host');
+  }
+  const faqAiPublication = hooks.includeFaqAi === 'publication'
+    ? { tenantId: 'tenant-a', appId: 'app-a', sourceId: 'source-a' }
+    : undefined;
   if (includeSopSource && (prepareCandidate || domain !== 'product' || inputFormat !== 'xlsx')) throw new Error('SOP fixture requires an unprepared product/XLSX host');
   if (hooks.includeSopCandidates && profile !== 'purpose-runtime') throw new Error('W5 fixture requires purpose-runtime');
   const pg = new Pg15Harness();
@@ -201,6 +209,7 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
   let app: FastifyInstance | undefined;
   let apiOrigin = '', identityOrigin = '', selectedIdentity: DesktopSyntheticIdentity = 'enabler';
   let seatPasswordIdentityOrigin: string | null = null;
+  let faqAiRunnerCredentialFile: string | null = null;
   let portReservation: AdjacentLoopbackPortReservation | undefined;
   const loginCodes = new Map<string, { binding: DesktopSyntheticIdentity; expires: number }>();
   const sessions = new Map<DesktopSyntheticIdentity, string>();
@@ -254,7 +263,8 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
     if (failures.length) throw new AggregateError(failures, 'Synthetic host cleanup failed');
   }
   async function requestAs(actor: DesktopSyntheticIdentity, pathname: string, options: RequestInit = {}, contractHeaders?: readonly string[]) {
-    if (!/^\/v1\/[A-Za-z0-9/?=&%._-]+$/.test(pathname)) throw new Error('Only local v1 requests are accepted');
+    if (!/^\/v1\/[A-Za-z0-9/?=&%._-]+$/.test(pathname) && !(hooks.includeFaqAi
+      && /^\/dev\/intake\/faq-ai\/[A-Za-z0-9/?=&%._-]+$/.test(pathname))) throw new Error('Only local host requests are accepted');
     let token = sessions.get(actor);
     if (!token) {
       const verifier = randomBytes(32).toString('base64url');
@@ -487,7 +497,20 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
         (SELECT version FROM content_intake.policy_versions WHERE tenant_id='tenant-a' AND app_id='app-a'), 1)`);
     await admin.query('COMMIT');
     await admin.query(`CREATE ROLE ${authLogin} LOGIN NOINHERIT; GRANT app_backend_auth TO ${authLogin}`);
-    await hooks.configureDatabase?.(admin);
+    if (hooks.includeFaqAi) {
+      const credential = randomBytes(32).toString('base64url');
+      await admin.query(readFileSync(new URL('../../experiments/faq-ai/storage.sql', import.meta.url), 'utf8'));
+      if (faqAiPublication) {
+        await admin.query(readFileSync(new URL('../../experiments/faq-ai/publication.sql', import.meta.url), 'utf8'));
+      }
+      await admin.query(`INSERT INTO intake_faq_ai.runners
+        (identity_id,tenant_id,app_id,source_id,model_id,credential_sha256,can_edit,can_review,valid_until)
+        VALUES ('synthetic-faq-ai','tenant-a','app-a','source-a','synthetic-faq-model-v1',$1,true,true,clock_timestamp()+interval '5 minutes')`,
+      [createHash('sha256').update(credential).digest('hex')]);
+      faqAiRunnerCredentialFile = path.join(pg.root, 'faq-ai-runner.token');
+      writeFileSync(faqAiRunnerCredentialFile, credential, { mode: 0o600, flag: 'wx' });
+    }
+    await hooks.configureDatabase?.(admin, pg);
     if (hooks.includeSopCandidates) {
       const { installSopCandidateSyntheticStorage } = await import('../../../../packages/database/candidates/w5_sop_candidates/install.test-only.ts');
       await installSopCandidateSyntheticStorage(admin, pg);
@@ -610,6 +633,7 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
       });
       await app.register(contentIntakeManagementRoutes, {
         auth, pool, store, report,
+        ...(faqAiPublication ? { faqAi: { kind: 'synthetic', scope: faqAiPublication } } : {}),
         ...(terminalPool ? { terminalPool } : {}),
         requireSourceDeclaration: hooks.requireSourceDeclaration ?? false,
         ...(hooks.includeSeats === false ? {} : { seatService: createSeatServiceFromEnv(pool, seatRoot, {
@@ -621,6 +645,9 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
           ? principalLabels.get(principalId) ?? null
           : null });
     }
+    if (hooks.includeFaqAi) await app.register(faqAiDevelopmentRoutes, {
+      auth, pool, store, report, ...(terminalPool ? { terminalPool } : {}),
+    });
     await portReservation.releaseApi();
     apiOrigin = await app.listen({ host: '127.0.0.1', port: portReservation.apiPort });
     let prepared: { candidate: C['IntakeCandidate']; object: C['IntakeObject'] } | null = null;
@@ -662,7 +689,7 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
     }
     return {
       apiOrigin, identityOrigin, root: pg.root, seatPasswordAccountsFile: seatPasswordFilePath(seatRoot), expiresAt: facts.rows[0].expires.toISOString(),
-      candidate: prepared?.candidate ?? null, object: prepared?.object ?? null, requestAs,
+      faqAiRunnerCredentialFile, candidate: prepared?.candidate ?? null, object: prepared?.object ?? null, requestAs,
       useSeatPasswordIdentity(origin: string) {
         const url = new URL(origin);
         if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port

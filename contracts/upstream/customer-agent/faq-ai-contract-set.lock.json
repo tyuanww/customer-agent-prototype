@@ -1,0 +1,13 @@
+{
+  "schema": "customer-agent-faq-ai-contract-consumption/v1",
+  "contract_set_id": "cs-ai-c11-openapi-1.32.0-schema-1.37-495559444934",
+  "source_repository": "ai-赋能立项",
+  "source_git_sha": "49555944493430ff5f2aeb0dc4680926b94048a3",
+  "manifest_sha256": "213ceb30fbf5bfe0a23bd42c6561fde9f79ef31f802b433f1b512adebd145208",
+  "openapi_sha256": "d5e6a7376d47deb8b9b147b1cc66fb70bbf38be75ca7a3755df847365c1249a2",
+  "database_sha256": "e6a1d122abfb61facd35a6e246328c1abcbe4c476bc9c8361c06ac6a32f83bfb",
+  "intake_status": "VERIFIED_NOT_ACTIVATED",
+  "ddev_authorized": false,
+  "runtime_activated": false,
+  "profile": "faqAi"
+}

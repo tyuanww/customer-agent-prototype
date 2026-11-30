@@ -383,6 +383,42 @@ describe('synthetic product identity bootstrap', () => {
         })]) }));
     });
 
+    const managedFaqAiEnvironment = {
+      ...intakeEnvironment,
+      CUSTOMER_AGENT_PROFILE: 'production',
+      AUTH_MODE: 'feishu',
+      FEISHU_APP_ID: 'cli_aaaaaaaaaaaaaaaa',
+      FEISHU_APP_SECRET: 'test-feishu-secret-material-0001',
+      FEISHU_REDIRECT_URI: 'https://oauth.test.invalid/v1/auth/callback',
+      INTAKE_FAQ_AI_MODE: 'managed-menokin-product',
+      INTAKE_FAQ_AI_TENANT_ID: 'tenant-a',
+      INTAKE_FAQ_AI_APP_ID: 'app-a',
+      INTAKE_FAQ_AI_SOURCE_ID: 'source-a',
+    };
+
+    it('defaults to no FAQ AI capability and uses a private exact binding when enabled', () => {
+      expect(parseApiPrivateBootstrapConfig(intakeEnvironment)).not.toHaveProperty('faqAi');
+      const bootstrap = parseApiPrivateBootstrapConfig(managedFaqAiEnvironment);
+      expect(bootstrap.query.mode).toBe('intake-compat');
+      expect(bootstrap.faqAi).toEqual({ kind: 'managed-menokin-product', tenantId: 'tenant-a', appId: 'app-a', sourceId: 'source-a' });
+      expect(Object.isFrozen(bootstrap.faqAi)).toBe(true);
+      expect(parseApiRuntimeConfig(managedFaqAiEnvironment)).not.toHaveProperty('faqAi');
+    });
+
+    it('refuses partial, malformed and incompatible FAQ AI options', () => {
+      expectPrivateConfigIssue({ ...managedFaqAiEnvironment, INTAKE_FAQ_AI_MODE: undefined }, 'INTAKE_FAQ_AI_MODE', 'missing');
+      expectPrivateConfigIssue({ ...managedFaqAiEnvironment, INTAKE_FAQ_AI_TENANT_ID: undefined }, 'INTAKE_FAQ_AI_TENANT_ID', 'missing');
+      expectPrivateConfigIssue({ ...managedFaqAiEnvironment, INTAKE_FAQ_AI_APP_ID: ' app-a' }, 'INTAKE_FAQ_AI_APP_ID', 'invalid');
+      expectPrivateConfigIssue({ ...managedFaqAiEnvironment, INTAKE_FAQ_AI_SOURCE_ID: '*' }, 'INTAKE_FAQ_AI_SOURCE_ID', 'invalid');
+      expectPrivateConfigIssue({ ...managedFaqAiEnvironment, INTAKE_WORKER_DATABASE_URL: undefined }, 'INTAKE_WORKER_DATABASE_URL', 'missing');
+      for (const invalid of [
+        { INTAKE_FAQ_AI_MODE: 'true' }, { CUSTOMER_AGENT_PROFILE: 'test' }, { AUTH_MODE: 'mock' },
+        { AUTH_SESSION_MODE: undefined }, { CUSTOMER_AGENT_QUERY_MODE: 'unified' },
+      ]) {
+        expectPrivateConfigIssue({ ...managedFaqAiEnvironment, ...invalid }, 'INTAKE_FAQ_AI_MODE', 'invalid');
+      }
+    });
+
     it.each([undefined, 'unified', 'intake-compat'])('parses the complete intake group for mode %s', (mode) => {
       const config = parseApiPrivateBootstrapConfig({
         ...intakeEnvironment, CUSTOMER_AGENT_QUERY_MODE: mode,

@@ -1,0 +1,925 @@
+{
+  "securitySchemes": {
+    "FaqAiRunner": {
+      "type": "apiKey",
+      "in": "header",
+      "name": "X-Faq-Ai-Runner",
+      "description": "受管运行通道的 43 字符 base64url 凭证。服务端从登记读取身份、模型及租户、应用和来源范围。"
+    }
+  },
+  "paths": {
+    "/v1/intake/faq-ai/edits": {
+      "post": {
+        "operationId": "recordFaqAiEdit",
+        "summary": "受信运行通道送审产品 FAQ 改稿",
+        "description": "由受管运行器发起。服务端重新授权并核对已有候选完整键、新上传对象及摘要。成功解析后将运行归属与新版本关联。已受理的运行和相同输入恢复原任务及其状态，改动输入一律冲突。",
+        "tags": [
+          "content-intake"
+        ],
+        "security": [
+          {
+            "ProductSession": [],
+            "FaqAiRunner": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回已完成的解析状态。仅 validated 带有完整新候选键。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaqAiEditReceipt"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已受理，使用同一 runId 和输入恢复 reading 或 parsing 状态。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaqAiEditPendingReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或正文无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "产品会话未认证或已失效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "产品会话的身份事实不可用，或事务授权已到期。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或当前操作者无权限。缺少、无效或越界的运行通道采用同一响应。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "当前候选、冻结计划或运行输入发生冲突。开发宿主收到非 FAQ 默认合同协商时返回 CONFLICT / UPGRADE_REQUIRED。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "请求超过字节预算，整次拒绝。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "既有候选接收或解析预算已达限制。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务端无法完成请求。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "服务不可用或结果未知。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FaqAiEditSubmission"
+              }
+            }
+          }
+        },
+        "x-max-request-bytes": 65536,
+        "parameters": [
+          {
+            "name": "X-Intake-Contract-Set",
+            "in": "header",
+            "required": false,
+            "description": "省略即进入开发宿主的 FAQ 默认视图。指定时使用该宿主已核验的 legacy intake header。开发候选未分配独立合同集 ID。",
+            "schema": {
+              "type": "string",
+              "const": "cs-ai-c11-openapi-1.24.0-schema-1.29-75e1889efee9"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/intake/faq-ai/reviews": {
+      "post": {
+        "operationId": "recordFaqAiReview",
+        "summary": "记录本轮产品 FAQ 的 AI 逐条判断",
+        "description": "Menokin 普通产品 FAQ。提交的完整键、阶段、抽样清单摘要及逐条内容摘要须符合服务端冻结计划。服务端计算 AI 状态并保存完整轮次。关键稿和既有人工发布质量门继续由人工合同处理。",
+        "tags": [
+          "content-intake"
+        ],
+        "security": [
+          {
+            "ProductSession": [],
+            "FaqAiRunner": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回当前授权的证据或原操作结果。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaqAiReviewReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或正文无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "产品会话未认证或已失效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "产品会话的身份事实不可用，或事务授权已到期。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或当前操作者无权限。缺少、无效或越界的运行通道采用同一响应。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "当前候选、冻结计划或运行输入发生冲突。开发宿主收到非 FAQ 默认合同协商时返回 CONFLICT / UPGRADE_REQUIRED。 关键稿返回 HUMAN_REVIEW_REQUIRED。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "请求超过字节预算，整次拒绝。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务端无法完成请求。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "服务不可用或结果未知。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FaqAiReviewSubmission"
+              }
+            }
+          }
+        },
+        "x-max-request-bytes": 8388608,
+        "parameters": [
+          {
+            "name": "X-Intake-Contract-Set",
+            "in": "header",
+            "required": false,
+            "description": "省略即进入开发宿主的 FAQ 默认视图。指定时使用该宿主已核验的 legacy intake header。开发候选未分配独立合同集 ID。",
+            "schema": {
+              "type": "string",
+              "const": "cs-ai-c11-openapi-1.24.0-schema-1.29-75e1889efee9"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/intake/faq-ai/evidence/{candidateId}/{version}": {
+      "get": {
+        "operationId": "readFaqAiEvidence",
+        "summary": "读取产品 FAQ 的 AI 和人工质量归属",
+        "description": "只接受 ProductSession。使用完整候选键重新核对读取权限。历史证据可以回读，过期版本使用 current=false。结果区分人类操作者、非登录 AI 身份、历史人工质量状态及本轮 AI 判断。",
+        "tags": [
+          "content-intake"
+        ],
+        "security": [
+          {
+            "ProductSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "返回当前授权的证据或原操作结果。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FaqAiEvidence"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或正文无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "产品会话未认证或已失效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "产品会话的身份事实不可用，或事务授权已到期。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "资源不存在或当前操作者无权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "当前候选、冻结计划或运行输入发生冲突。开发宿主收到非 FAQ 默认合同协商时返回 CONFLICT / UPGRADE_REQUIRED。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "服务端无法完成请求。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "服务不可用或结果未知。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntakeError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "candidateId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IntakeId"
+            }
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IntakeVersion"
+            }
+          },
+          {
+            "name": "digest",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/FaqAiSha256"
+            }
+          },
+          {
+            "name": "X-Intake-Contract-Set",
+            "in": "header",
+            "required": false,
+            "description": "省略即进入开发宿主的 FAQ 默认视图。指定时使用该宿主已核验的 legacy intake header。开发候选未分配独立合同集 ID。",
+            "schema": {
+              "type": "string",
+              "const": "cs-ai-c11-openapi-1.24.0-schema-1.29-75e1889efee9"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "schemas": {
+    "FaqAiSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "FaqAiPhase": {
+      "type": "string",
+      "enum": [
+        "initial",
+        "expanded"
+      ]
+    },
+    "FaqAiCompletedQualityState": {
+      "type": "string",
+      "enum": [
+        "expansion_required",
+        "passed",
+        "revision_required",
+        "blocked"
+      ]
+    },
+    "FaqAiQualityState": {
+      "type": "string",
+      "enum": [
+        "not_frozen",
+        "initial_required",
+        "expansion_required",
+        "passed",
+        "revision_required",
+        "blocked"
+      ]
+    },
+    "FaqAiEditSubmission": {
+      "type": "object",
+      "required": [
+        "runId",
+        "priorKey",
+        "sourceId",
+        "sourceVersion",
+        "baseReleaseId",
+        "objectId",
+        "objectSha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "priorKey": {
+          "$ref": "#/components/schemas/IntakeCandidateKey"
+        },
+        "sourceId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "sourceVersion": {
+          "$ref": "#/components/schemas/IntakeVersion"
+        },
+        "baseReleaseId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+        },
+        "objectId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "objectSha256": {
+          "$ref": "#/components/schemas/FaqAiSha256"
+        }
+      }
+    },
+    "FaqAiEditReceipt": {
+      "type": "object",
+      "required": [
+        "jobId",
+        "state",
+        "key",
+        "reportObjectId"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "jobId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "validated",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "key": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/IntakeCandidateKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reportObjectId": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/IntakeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "const": "validated"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/IntakeCandidateKey"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "key": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "FaqAiReviewSubmission": {
+      "type": "object",
+      "required": [
+        "runId",
+        "key",
+        "phase",
+        "selectionManifestHash",
+        "checks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "key": {
+          "$ref": "#/components/schemas/IntakeCandidateKey"
+        },
+        "phase": {
+          "$ref": "#/components/schemas/FaqAiPhase"
+        },
+        "selectionManifestHash": {
+          "$ref": "#/components/schemas/FaqAiSha256"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/IntakeQualityCheck"
+          },
+          "maxItems": 5000,
+          "x-unique-by": [
+            "scriptId"
+          ],
+          "minItems": 1
+        }
+      }
+    },
+    "FaqAiReviewReceipt": {
+      "type": "object",
+      "required": [
+        "runId",
+        "key",
+        "phase",
+        "state"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "key": {
+          "$ref": "#/components/schemas/IntakeCandidateKey"
+        },
+        "phase": {
+          "$ref": "#/components/schemas/FaqAiPhase"
+        },
+        "state": {
+          "$ref": "#/components/schemas/FaqAiCompletedQualityState"
+        }
+      },
+      "if": {
+        "properties": {
+          "phase": {
+            "const": "expanded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "enum": [
+              "passed",
+              "revision_required",
+              "blocked"
+            ]
+          }
+        }
+      }
+    },
+    "FaqAiOperator": {
+      "type": "object",
+      "required": [
+        "principalId",
+        "factsVersion",
+        "revocationGeneration"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "principalId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "factsVersion": {
+          "$ref": "#/components/schemas/IntakeVersion"
+        },
+        "revocationGeneration": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "FaqAiRun": {
+      "type": "object",
+      "required": [
+        "runId",
+        "identityId",
+        "modelId",
+        "tenantId",
+        "appId",
+        "sourceId",
+        "operator",
+        "recordedAt"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "identityId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "modelId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "tenantId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "appId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "sourceId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "operator": {
+          "$ref": "#/components/schemas/FaqAiOperator"
+        },
+        "recordedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 35
+        }
+      }
+    },
+    "FaqAiEditEvidence": {
+      "type": "object",
+      "required": [
+        "run",
+        "priorKey",
+        "objectId",
+        "objectSha256",
+        "humanContributors"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "run": {
+          "$ref": "#/components/schemas/FaqAiRun"
+        },
+        "priorKey": {
+          "$ref": "#/components/schemas/IntakeCandidateKey"
+        },
+        "objectId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "objectSha256": {
+          "$ref": "#/components/schemas/FaqAiSha256"
+        },
+        "humanContributors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/IntakeId"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "FaqAiReviewRound": {
+      "type": "object",
+      "required": [
+        "run",
+        "phase",
+        "selectionManifestHash",
+        "checks",
+        "state"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "run": {
+          "$ref": "#/components/schemas/FaqAiRun"
+        },
+        "phase": {
+          "$ref": "#/components/schemas/FaqAiPhase"
+        },
+        "selectionManifestHash": {
+          "$ref": "#/components/schemas/FaqAiSha256"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/IntakeQualityCheck"
+          },
+          "maxItems": 5000,
+          "x-unique-by": [
+            "scriptId"
+          ],
+          "minItems": 1
+        },
+        "state": {
+          "$ref": "#/components/schemas/FaqAiCompletedQualityState"
+        }
+      },
+      "if": {
+        "properties": {
+          "phase": {
+            "const": "expanded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "enum": [
+              "passed",
+              "revision_required",
+              "blocked"
+            ]
+          }
+        }
+      }
+    },
+    "FaqAiReviewEvidence": {
+      "type": "object",
+      "required": [
+        "state",
+        "rounds"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "$ref": "#/components/schemas/FaqAiEvidenceQualityState"
+        },
+        "rounds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/FaqAiReviewRound"
+          },
+          "maxItems": 2
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "not_applicable",
+              "not_frozen",
+              "initial_required"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "rounds": {
+            "maxItems": 0
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "rounds": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    "FaqAiEvidence": {
+      "type": "object",
+      "required": [
+        "key",
+        "current",
+        "edit",
+        "review",
+        "humanQualityState"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "$ref": "#/components/schemas/IntakeCandidateKey"
+        },
+        "current": {
+          "type": "boolean"
+        },
+        "edit": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/FaqAiEditEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review": {
+          "$ref": "#/components/schemas/FaqAiReviewEvidence"
+        },
+        "humanQualityState": {
+          "$ref": "#/components/schemas/FaqAiQualityState"
+        }
+      }
+    },
+    "FaqAiEditPendingReceipt": {
+      "type": "object",
+      "required": [
+        "jobId",
+        "state",
+        "key",
+        "reportObjectId"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "jobId": {
+          "$ref": "#/components/schemas/IntakeId"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "reading",
+            "parsing"
+          ]
+        },
+        "key": {
+          "type": "null"
+        },
+        "reportObjectId": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/IntakeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "FaqAiEvidenceQualityState": {
+      "type": "string",
+      "enum": [
+        "not_applicable",
+        "not_frozen",
+        "initial_required",
+        "expansion_required",
+        "passed",
+        "revision_required",
+        "blocked"
+      ]
+    }
+  }
+}

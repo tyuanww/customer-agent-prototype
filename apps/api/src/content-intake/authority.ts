@@ -24,7 +24,7 @@ export const LIVE_ALLOCATION_GRANTS_SQL = `
       AND parent.revoked_at IS NULL AND parent.starts_at<=stamp.at AND stamp.at<parent.expires_at
     ))`;
 
-export async function source(client: IntakeTransaction, id: string): Promise<Source> {
+export async function source(client: Pick<IntakeTransaction, 'query'>, id: string): Promise<Source> {
   const { rows } = await client.query<{ scope_id: string; tenant_id: string; app_id: string; brand_id: string;
     shop_id: string | null; domain: Scope['domain']; current_mapping_version: string;
     template_version: string; rule_version: string; mapping_version: string; structure_digest: string; mode: string }>(`

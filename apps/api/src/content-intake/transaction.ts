@@ -6,6 +6,7 @@ import type { AuthenticatedUser } from '../auth-service.js';
 import { authenticatedProductSession } from '../product-auth-service.js';
 import { canonicalJson, type CanonicalJsonValue } from '../idempotency.js';
 import { intakeView } from './contract-view.js';
+import type { FaqAiScope } from '../runtime-config/faq-ai.js';
 
 export type Reason = components['schemas']['IntakeFailure']['details']['reason'] | 'SOP_MAPPING_REQUIRED' | 'SOP_GRAPH_INVALID'
   | 'SOP_DEPENDENCY_INVALID' | 'SOP_MEDIA_UNAVAILABLE' | 'SOP_RELEASE_CHANGED' | 'SOP_SNAPSHOT_INVALID';
@@ -23,6 +24,7 @@ type Queryable = Pick<PoolClient, 'query'>;
 /** Policy owners register the validity they consumed. The transaction owner checks
  * the earliest deadline after all writes, including the receipt, before COMMIT. */
 export type IntakeTransaction = Queryable & {
+  faqAiPublication?: FaqAiScope;
   validUntil: (deadline: number) => void;
   /** Register a database-only invariant check under this transaction's lock.
    * Runs after work/receipt writes and before final authority/time checks. */
@@ -148,7 +150,7 @@ export async function intakeReplay<T>(client: Queryable, actor: Principal, comma
  * Every writer takes the existing global content lock first; no remote I/O in callbacks. */
 export function createIntakeTransactions(pool: IntakePool,
   report: (diagnosticId: string, error: unknown) => void = () => undefined,
-  options: { requireProductSession?: boolean } = {}) {
+  options: { requireProductSession?: boolean; faqAiPublication?: FaqAiScope } = {}) {
   return async function run<T>(actor: AuthenticatedUser, command: string,
     request: CanonicalJsonValue | null, operationId: string | null,
     work: (client: IntakeTransaction, actor: Principal) => Promise<T>,
@@ -167,6 +169,7 @@ export function createIntakeTransactions(pool: IntakePool,
       let authorityDeadline = Infinity;
       const finalChecks: (() => Promise<void>)[] = [];
       const transaction: IntakeTransaction = { query: client.query.bind(client),
+        ...(options.faqAiPublication ? { faqAiPublication: options.faqAiPublication } : {}),
         beforeCommit(check) { finalChecks.push(check); },
         validUntil(until) {
           if (!Number.isFinite(until)) throw new IntakeRejection('PERMISSION_CHANGED');

@@ -6,6 +6,7 @@ import { canonical, digest, materialFromParse } from './material.js';
 import { authorize, source, type Source } from './authority.js';
 import { clock, IntakeRejection, principal, type IntakeTransaction, type Principal } from './transaction.js';
 import { intakeView } from './contract-view.js';
+import { isFaqAiSource } from './faq-ai/scope.js';
 
 type C = components['schemas'];
 export type Job = { job_id: string; source_id: string; object_id: string; actor_id: string;
@@ -96,11 +97,14 @@ export async function receive(client: IntakeTransaction, actor: Principal, sourc
 }
 
 export async function readCandidate(client: IntakeTransaction, actor: Principal, id: string, version: number,
-  action: C['IntakeAction'] = 'content-manage'): Promise<C['IntakeCandidate']> {
+  action: C['IntakeAction'] = 'content-manage', expectedSourceId?: string): Promise<C['IntakeCandidate']> {
   const address = (await client.query<{ source_id: string; canonical_encoding: string }>(
     'SELECT source_id,canonical_encoding FROM content_intake.candidate_versions WHERE candidate_id=$1 AND version=$2', [id, version])).rows[0];
-  if (!address) throw new IntakeRejection('SCOPE_DENIED', 'NOT_FOUND');
-  await authorize(client, actor, action, await source(client, address.source_id));
+  if (!address || (expectedSourceId !== undefined && address.source_id !== expectedSourceId)) {
+    throw new IntakeRejection('SCOPE_DENIED', 'NOT_FOUND');
+  }
+  const src = await source(client, address.source_id);
+  await authorize(client, actor, action, src);
   if (address.canonical_encoding === 'candidate-sop-resource-disable-v1' && intakeView() !== 'resource-disable'
     || address.canonical_encoding === 'candidate-sop-task-graph-v2' && intakeView() !== 'graph') throw new IntakeRejection('UPGRADE_REQUIRED');
   const { rows } = await client.query<{ value: unknown }>(`SELECT jsonb_build_object(
@@ -113,12 +117,16 @@ export async function readCandidate(client: IntakeTransaction, actor: Principal,
     WHERE c.candidate_id=$1 AND c.version=$2`, [id, version]);
   const view = parseContractSchema('IntakeCandidate', rows[0]!.value);
   if (!['awaiting-evidence', 'ready'].includes(view.state)) return view;
+  const faqAi = client.faqAiPublication;
+  const aiQuality = faqAi !== undefined && isFaqAiSource(src, faqAi);
   // Readiness is a projection of current evidence, never a cached permission.
   // Merely reading it does not renew approval validity or change its history.
   const facts = (await client.query<{ source_ok: boolean; base_ok: boolean; approval_state: string | null;
-    quality_state: string; fresh: boolean | null; reviewer_until: Date | null; reviewer_enabled: boolean | null }>(`SELECT
+    quality_passed: boolean; fresh: boolean | null; reviewer_until: Date | null; reviewer_enabled: boolean | null }>(`SELECT
       s.current_mapping_version=c.source_version AND s.mode='v2-preview' AS source_ok,
-      content_intake.quality_state(c.candidate_id,c.version) AS quality_state,
+      ${aiQuality
+        ? 'intake_faq_ai.publication_quality_passed(c.candidate_id,c.version)'
+        : "content_intake.quality_state(c.candidate_id,c.version)='passed'"} AS quality_passed,
       c.base_release_id IS NOT DISTINCT FROM (SELECT current_release_id FROM public.content_current WHERE id=1) AS base_ok,
       f.state AS approval_state, f.checked_at<=clock_timestamp() AND clock_timestamp()<f.valid_until AS fresh,
       content_intake.authorization_deadline(f.reviewer_id,'review',c.scope_id,c.source_id,clock_timestamp()) AS reviewer_until,
@@ -139,14 +147,14 @@ export async function readCandidate(client: IntakeTransaction, actor: Principal,
     else if (!facts.fresh) reasons.push(view.approvalEvidenceVersion ? 'APPROVAL_UNAVAILABLE' : 'AWAITING_APPROVAL');
     else if (facts.approval_state !== 'approved') reasons.push('AWAITING_APPROVAL');
     else if (!facts.reviewer_until || !facts.reviewer_enabled) reasons.push('PERMISSION_CHANGED');
-  } else if (facts.quality_state !== 'passed') reasons.push('QUALITY_NOT_PASSED');
+  } else if (!facts.quality_passed) reasons.push('QUALITY_NOT_PASSED');
   return { ...view, state: reasons.length ? 'awaiting-evidence' : 'ready', readinessReasons: reasons };
 }
 
 /** Exact key and source authorization before any material or review package leaves the DB. */
 export async function candidateContext(client: IntakeTransaction, actor: Principal, key: C['IntakeCandidateKey'],
-  action: C['IntakeAction'], mutable = false) {
-  const view = await readCandidate(client, actor, key.candidateId, key.version, action);
+  action: C['IntakeAction'], mutable = false, expectedSourceId?: string) {
+  const view = await readCandidate(client, actor, key.candidateId, key.version, action, expectedSourceId);
   if (view.key.digest !== key.digest) throw new IntakeRejection('MATERIAL_CHANGED');
   if (mutable && !['awaiting-evidence','ready'].includes(view.state)) throw new IntakeRejection(view.state === 'published' ? 'ALREADY_PUBLISHED' : 'MATERIAL_CHANGED');
   const row = (await client.query<{ material: unknown }>('SELECT material FROM content_intake.candidate_versions WHERE candidate_id=$1 AND version=$2',
