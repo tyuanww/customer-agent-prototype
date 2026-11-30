@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { ContentIntakePermissions } from '../../src/main/content-intake-permissions';
 import { PageUseReader, sopUseFromCatalog } from '../../src/main/page-use';
-import { ProductHttpError } from '../../src/main/product-http';
+import { ProductHttp, ProductHttpError } from '../../src/main/product-http';
 import type { ProductSession } from '../../src/main/product-session';
 import {
   canManageAccounts,
@@ -296,6 +296,52 @@ it('opens account-only settings for a server-confirmed seat administrator withou
     expect(fixture.requests.map((request) => request.path)).toContain('/v1/access/settings');
     expect(fixture.requests.some((request) => request.path.startsWith('/v1/intake/sources?'))).toBe(false);
     expect(fixture.requests.some((request) => request.path.startsWith('/v1/intake/principals?'))).toBe(false);
+  } finally {
+    reader.dispose();
+  }
+});
+
+it('reads the password status and falls back only for an unregistered route on an older server', async () => {
+  const fixture = intakePermissionsData([], { canManageSeats: true });
+  const paths: string[] = [];
+  const statusPath = '/v1/intake/seats/status';
+  const listPath = '/v1/intake/seats';
+  const seat = { displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true };
+  let statusResponse = Response.json({ seats: [{ ...seat, credentialStatus: 'configured' }] });
+  const http = new ProductHttp('http://127.0.0.1:3100', async (input) => {
+    const pathname = new URL(String(input)).pathname;
+    paths.push(pathname);
+    return pathname === statusPath ? statusResponse : Response.json({ seats: [seat] });
+  });
+  const session = {
+    ...fixture.session,
+    request: (epoch: number, requestPath: string, options: Parameters<typeof fixture.session.request>[2]) => {
+      if (requestPath === statusPath || requestPath === listPath) return http.request(requestPath);
+      return fixture.session.request(epoch, requestPath, options);
+    },
+  };
+  const reader = new PageUseReader(session as unknown as ProductSession, new ContentIntakePermissions(session));
+  try {
+    await vi.waitFor(() => expect(canManageAccounts(reader.current())).toBe(true));
+    await expect(reader.listSeats(1)).resolves.toEqual({ seats: [{ ...seat, credentialStatus: 'configured' }] });
+    expect(paths.splice(0)).toEqual([statusPath]);
+
+    const missingRoute = { message: `Route GET:${statusPath} not found`, error: 'Not Found', statusCode: 404 };
+    statusResponse = Response.json(missingRoute, { status: 404 });
+    await expect(reader.listSeats(1)).resolves.toEqual({ seats: [{ ...seat, credentialStatus: 'unavailable' }] });
+    expect(paths.splice(0)).toEqual([statusPath, listPath]);
+
+    for (const response of [
+      Response.json({ error: { code: 'NOT_FOUND', details: { reason: 'SCOPE_DENIED' } } }, { status: 404 }),
+      Response.json(missingRoute, { status: 410 }),
+      Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 }),
+      Response.json({ seats: [seat] }),
+      Response.json({ seats: [{ ...seat, credentialStatus: 'configured', hash: 'synthetic-secret' }] }),
+    ]) {
+      statusResponse = response;
+      await expect(reader.listSeats(1)).rejects.toBeInstanceOf(ProductHttpError);
+      expect(paths.splice(0)).toEqual([statusPath]);
+    }
   } finally {
     reader.dispose();
   }

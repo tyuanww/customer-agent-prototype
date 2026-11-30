@@ -177,6 +177,7 @@ export const PROTECTED_ROUTE_POLICIES = createRoutePolicyRegistry([
   ['PATCH /v1/intake/grants/:grantId', requires('grants-manage')],
   ['GET /v1/intake/seats/administration', requires('accounts-manage')],
   ['GET /v1/intake/seats', requires('accounts-manage')],
+  ['GET /v1/intake/seats/status', requires('accounts-manage')],
   ['POST /v1/intake/seats', requires('accounts-manage')],
   ['POST /v1/intake/seats/:username/password', requires('accounts-manage')],
   ['DELETE /v1/intake/seats/:username', requires('accounts-manage')],

@@ -1,9 +1,10 @@
 import { SOURCE_CONFIRMATION_HEADER } from '@customer-agent/content-intake';
-import { PRODUCT_ERRORS, type ProductErrorCode } from '../shared/product-session.ts';
+import { exactKeys, PRODUCT_ERRORS, type ProductErrorCode } from '../shared/product-session.ts';
 import { desktopFetch } from './desktop-fetch.ts';
 
 export class ProductHttpError extends Error {
-  constructor(readonly code: ProductErrorCode, readonly reason?: string) { super(PRODUCT_ERRORS[code]); }
+  constructor(readonly code: ProductErrorCode, readonly reason?: string,
+    readonly response?: Readonly<{ status: number; routeMissing: boolean }>) { super(PRODUCT_ERRORS[code]); }
 }
 /** Only configured loopback origins; no userinfo, path, fragment, query or implicit ports. */
 export function loopbackOrigin(value: string): string {
@@ -89,11 +90,11 @@ export class ProductHttp {
       };
       if (response.status === 304) { await response.body?.cancel(); return { status: 304, value: null, ...meta }; }
       if (!response.ok) {
-        const failure = await mapFailure(response);
+        const failure = await mapFailure(response, method, path);
         // Paths may contain login/qualification IDs; queries may contain cursors.
         // Log only controlled diagnostics, never URL, payload or provider text.
         console.info(`[desktop] product-http ${response.status} ${failure.code} ${String(Date.now() - started)}ms`);
-        throw new ProductHttpError(failure.code, failure.reason);
+        throw new ProductHttpError(failure.code, failure.reason, { status: response.status, routeMissing: failure.routeMissing });
       }
       if (extra['x-intake-contract-set'] && response.headers.get('x-intake-contract-set') !== extra['x-intake-contract-set']) {
         await response.body?.cancel(); throw new ProductHttpError('VALIDATION');
@@ -149,12 +150,17 @@ async function readBytes(response: Response, maxBytes: number, signal?: AbortSig
   } finally { signal?.removeEventListener('abort', cancel); reader.releaseLock(); }
   return Buffer.concat(chunks);
 }
-async function mapFailure(response: Response): Promise<{ code: ProductErrorCode; reason?: string }> {
+async function mapFailure(response: Response, method: string, path: string): Promise<{ code: ProductErrorCode; reason?: string; routeMissing: boolean }> {
   const codes: Record<number, ProductErrorCode> = { 400: 'VALIDATION', 401: 'UNAUTHORIZED', 403: 'FORBIDDEN', 404: 'GONE', 409: 'CONFLICT', 410: 'GONE', 413: 'VALIDATION', 429: 'RATE_LIMITED', 503: 'OVERLOADED' };
   let mapped = codes[response.status] ?? 'UNAVAILABLE';
   let reason: string | undefined;
+  let routeMissing = false;
   try {
-    const parsed = JSON.parse(await readBounded(response)) as { code?: unknown; error?: { code?: unknown; message?: unknown; details?: { reason?: unknown } } };
+    const value: unknown = JSON.parse(await readBounded(response));
+    // Fastify's unregistered-route response is distinct from an application NOT_FOUND.
+    routeMissing = response.status === 404 && exactKeys(value, ['message', 'error', 'statusCode'])
+      && value.error === 'Not Found' && value.statusCode === 404 && value.message === `Route ${method}:${path} not found`;
+    const parsed = value as { code?: unknown; error?: { code?: unknown; message?: unknown; details?: { reason?: unknown } } };
     if (typeof parsed?.error?.details?.reason === 'string') reason = parsed.error.details.reason;
     if (response.status === 422 && parsed?.code === 'SOP_BLOCKED') reason = parsed.code;
     if (response.status === 409 && (parsed?.code === 'SOP_STALE' || parsed?.code === 'IDEMPOTENCY_CONFLICT'
@@ -168,5 +174,5 @@ async function mapFailure(response: Response): Promise<{ code: ProductErrorCode;
     if (response.status === 404 && parsed?.error?.code === 'NOT_FOUND' && reason === undefined) reason = 'NOT_FOUND';
     if (reason === 'SOURCE_GATE_NOT_READY') mapped = 'SOURCE_GATE_NOT_READY';
   } catch { await response.body?.cancel().catch(() => undefined); }
-  return reason === undefined ? { code: mapped } : { code: mapped, reason };
+  return reason === undefined ? { code: mapped, routeMissing } : { code: mapped, reason, routeMissing };
 }

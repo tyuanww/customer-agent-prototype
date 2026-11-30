@@ -14,11 +14,16 @@ export type SeatAccountRecord = {
   enabled: boolean;
 };
 
+export type SeatCredentialStatus = 'configured' | 'not-configured' | 'unavailable';
+export type SeatAccountStatusRecord = SeatAccountRecord & { credentialStatus: SeatCredentialStatus };
+export const SEAT_CREATED_WITHOUT_PASSWORD = '账号已创建，密码未能确认写入。';
+
 export type SeatAccountReply =
-  | { ok: true; action: 'list'; seats: SeatAccountRecord[] }
+  | { ok: true; action: 'list'; seats: SeatAccountStatusRecord[] }
   | { ok: true; action: 'create'; seat: SeatAccountRecord }
   | { ok: true; action: 'reset'; username: string }
   | { ok: true; action: 'disable'; username: string }
+  | { ok: false; kind: 'created-without-password'; username: string; message: typeof SEAT_CREATED_WITHOUT_PASSWORD }
   | { ok: false; message: string };
 
 export type SeatAccountApi = {
@@ -43,53 +48,25 @@ export function isSeatAccountIntent(value: unknown): value is SeatAccountIntent 
     && text(record.post) && isIntakePost(record.post);
 }
 
-const SEAT_FAILURES = [
-  '没有可授权的人。',
-  '请选择岗位。',
-  '请设定密码。',
-  '人员没有写入，已停止。',
-  '口令没有写入，已停止。',
-  '账号没有保存。',
-  '账号没有读取。',
-  '账号输入无效。',
-] as const;
+const SEAT_FIELDS = ['displayName', 'username', 'post', 'enabled'] as const;
 
-function seatFailure(message: string): message is (typeof SEAT_FAILURES)[number] {
-  return (SEAT_FAILURES as readonly string[]).includes(message);
+export function isSeatAccountUsername(value: unknown): value is string {
+  return text(value) && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 }
 
-function seatRecord(value: unknown): { displayName: string; username: string; post: IntakePost; enabled: boolean } | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const row = value as Record<string, unknown>;
-  if (!exactKeys(row, ['displayName', 'username', 'post', 'enabled'])) return null;
-  if (!text(row.displayName) || !text(row.username) || !text(row.post) || !isIntakePost(row.post) || typeof row.enabled !== 'boolean') return null;
+function seatFields(row: Record<string, unknown>): SeatAccountRecord | null {
+  if (!text(row.displayName) || !isSeatAccountUsername(row.username) || !text(row.post) || !isIntakePost(row.post) || typeof row.enabled !== 'boolean') return null;
   return { displayName: row.displayName, username: row.username, post: row.post, enabled: row.enabled };
 }
 
-export function seatAccountReply(value: unknown): SeatAccountReply | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  if (record.ok === false) {
-    if (!exactKeys(record, ['ok', 'message']) || !text(record.message) || !seatFailure(record.message)) return null;
-    return { ok: false, message: record.message };
-  }
-  if (record.ok !== true || !text(record.action)) return null;
-  if (record.action === 'list') {
-    if (!exactKeys(record, ['ok', 'action', 'seats']) || !Array.isArray(record.seats)) return null;
-    const seats: SeatAccountRecord[] = [];
-    for (const item of record.seats) {
-      const seat = seatRecord(item);
-      if (!seat) return null;
-      seats.push(seat);
-    }
-    return { ok: true, action: 'list', seats };
-  }
-  if (record.action === 'reset' || record.action === 'disable') {
-    if (!exactKeys(record, ['ok', 'action', 'username']) || !text(record.username)) return null;
-    return { ok: true, action: record.action, username: record.username };
-  }
-  if (record.action !== 'create' || !exactKeys(record, ['ok', 'action', 'seat'])) return null;
-  const seat = seatRecord(record.seat);
-  if (!seat) return null;
-  return { ok: true, action: 'create', seat };
+export function parseSeatAccountRecord(value: unknown): SeatAccountRecord | null {
+  return exactKeys(value, SEAT_FIELDS) ? seatFields(value) : null;
+}
+
+export function parseSeatAccountStatus(value: unknown): SeatAccountStatusRecord | null {
+  if (!exactKeys(value, [...SEAT_FIELDS, 'credentialStatus'])) return null;
+  const { credentialStatus } = value;
+  if (credentialStatus !== 'configured' && credentialStatus !== 'not-configured' && credentialStatus !== 'unavailable') return null;
+  const seat = seatFields(value);
+  return seat ? { ...seat, credentialStatus } : null;
 }

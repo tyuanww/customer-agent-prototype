@@ -13,7 +13,8 @@ import {
   type SettingsUse,
   type SopUse,
 } from '../shared/page-use';
-import type { SeatAccountRecord } from '../shared/seat-account-intent';
+import { parseSeatAccountRecord, parseSeatAccountStatus, type SeatAccountStatusRecord } from '../shared/seat-account-intent';
+import { exactKeys } from '../shared/product-session';
 import type { ContentIntakePermissions } from './content-intake-permissions';
 import { ProductHttpError } from './product-http';
 import type { ProductSession } from './product-session';
@@ -28,7 +29,9 @@ export type CatalogOutcome =
   | { readonly kind: 'unauthorized' }
   | { readonly kind: 'unavailable' };
 
-export type SeatList = { readonly seats: readonly SeatAccountRecord[] };
+export type SeatList = { readonly seats: readonly SeatAccountStatusRecord[] };
+
+const SEAT_LIST_OPTIONS = { method: 'GET', maxResponseBytes: 262_144 };
 
 export function sopUseFromCatalog(outcome: CatalogOutcome): Exclude<SopUse, { state: 'pending' }> {
   if (outcome.kind === 'forbidden' || outcome.kind === 'unauthorized') return { state: 'closed' };
@@ -88,17 +91,9 @@ function isOpenGrant(value: OpenGrant | PermissionsUse): value is OpenGrant {
   return value.state === 'open' && openGrantBrand in value;
 }
 
-function seatRow(value: unknown): SeatAccountRecord | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const row = value as Record<string, unknown>;
-  if (typeof row.displayName !== 'string' || typeof row.username !== 'string'
-    || typeof row.post !== 'string' || typeof row.enabled !== 'boolean') return null;
-  return {
-    displayName: row.displayName,
-    username: row.username,
-    post: row.post as SeatAccountRecord['post'],
-    enabled: row.enabled,
-  };
+function legacySeatStatus(value: unknown): SeatAccountStatusRecord | null {
+  const seat = parseSeatAccountRecord(value);
+  return seat ? { ...seat, credentialStatus: 'unavailable' } : null;
 }
 
 export class PageUseReader {
@@ -231,14 +226,24 @@ export class PageUseReader {
 
   async listSeats(epoch: number): Promise<SeatList | { readonly state: 'closed' }> {
     if (!this.accountsAreOpen(epoch)) return { state: 'closed' };
-    const result = await this.session.request(epoch, '/v1/intake/seats', { method: 'GET', maxResponseBytes: 262_144 });
+    let result;
+    let parse = parseSeatAccountStatus;
+    try {
+      result = await this.session.request(epoch, '/v1/intake/seats/status', SEAT_LIST_OPTIONS);
+    } catch (error) {
+      if (!this.accountsAreOpen(epoch)) return { state: 'closed' };
+      if (!(error instanceof ProductHttpError) || !error.response?.routeMissing) throw error;
+      result = await this.session.request(epoch, '/v1/intake/seats', SEAT_LIST_OPTIONS);
+      parse = legacySeatStatus;
+    }
     if (!this.accountsAreOpen(epoch)) return { state: 'closed' };
-    const rows = (result.value as { seats?: unknown }).seats;
-    if (!Array.isArray(rows)) throw new ProductHttpError('UNAVAILABLE');
-    const seats: SeatAccountRecord[] = [];
-    for (const row of rows) {
-      const seat = seatRow(row);
-      if (!seat) throw new ProductHttpError('UNAVAILABLE');
+    if (!exactKeys(result.value, ['seats']) || !Array.isArray(result.value.seats)) throw new ProductHttpError('UNAVAILABLE');
+    const seats: SeatAccountStatusRecord[] = [];
+    const usernames = new Set<string>();
+    for (const row of result.value.seats) {
+      const seat = parse(row);
+      if (!seat || usernames.has(seat.username)) throw new ProductHttpError('UNAVAILABLE');
+      usernames.add(seat.username);
       seats.push(seat);
     }
     if (!this.accountsAreOpen(epoch)) return { state: 'closed' };

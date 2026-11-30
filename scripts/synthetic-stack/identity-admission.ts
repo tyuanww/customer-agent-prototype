@@ -18,13 +18,8 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-
-export type PasswordAccount = Readonly<{
-  username: string;
-  bindingId: string;
-  salt: string;
-  hash: string;
-}>;
+import { parsePasswordAccount, seatBindingIdFor, type PasswordAccount } from '../../apps/api/src/content-intake/seat-password-file.ts';
+export { seatBindingIdFor, type PasswordAccount };
 
 /** Loopback hostnames a request may legitimately carry. */
 const LOOPBACK_HOSTNAMES = Object.freeze(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -115,18 +110,9 @@ export function loadPasswordAccounts(file: string): Map<string, PasswordAccount>
     throw new Error(`identity accounts file must be a JSON array: ${file}`);
   }
   const accounts = new Map<string, PasswordAccount>();
-  for (const row of raw) {
-    if (!row || typeof row !== 'object') continue;
-    const username = Reflect.get(row, 'username');
-    const bindingId = Reflect.get(row, 'bindingId');
-    const salt = Reflect.get(row, 'salt');
-    const hash = Reflect.get(row, 'hash');
-    if (typeof username !== 'string' || typeof bindingId !== 'string'
-      || typeof salt !== 'string' || typeof hash !== 'string') continue;
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(bindingId)) continue;
-    if (!SEAT_USERNAME.test(username) && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(username)) continue;
-    if (!/^[0-9a-f]{32}$/.test(salt) || !/^[0-9a-f]{128}$/.test(hash)) continue;
-    accounts.set(username, Object.freeze({ username, bindingId, salt, hash }));
+  for (const entry of raw) {
+    const row = parsePasswordAccount(entry);
+    if (row) accounts.set(row.username, Object.freeze(row));
   }
   if (accounts.size === 0) {
     throw new Error(`identity accounts file contains no usable account: ${file}`);
@@ -156,15 +142,6 @@ export function passwordMatches(account: PasswordAccount, password: string): boo
 /** Database decision for a non-built-in password binding. A throw is treated as no. */
 export type PasswordBindingAllowed = (bindingId: string) => Promise<boolean>;
 export type SeatBindingEnabled = PasswordBindingAllowed;
-
-const SEAT_USERNAME = /^[A-Za-z0-9_-]{1,64}$/;
-
-/** The binding id `create_seat` derives. A password-file row that names any other
- *  binding is not a seat login, even if the username looks plausible. */
-export function seatBindingIdFor(username: string): string | null {
-  if (!SEAT_USERNAME.test(username)) return null;
-  return `synthetic_seat_${username}`;
-}
 
 export function isSeatBindingId(bindingId: string): boolean {
   if (!bindingId.startsWith('synthetic_seat_')) return false;

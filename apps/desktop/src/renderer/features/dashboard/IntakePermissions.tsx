@@ -7,7 +7,7 @@ import type { PermissionsUse } from '@shared/page-use';
 import { type AsyncResource } from '@shared/async-resource';
 import { DEFAULT_INTAKE_POST, INTAKE_POSTS, intakePostsCoveredBy, isIntakePost, type IntakePost } from '@shared/intake-post-actions';
 import { WORKBENCH_EMPTY } from '@shared/workbench-empty';
-import type { SeatAccountIntent, SeatAccountRecord, SeatAccountReply } from '@shared/seat-account-intent';
+import type { SeatAccountIntent, SeatAccountReply, SeatAccountStatusRecord, SeatCredentialStatus } from '@shared/seat-account-intent';
 import { formatIntakeTime, formatSeatClock, timeoutUntil } from './intake-time';
 import { IntakeAntdTheme } from './intake-antd';
 import { SeatDateTime } from './seat-date-time';
@@ -26,12 +26,18 @@ function A11yTable<RecordType extends object>(props: TableProps<RecordType> & { 
 }
 
 const SEAT_UNAVAILABLE = '账号暂不可用。';
+const PASSWORD_STATUS: Record<SeatCredentialStatus, string> = {
+  configured: '已设置',
+  'not-configured': '未设置',
+  unavailable: '暂无法确认',
+};
 
 function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boolean; createOpen: boolean; setCreateOpen: (open: boolean) => void }) {
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [post, setPost] = useState<IntakePost>(DEFAULT_INTAKE_POST);
+  const [partialCreate, setPartialCreate] = useState<Extract<SeatAccountReply, { kind: 'created-without-password' }> | null>(null);
   const [resetting, setResetting] = useState('');
   const [nextPassword, setNextPassword] = useState('');
   const [disabling, setDisabling] = useState('');
@@ -39,7 +45,7 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
   const [problem, setProblem] = useState('');
   const flight = useRef(false);
   const blocked = disabled || busy;
-  const { resource: seats, reload: refreshSeats } = useAsyncResource<SeatAccountRecord[]>(async () => {
+  const { resource: seats, reload: refreshSeats } = useAsyncResource<SeatAccountStatusRecord[]>(async () => {
     try {
       const reply = await window.dashboardSeats?.command({ action: 'list' });
       if (reply?.ok === false) return { status: 'error', message: reply.message };
@@ -57,7 +63,7 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
     setBusy(true); setProblem('');
     try {
       const reply = await api.command(intent);
-      if (!reply.ok) { setProblem(reply.message); return null; }
+      if (!reply.ok && !('kind' in reply)) setProblem(reply.message);
       return reply;
     } catch {
       setProblem(SEAT_UNAVAILABLE);
@@ -66,14 +72,21 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
   };
   const create = async () => {
     const reply = await send({ action: 'create', displayName: name.trim(), username: username.trim(), password, post });
-    if (reply === null || !reply.ok || reply.action !== 'create') return;
-    setName(''); setUsername(''); setPassword(''); setPost(DEFAULT_INTAKE_POST); setCreateOpen(false);
+    if (reply && !reply.ok && 'kind' in reply) {
+      setPassword('');
+      setPartialCreate(reply);
+      refreshSeats();
+      return;
+    }
+    if (reply?.ok !== true || reply.action !== 'create') return;
+    closeAll();
     refreshSeats();
   };
   const reset = async (login: string) => {
     const reply = await send({ action: 'reset', username: login, password: nextPassword });
     if (reply === null || !reply.ok || reply.action !== 'reset') return;
-    setNextPassword(''); setResetting('');
+    closeAll();
+    refreshSeats();
   };
   const closeReset = () => { setResetting(''); setNextPassword(''); };
   const disable = async (login: string) => {
@@ -94,6 +107,7 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
     setUsername('');
     setPassword('');
     setPost(DEFAULT_INTAKE_POST);
+    setPartialCreate(null);
     closeReset();
     setDisabling('');
   };
@@ -101,7 +115,7 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
     {problem && !createOpen && !resetting && !disabling && <p role="alert">{problem}</p>}
     {seats.status === 'loading' && <WorkbenchLoading rows={5} label="正在读取账号" />}
     {seats.status === 'error' && <WorkbenchFailed message={seats.message} onRetry={blocked ? undefined : refreshSeats} />}
-    {seats.status === 'ready' && <A11yTable<SeatAccountRecord>
+    {seats.status === 'ready' && <A11yTable<SeatAccountStatusRecord>
       aria-label="账号"
       pagination={false}
       rowKey="username"
@@ -112,14 +126,27 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
         { title: '登录名', dataIndex: 'username' },
         { title: '岗位', dataIndex: 'post' },
         { title: '状态', dataIndex: 'enabled', render: (enabled: boolean) => <span className="state"><i className={`dot${enabled ? ' ok' : ''}`} />{enabled ? '使用中' : '已停用'}</span> },
+        { title: '密码状态', key: 'credentialStatus', render: (_value, row) => PASSWORD_STATUS[row.credentialStatus] },
         { title: '操作', key: 'ops', width: 170, render: (_value, row) => row.enabled ? <div className="acts">
           <DeskButton type="text" disabled={blocked} onClick={() => { setProblem(''); setResetting(row.username); setNextPassword(''); setDisabling(''); }}>重置密码</DeskButton>
           <DeskButton type="text" danger disabled={blocked} onClick={() => { setProblem(''); setDisabling(row.username); closeReset(); }}>停用</DeskButton>
         </div> : null },
       ]}
     />}
-    <Modal open={createOpen} title="新建账号" width={440} footer={null} destroyOnHidden transitionName="" maskTransitionName="" onCancel={closeAll}>
-        {problem && <p role="alert">{problem}</p>}
+    <Modal open={createOpen || resetting !== ''} title={resetting ? '重置密码' : '新建账号'} width={440}
+      footer={null} destroyOnHidden transitionName="" maskTransitionName="" onCancel={closeAll}>
+      {problem && <p role="alert">{problem}</p>}
+      {resetting ? <>
+        <p>登录名 {resetting}</p>
+        <div className="fields"><label>新密码<Input.Password autoFocus aria-label="新密码" autoComplete="new-password" value={nextPassword} onChange={event => setNextPassword(event.target.value)} /></label></div>
+        <footer><DeskButton disabled={blocked} onClick={closeAll}>取消</DeskButton>
+          <DeskButton type="primary" loading={busy} disabled={blocked || nextPassword.length === 0} onClick={() => void reset(resetting)}>确认重置</DeskButton></footer>
+      </> : partialCreate ? <>
+        <p role="alert">{partialCreate.message}</p>
+        <p>登录名 {partialCreate.username}</p>
+        <footer><DeskButton disabled={blocked} onClick={closeAll}>关闭</DeskButton>
+          <DeskButton autoFocus type="primary" disabled={blocked} onClick={() => setResetting(partialCreate.username)}>立即重置密码</DeskButton></footer>
+      </> : <>
         <fieldset className="fields" disabled={blocked} style={{ border: 0, padding: 0, margin: '12px 0 0' }}>
           <label>姓名<Input aria-label="姓名" autoComplete="off" value={name} onChange={event => setName(event.target.value)} /></label>
           <label>登录名<Input aria-label="登录名" autoComplete="off" value={username} onChange={event => setUsername(event.target.value)} /></label>
@@ -128,12 +155,7 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
         </fieldset>
         <footer><DeskButton disabled={blocked} onClick={closeAll}>取消</DeskButton>
           <DeskButton type="primary" loading={busy} disabled={blocked || !name.trim() || !username.trim() || password.length === 0} onClick={() => void create()}>保存账号</DeskButton></footer>
-    </Modal>
-    <Modal open={resetting !== ''} title="重置密码" width={440} footer={null} destroyOnHidden onCancel={closeAll}>
-        {problem && <p role="alert">{problem}</p>}
-        <div className="fields"><label>新密码<Input.Password aria-label="新密码" autoComplete="new-password" value={nextPassword} onChange={event => setNextPassword(event.target.value)} /></label></div>
-        <footer><DeskButton disabled={blocked} onClick={closeAll}>取消</DeskButton>
-          <DeskButton type="primary" loading={busy} disabled={blocked || nextPassword.length === 0} onClick={() => void reset(resetting)}>确认重置</DeskButton></footer>
+      </>}
     </Modal>
     <Modal open={disabling !== ''} title="停用账号" closable={false} footer={null} destroyOnHidden onCancel={closeAll}>
       {problem && <p role="alert">{problem}</p>}
