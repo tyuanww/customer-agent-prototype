@@ -1,0 +1,45 @@
+{
+  "schema": "customer-agent-faq-ai-export-authorization/v1",
+  "status": "APPROVED",
+  "approvalDate": "2026-11-30",
+  "approvalReply": "批准推进",
+  "scope": "Menokin 产品 FAQ 正式接入候选",
+  "approvedActions": [
+    "freeze",
+    "governance-commit",
+    "immutable-export"
+  ],
+  "approvedReviewSha256": "fc2536c31655358761e0fa78e0cb97a6a012dff5822794d38b32499e78712757",
+  "versions": {
+    "openapi": "1.32.0",
+    "database": "schema.v1.37"
+  },
+  "files": {
+    "openapi.review.json": {
+      "bytes": 823247,
+      "sha256": "61ea16e1c01001d6c94265b1bf8fc21a05b0cf0bb81a9f669af155f8265925f6"
+    },
+    "openapi.delta.json": {
+      "bytes": 25034,
+      "sha256": "2a2d7b31536341fbf66bcd210dbbb8229fc723980a9a816c7afd9b3bc1d4c837"
+    },
+    "storage.delta.sql": {
+      "bytes": 8102,
+      "sha256": "10dbead9088a03b39ae45b6c785d3e3f6f60401cf9e289e9b905e3f61146b82a"
+    },
+    "publication.install.sql": {
+      "bytes": 19628,
+      "sha256": "a34bda3a3ae3fde24d1c3baab8d0f52fc13108fe3167615c148d380e7d32d21b"
+    },
+    "README.md": {
+      "bytes": 2899,
+      "sha256": "64363dea3bc555fbc657b6f54f4ad6b0ec2202ff51a8740b88c468facfd0f429"
+    }
+  },
+  "installOrder": [
+    "storage.delta.sql",
+    "publication.install.sql"
+  ],
+  "publicationPredecessorSha256": "02d82f0a819953f201a6d2d73f487ec0288d9242212e9b3faf1d084f3c105730",
+  "runtimeActivated": false
+}

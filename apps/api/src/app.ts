@@ -51,6 +51,7 @@ import { registerIterationTaskRoutes, type IterationTaskRouteDependencies } from
 import { registerOpsLoopRoutes, type OpsLoopRouteDependencies } from './ops-loop-routes.js';
 import { contentIntakeManagementRoutes } from './content-intake/management-http.js';
 import { contentIntakeUsageRoutes } from './content-intake/usage-http.js';
+import type { VerifiedFaqAi } from './content-intake/faq-ai/startup.js';
 import { sopContinuationRoutes } from './sop-continuation-routes.js';
 import { createSopContinuationService } from './sop-continuation.js';
 import { createContentIntakeService } from './content-intake/service.js';
@@ -108,6 +109,7 @@ export type ApiAppOptions = Readonly<{
     usage: IntakePurposePool;
     worker: IntakePurposePool;
     sopCandidates?: 'synthetic';
+    faqAi?: VerifiedFaqAi;
     store: ContentObjectStore & Partial<Pick<ContentAttachmentStore, 'readAttachment'>>;
   }> | undefined;
   accessEvaluator?: AccessEvaluator | undefined;
@@ -173,6 +175,10 @@ function assembleApiApp(options: ApiAppOptions, allowUnscopedLegacyOps: boolean)
     && (!(config.profile === 'formal-dev' || config.profile === 'test') || config.authMode !== 'mock'
       || config.sessionMode !== 'product' || options.intakeOnlyQuery === undefined)) {
     throw new Error('SOP candidates require the local synthetic intake composition');
+  }
+  if (intakeDependencies?.faqAi && (config.profile !== 'production' || config.authMode !== 'feishu'
+    || config.sessionMode !== 'product' || options.intakeOnlyQuery === undefined)) {
+    throw new Error('FAQ AI requires the managed product intake composition');
   }
   const authService = providedAuthService ?? createMockAuthService();
   const app = fastify({
@@ -318,6 +324,7 @@ function assembleApiApp(options: ApiAppOptions, allowUnscopedLegacyOps: boolean)
       terminalPool: intakeDependencies.worker,
       principalLabels: syntheticPrincipalLabels,
       requireSourceDeclaration: config.profile === 'production',
+      ...(intakeDependencies.faqAi ? { faqAi: { kind: 'managed', verified: intakeDependencies.faqAi } } : {}),
       report,
     });
     app.addHook('onClose', async () => {

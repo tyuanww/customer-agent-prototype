@@ -41,6 +41,8 @@ import {
   parseSessionModeToken,
   type ApiHmacKeyRing,
 } from './runtime-config/session.js';
+import { FAQ_AI_MANAGED_MODE, FAQ_AI_MODE_FIELD, faqAiStartupCause, parseManagedFaqAi,
+  type ManagedFaqAiBootstrap } from './runtime-config/faq-ai.js';
 
 export {
   CUSTOMER_AGENT_PROFILES,
@@ -88,6 +90,7 @@ export type ApiPrivateBootstrapConfig = Readonly<{
   objectStoreDir?: string;
   contentReview?: Readonly<{ database: ApiDatabaseBootstrapConfig }>;
   contentWorker?: Readonly<{ database: ApiDatabaseBootstrapConfig }>;
+  faqAi?: ManagedFaqAiBootstrap;
   query: Readonly<
     | { mode: 'unified'; intake?: IntakeDatabaseBootstrapConfig }
     | { mode: 'intake-compat'; intake: IntakeDatabaseBootstrapConfig; sopCandidates?: 'synthetic' }
@@ -202,7 +205,9 @@ export function parseApiPrivateBootstrapConfig(
   const issues: ApiConfigIssue[] = [];
   const hasIntakeConnections = environment.INTAKE_BUSINESS_DATABASE_URL !== undefined
     || environment.INTAKE_USAGE_DATABASE_URL !== undefined || environment.INTAKE_WORKER_DATABASE_URL !== undefined;
-  const productionIntake = environment.CUSTOMER_AGENT_PROFILE === 'production' && hasIntakeConnections;
+  const wantsManagedFaqAi = environment[FAQ_AI_MODE_FIELD] === FAQ_AI_MANAGED_MODE;
+  const faqAi = parseManagedFaqAi(environment, issues);
+  const productionIntake = environment.CUSTOMER_AGENT_PROFILE === 'production' && (hasIntakeConnections || wantsManagedFaqAi);
   // Production publishes into the intake catalogue, which the old unified index cannot read.
   const queryMode = exactEnvironmentValue(environment, 'CUSTOMER_AGENT_QUERY_MODE', issues)
     ?? (productionIntake ? 'intake-compat' : 'unified');
@@ -214,6 +219,10 @@ export function parseApiPrivateBootstrapConfig(
     || environment.AUTH_SESSION_MODE !== 'product' || environment.AUTH_MODE !== 'mock'
     || environment.CUSTOMER_AGENT_PROFILE !== 'test' && environment.CUSTOMER_AGENT_PROFILE !== 'formal-dev')) {
     issues.push(issue('CUSTOMER_AGENT_SOP_CANDIDATES', 'invalid'));
+  }
+  if (wantsManagedFaqAi && (environment.CUSTOMER_AGENT_PROFILE !== 'production' || environment.AUTH_MODE !== 'feishu'
+    || environment.AUTH_SESSION_MODE !== 'product' || queryMode !== 'intake-compat')) {
+    issues.push(issue(FAQ_AI_MODE_FIELD, 'invalid'));
   }
   const wantsIntake = queryMode === 'intake-compat' || hasIntakeConnections;
   const wantsReview = environment.CONTENT_REVIEW_DATABASE_URL !== undefined;
@@ -406,6 +415,7 @@ export function parseApiPrivateBootstrapConfig(
     ...(objectStoreDir ? { objectStoreDir } : {}),
     ...(contentReview ? { contentReview } : {}),
     ...(contentWorker ? { contentWorker } : {}),
+    ...(faqAi ? { faqAi } : {}),
   });
 }
 
@@ -420,7 +430,7 @@ function normalizedStartupCause(error: unknown): string {
       .join(', ') || 'configuration_rejected';
   }
   if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
-    return listenStartupCause(error.code) ?? 'unclassified_startup_failure';
+    return faqAiStartupCause(error.code) ?? listenStartupCause(error.code) ?? 'unclassified_startup_failure';
   }
   return 'unclassified_startup_failure';
 }

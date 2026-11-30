@@ -130,6 +130,11 @@ export const PROTECTED_ROUTE_POLICIES = createRoutePolicyRegistry([
   ['GET /v1/intake/authorization', Object.freeze({ kind: 'requires', anyOf: intakeRead, reportNoGrant: 'intake-scope' })],
   ['GET /v1/intake/sources', requires(...intakeRead)],
   ['GET /v1/intake/policy', requires(...intakeRead)],
+  // These plugins own the ProductSession error envelope and take the exact
+  // source permission lock with the candidate or runner transaction.
+  ['POST /v1/intake/faq-ai/edits', Object.freeze({ kind: 'token' })],
+  ['POST /v1/intake/faq-ai/reviews', Object.freeze({ kind: 'token' })],
+  ['GET /v1/intake/faq-ai/evidence/:candidateId/:version', Object.freeze({ kind: 'token' })],
   // Resource-scoped query authority belongs to the continuation transaction.
   // Close remains available to its authenticated owner after grant withdrawal.
   ['POST /v1/intake/sop/check', session()],

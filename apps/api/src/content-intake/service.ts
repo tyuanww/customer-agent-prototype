@@ -13,7 +13,7 @@ import type { AuthenticatedUser } from '../auth-service.js';
 import { authenticatedProductSession } from '../product-auth-service.js';
 import type { ContentObjectStore, ContentAttachmentStore, PersistedContentObject } from '../content-object-store.js';
 import type { CanonicalJsonValue } from '../idempotency.js';
-import { createIntakeTransactions, IntakeRejection, type IntakePool, type IntakeResult } from './transaction.js';
+import { createIntakeTransactions, IntakeRejection, type IntakePool, type IntakeResult, type IntakeTransaction } from './transaction.js';
 import { authorize, changeGrant, createGrants, previewGrants, source } from './authority.js';
 import { cancelCandidate, cancellationReceipt, historicalCandidate, freezeParsed, getJob, readCandidate, receive } from './candidate.js';
 import { digest } from './material.js';
@@ -51,7 +51,8 @@ const isAttachmentStore = (store: ContentObjectStore & Partial<ContentAttachment
  * this direct profile never calls it and cannot enable approval writes. */
 export function createContentIntakeService(pool: IntakePool, store: ContentObjectStore & Partial<ContentAttachmentStore>,
   report: (diagnosticId: string, error: unknown) => void = () => undefined, _legacyApproval?: ApprovalAdapter,
-  options: { requireProductSession?: boolean; principalLabels?: IntakePrincipalLabels; terminalPool?: IntakePool; requireSourceDeclaration?: boolean } = {}) {
+  options: { requireProductSession?: boolean; principalLabels?: IntakePrincipalLabels; terminalPool?: IntakePool;
+    requireSourceDeclaration?: boolean; faqAiPublication?: NonNullable<IntakeTransaction['faqAiPublication']> } = {}) {
   const run = createIntakeTransactions(pool, report, options);
   const runner = createParseRunner();
   const reportCapacityError = (error: unknown) => {

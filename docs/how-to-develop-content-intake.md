@@ -262,6 +262,29 @@ pnpm test:intake:desktop
 前者包含真实 HTTP/PG 产物消费及 CLI 子进程的启动、固定命令、EOF 和清理边界；后者需要 Mac 图形桌面，使用空候选宿主验证原生选择坏 XLSX → renderer/preload/Main → HTTP/PG解析失败 → 完整报告落盘并由 ExcelJS 回读 → 整批更正重传 → 检查与确认直发 → 换坐席查询并复制。OS 文件对话框使用受控路径、确认框使用受控取消/确认响应，其余链路实际执行。截图保存在 ignored `.gstack/intake-synthetic/`。这些是合成联调证据，真实组织接入、生产激活、安装包、Windows 合成器和 macOS 人工窗口体验仍分别验收。
 
 
+### 核验产品 FAQ 的 AI 改稿与初审
+
+运行 `pnpm dev:intake:synthetic --faq-ai`。该开发入口为本次会话创建独立的 PostgreSQL 15 和合成产品 FAQ。READY 输出给出本机地址、初始候选键和 `faqAiRunnerCredentialFile`。通过合成登录取得 ProductSession。仅在向此宿主提交 AI 命令时，从该文件读取凭据并放入 `X-Faq-Ai-Runner` 请求头。回执中的操作者来自登录会话，AI 身份及模型来自服务端登记。以下路径均相对于 READY 中的 API 地址。
+
+1. 从原上传接口 `POST /v1/intake/sources/source-a/objects` 提交修订后的合成工作簿。保留返回的对象 ID 与 SHA-256。
+2. 向 `POST /dev/intake/faq-ai/edits` 提交 `runId`、完整 `priorKey`、`sourceId`、`sourceVersion`、`baseReleaseId`、`objectId` 和 `objectSha256`。保留回执中的 `jobId`。解析进行中可用原请求重取回执。解析失败且回执带有 `reportObjectId` 时，用同一会话从 `GET /v1/intake/parse-jobs/{jobId}/report` 读取问题报告。解析成功后，使用新候选键办理来源确认并冻结质量样本。
+3. 按服务端冻结顺序读完本阶段所有样本。向 `POST /dev/intake/faq-ai/reviews` 提交本次审核的 `runId`、完整 `key`、`phase`、`selectionManifestHash` 和逐条 `checks`。出现 `expansion_required` 时，从下一步的 AI 证据读回初审判断。按 `scriptId` 和 `contentHash` 合入扩样清单，保留原判断及缺陷原因，再提交完整扩样结果。有缺陷时按回执状态改稿。关键稿仍走独立人工审核。
+4. 用有审核权限的会话读取 `GET /dev/intake/faq-ai/evidence/{candidateId}/{version}?digest=…`。核对 `edit` 中的原版本和对象、`review.rounds` 中每条结论，以及单列的 `humanQualityState`。响应丢失时用原运行标识和原请求重试。终端输入 `status` 可检查发布记录，输入 `quit` 清理本次合成宿主和凭据。
+
+运行 `pnpm test:intake:faq-ai` 可复核改稿与审核回执、解析失败恢复、独立人工审核和跨页扩样。
+
+用 `pnpm dev:intake:synthetic --faq-ai-publication` 验证发布。使用上面的上传、改稿、来源确认和冻结样本步骤。普通 AI 改稿读取 AI 判断，关键稿由独立人员完成原人工审核。候选显示 `ready` 后，用有发布权限的会话执行既有发布，保存回执并用原操作编号重读。另用坐席会话取得查询资格，核对快照版本和正文。此入口只在临时的合成 PostgreSQL 上安装发布增量，`--faq-ai` 继续验证只记录 AI 证据的流程。
+
+### 核验受管产品 FAQ AI 入口
+
+用 `pnpm contracts:verify --profile=faqAi` 校验产品仓收到的治理原件和锁。合同集 `cs-ai-c11-openapi-1.32.0-schema-1.37-495559444934` 以增量方式安装。按清单顺序在同一迁移事务中应用 `storage.delta.sql` 和 `publication.install.sql`。标准数据库预检仍核对原 92 段迁移账本，并校验增量安装后的结构、函数、触发器及权限。普通 API 启动只回查数据库状态。
+
+受管入口使用 product 会话的 production 配置、飞书身份模式和 `intake-compat`。显式设置 `INTAKE_FAQ_AI_MODE=managed-menokin-product`，并设置 `INTAKE_FAQ_AI_TENANT_ID`、`INTAKE_FAQ_AI_APP_ID` 和 `INTAKE_FAQ_AI_SOURCE_ID` 为获批的单个产品来源。缺少或错配合同、用途权限或来源时，启用的 API 拒绝监听。普通配置默认关闭三条 `/v1/intake/faq-ai` 路径。
+
+每次 AI 改稿和审核均用实际 ProductSession 和受管调用方持有的 `X-Faq-Ai-Runner`。服务端在同一资料事务中核对运行身份登记的范围、可执行动作和期限。数据库只保存凭据摘要。首次来源确认仍由具有权限的账号在原路径提交来源声明，发布仍使用原请求和回执。
+
+运行 `pnpm test:intake:faq-ai` 验证本机正常 API 启动、冻结合同安装、运行身份拒绝边界和两种发布路径。测试使用临时 PostgreSQL 15、合成飞书配置、合成身份和资料，正式反向代理和受管凭据的部署另行验收。
+
 ## P2 FAQ 工作台
 
 工作台当前导航与职责见[资料页与设置页](reference-intake-pages.md)。内容库只读取服务端已发布目录；原本机草稿入口及其 IPC 已删除。资料审核和工作台复用同一管理视图，导航切换保留输入，隐藏页仍接收权限失效。

@@ -253,8 +253,8 @@ async function verifyQuery<Row extends QueryResultRow>(
 async function verifyCatalogueState(
   client: DatabaseQueryClient,
   catalogue: ExecutableMigrationCatalogue,
-  expectedAcl: Readonly<{ entries: number; sha256: string }>,
-  expectedInventory: Readonly<{ tables: number; functions: number; objectEntries: number; objectSha256: string; functionEntries: number; functionSha256: string; triggerEntries?: number; triggerSha256?: string }> = {
+  baselineAcl: Readonly<{ entries: number; sha256: string }>,
+  baselineInventory: Readonly<{ tables: number; functions: number; objectEntries: number; objectSha256: string; functionEntries: number; functionSha256: string; triggerEntries?: number; triggerSha256?: string }> = {
     tables: 97,
     functions: 255,
     objectEntries: EXPECTED_OBJECT_MANIFEST_ENTRIES,
@@ -272,11 +272,22 @@ async function verifyCatalogueState(
     );
   }
 
+  const faqAiInstalled = (await verifyQuery<{ installed: boolean }>(client, `
+    SELECT EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname = 'intake_faq_ai') AS installed
+  `)).rows[0]?.installed;
+  if (faqAiInstalled === undefined || (faqAiInstalled && migrationStatus.applied.length !== FAQ_AI_FROZEN_BASELINE)) {
+    throw new DatabaseMigrationError('MIGRATION_VERIFY_FAILED', 'FAQ AI catalogue requires the approved product migration prefix');
+  }
+  const expectedAcl = faqAiInstalled ? FAQ_AI_FROZEN_ACL : baselineAcl;
+  const expectedInventory = faqAiInstalled ? FAQ_AI_FROZEN_INVENTORY : baselineInventory;
+  const managedSchemas = `'public','backend_identity','backend_review','content_intake','intake_organization','intake_runtime'${faqAiInstalled ? ",'intake_faq_ai'" : ''}`;
+  const aclSchemas = `${managedSchemas},'customer_agent_meta'`;
+
   const inventoryResult = await verifyQuery<InventoryRow>(client, `
       SELECT
-        (SELECT count(*)::int FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace WHERE namespace.nspname IN ('public','backend_identity','backend_review','content_intake','intake_organization','intake_runtime') AND relation.relkind IN ('r','p')) AS tables,
-        (SELECT count(*)::int FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace WHERE namespace.nspname IN ('public','backend_identity','backend_review','content_intake','intake_organization','intake_runtime') AND relation.relkind='v') AS views,
-        (SELECT count(*)::int FROM pg_catalog.pg_proc procedure JOIN pg_catalog.pg_namespace namespace ON namespace.oid=procedure.pronamespace WHERE namespace.nspname IN ('public','backend_identity','backend_review','content_intake','intake_organization','intake_runtime')) AS functions,
+        (SELECT count(*)::int FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace WHERE namespace.nspname IN (${managedSchemas}) AND relation.relkind IN ('r','p')) AS tables,
+        (SELECT count(*)::int FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace WHERE namespace.nspname IN (${managedSchemas}) AND relation.relkind='v') AS views,
+        (SELECT count(*)::int FROM pg_catalog.pg_proc procedure JOIN pg_catalog.pg_namespace namespace ON namespace.oid=procedure.pronamespace WHERE namespace.nspname IN (${managedSchemas})) AS functions,
         (SELECT extversion FROM pg_catalog.pg_extension WHERE extname='pgcrypto') AS pgcrypto,
         (SELECT extversion FROM pg_catalog.pg_extension WHERE extname='pg_trgm') AS pg_trgm
     `);
@@ -352,7 +363,7 @@ async function verifyCatalogueState(
         COALESCE(namespace.nspacl, acldefault('n', namespace.nspowner))
       ) acl
       LEFT JOIN pg_catalog.pg_roles grantee ON grantee.oid=acl.grantee
-      WHERE namespace.nspname IN ('public','customer_agent_meta','backend_identity','backend_review','content_intake','intake_organization','intake_runtime')
+      WHERE namespace.nspname IN (${aclSchemas})
         AND acl.grantee <> namespace.nspowner
 
       UNION ALL
@@ -376,7 +387,7 @@ async function verifyCatalogueState(
         )
       )) acl
       LEFT JOIN pg_catalog.pg_roles grantee ON grantee.oid=acl.grantee
-      WHERE namespace.nspname IN ('public','customer_agent_meta','backend_identity','backend_review','content_intake','intake_organization','intake_runtime')
+      WHERE namespace.nspname IN (${aclSchemas})
         AND relation.relkind IN ('r','p','v','m','S','f')
         AND acl.grantee <> relation.relowner
 
@@ -396,7 +407,7 @@ async function verifyCatalogueState(
       JOIN pg_catalog.pg_namespace namespace ON namespace.oid=relation.relnamespace
       CROSS JOIN LATERAL aclexplode(attribute.attacl) acl
       LEFT JOIN pg_catalog.pg_roles grantee ON grantee.oid=acl.grantee
-      WHERE namespace.nspname IN ('public','customer_agent_meta','backend_identity','backend_review','content_intake','intake_organization','intake_runtime')
+      WHERE namespace.nspname IN (${aclSchemas})
         AND attribute.attnum > 0
         AND NOT attribute.attisdropped
         AND acl.grantee <> relation.relowner
@@ -418,13 +429,14 @@ async function verifyCatalogueState(
         COALESCE(procedure.proacl, acldefault('f', procedure.proowner))
       ) acl
       LEFT JOIN pg_catalog.pg_roles grantee ON grantee.oid=acl.grantee
-      WHERE namespace.nspname IN ('public','customer_agent_meta','backend_identity','backend_review','content_intake','intake_organization','intake_runtime')
+      WHERE namespace.nspname IN (${aclSchemas})
         AND acl.grantee <> procedure.proowner
 
       UNION ALL
 
       SELECT format(
-        'domain|%s.%s|%s|%s|%s',
+        '%s|%s.%s|%s|%s|%s',
+        CASE WHEN type_object.typtype='d' THEN 'domain' ELSE 'type' END,
         namespace.nspname,
         type_object.typname,
         COALESCE(grantee.rolname, 'PUBLIC'),
@@ -437,8 +449,8 @@ async function verifyCatalogueState(
         COALESCE(type_object.typacl, acldefault('T', type_object.typowner))
       ) acl
       LEFT JOIN pg_catalog.pg_roles grantee ON grantee.oid=acl.grantee
-      WHERE namespace.nspname IN ('public','customer_agent_meta','backend_identity','backend_review','content_intake','intake_organization','intake_runtime')
-        AND type_object.typtype='d' AND acl.grantee <> type_object.typowner
+      WHERE namespace.nspname IN (${aclSchemas})
+        AND (type_object.typtype='d' OR namespace.nspname='intake_faq_ai') AND acl.grantee <> type_object.typowner
 
       UNION ALL
 
@@ -812,7 +824,7 @@ async function verifyCatalogueState(
       JOIN pg_catalog.pg_namespace namespace ON namespace.oid=procedure.pronamespace
       JOIN pg_catalog.pg_roles owner_role ON owner_role.oid=procedure.proowner
       JOIN pg_catalog.pg_language language_object ON language_object.oid=procedure.prolang
-      WHERE namespace.nspname IN ('public','backend_identity','backend_review','content_intake','intake_organization','intake_runtime')
+      WHERE namespace.nspname IN (${managedSchemas})
     )
     SELECT
       COALESCE(string_agg(entry, E'\\n' ORDER BY entry), '') AS manifest,
@@ -838,7 +850,28 @@ async function verifyCatalogueState(
       JOIN pg_catalog.pg_namespace table_namespace ON table_namespace.oid=relation.relnamespace
       JOIN pg_catalog.pg_proc procedure ON procedure.oid=trigger.tgfoid
       JOIN pg_catalog.pg_namespace function_namespace ON function_namespace.oid=procedure.pronamespace
-      WHERE table_namespace.nspname IN ('public','backend_identity','backend_review','content_intake','intake_organization','intake_runtime') AND NOT trigger.tgisinternal
+      WHERE table_namespace.nspname IN (${managedSchemas}) AND NOT trigger.tgisinternal
+
+      UNION ALL
+
+      -- FAQ foreign keys own triggers on both sides. PostgreSQL generates
+      -- OID-based trigger names; use the named constraint and relation instead.
+      SELECT format(
+        'internal|%I.%I|constraint=%I.%I.%I|function=%I.%I|type=%s|enabled=%s|deferrable=%s|deferred=%s',
+        table_namespace.nspname, relation.relname,
+        constraint_namespace.nspname, constraint_relation.relname, constraint_object.conname,
+        function_namespace.nspname, procedure.proname,
+        trigger.tgtype, trigger.tgenabled, trigger.tgdeferrable, trigger.tginitdeferred
+      )
+      FROM pg_catalog.pg_trigger trigger
+      JOIN pg_catalog.pg_class relation ON relation.oid=trigger.tgrelid
+      JOIN pg_catalog.pg_namespace table_namespace ON table_namespace.oid=relation.relnamespace
+      JOIN pg_catalog.pg_proc procedure ON procedure.oid=trigger.tgfoid
+      JOIN pg_catalog.pg_namespace function_namespace ON function_namespace.oid=procedure.pronamespace
+      JOIN pg_catalog.pg_constraint constraint_object ON constraint_object.oid=trigger.tgconstraint
+      JOIN pg_catalog.pg_class constraint_relation ON constraint_relation.oid=constraint_object.conrelid
+      JOIN pg_catalog.pg_namespace constraint_namespace ON constraint_namespace.oid=constraint_relation.relnamespace
+      WHERE constraint_namespace.nspname='intake_faq_ai' AND trigger.tgisinternal
     )
     SELECT
       COALESCE(string_agg(entry, E'\\n' ORDER BY entry), '') AS manifest,
@@ -923,7 +956,7 @@ async function verifyCatalogueState(
   }
   const expectedTriggerEntries = expectedInventory.triggerEntries ?? EXPECTED_TRIGGER_MANIFEST_ENTRIES;
   const expectedTriggerSha = expectedInventory.triggerSha256 ?? EXPECTED_TRIGGER_MANIFEST_SHA256;
-  const acceptsNamedDisabledImportBatchTriggers = (
+  const acceptsNamedDisabledImportBatchTriggers = faqAiInstalled || (
     expectedTriggerEntries === EXPECTED_TRIGGER_MANIFEST_ENTRIES
     && expectedTriggerSha === EXPECTED_TRIGGER_MANIFEST_SHA256
   ) || (
@@ -1359,6 +1392,16 @@ const READINESS_ACL_BY_LENGTH: Partial<Record<number, { entries: number; sha256:
   91: { entries: 697, sha256: '7f65c20e4ffb652da1f688862538f743e9f6bc8090a8e5317ea9de814b140415' },
   92: { entries: 698, sha256: '121cda19b9838907c5b04d9dce7d964fb68ed5bfc86673a6bfb9f4d782f5dafa' },
   88: { entries: 696, sha256: 'b5dc769a700ba6d583242c9828344a8f1794a6c811c3c71146128c2fd86b8056' },
+};
+
+// schema.v1.37 installs two ordered SQL members over 0092 without adding a ledger row.
+const FAQ_AI_FROZEN_BASELINE = 92;
+const FAQ_AI_FROZEN_ACL = { entries: 720, sha256: '610573cfe27ed8c685fb156e7c307bb41ae75911de88432817a65f789cd1ca89' };
+const FAQ_AI_FROZEN_INVENTORY = {
+  tables: 142, functions: 387,
+  objectEntries: 4390, objectSha256: 'b6c1792c9e4e8b0abc024f89436443c1c899e111ca4fd2e304120c894d6247f8',
+  functionEntries: 387, functionSha256: 'a294ff00d9c62d00af7566ef38f4a9baf294cda050f73d1d5a0d70f63bada693',
+  triggerEntries: 208, triggerSha256: '9e06ce9083b45438fa0d1179984fe21a36c15c7a2b5f9f9622936ba964523b08',
 };
 
 export async function verifyReadinessSuccessor(

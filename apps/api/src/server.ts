@@ -44,6 +44,7 @@ import {
   createPostgresQueryReleaseLoader,
 } from './integration/release.js';
 import { inspectCurrentIntakeRelease } from './integration/intake-readiness.js';
+import { FaqAiStartupError, verifyManagedFaqAi, type VerifiedFaqAi } from './content-intake/faq-ai/startup.js';
 
 function intakeRoutes(bootstrap: ApiPrivateBootstrapConfig) {
   const { query } = bootstrap;
@@ -96,6 +97,7 @@ export async function startApi(
     async (config, repository, policyAdminRepository, bootstrap) => {
       let auth: Awaited<ReturnType<typeof createProductAuthService>> | undefined;
       let intake: ReturnType<typeof intakeRoutes> | undefined;
+      let faqAi: VerifiedFaqAi | undefined;
       let queryRuntime: ReturnType<typeof createApiQueryRuntime> | undefined;
       let accessEvaluator: ReturnType<typeof createPostgresAccessEvaluator> | undefined;
       try {
@@ -106,12 +108,16 @@ export async function startApi(
           }
           const callback = `http://${config.host}:${config.port}/v1/auth/callback`;
           const identity = bootstrap.productIdentity;
+          intake = intakeRoutes(bootstrap);
+          if (bootstrap.faqAi !== undefined) {
+            if (intake === undefined) throw new FaqAiStartupError('FAQ_AI_PURPOSE_UNAVAILABLE');
+            faqAi = await verifyManagedFaqAi(bootstrap.faqAi, intake);
+          }
           const provider = identity.kind === 'feishu'
             ? (identity.providerOrigin
               ? createWorkforceIdentityProvider({ ...identity.feishu, observeJob: true }, identity.providerOrigin, callback)
               : createFeishuIdentityProvider({ ...identity.feishu, observeJob: true }))
             : createSyntheticIdentityProvider(identity.providerOrigin, callback);
-          intake = intakeRoutes(bootstrap);
           const business = intake?.business;
           auth = await createProductAuthService(
             bootstrap.productIdentity.database,
@@ -231,7 +237,7 @@ export async function startApi(
           opsLoopDependencies: opsLoop,
           accessLog: { logHash: bootstrap.logHash },
           noticeDependencies: notice,
-          intakeDependencies: intake,
+          intakeDependencies: intake === undefined ? undefined : { ...intake, ...(faqAi ? { faqAi } : {}) },
         });
         const reviewPort = reviewLoginPort(environment, config.port);
         const productAuth = auth;

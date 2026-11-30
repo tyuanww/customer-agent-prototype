@@ -7,7 +7,9 @@ import { createIntakeSyntheticHost } from '../../apps/api/tests/support/intake-s
 
 /** Foreground, ephemeral and synthetic only. No stack env files or arbitrary
  * paths/SQL/URLs are accepted. stdin commands are a local test control surface. */
-if (process.argv.length !== 2) throw new Error('Usage: node scripts/intake-synthetic/run.ts');
+const faqAiPublication = process.argv[2] === '--faq-ai-publication';
+const faqAi = process.argv[2] === '--faq-ai' || faqAiPublication;
+if (process.argv.length !== (faqAi ? 3 : 2)) throw new Error('Usage: node scripts/intake-synthetic/run.ts [--faq-ai | --faq-ai-publication]');
 // The separately launched Electron owns this path. It must not sit below the
 // host's temporary root, which can be removed while Electron is still running.
 const desktopProfile = path.join(tmpdir(), `intake-synthetic-desktop-${randomUUID()}`);
@@ -30,7 +32,7 @@ async function stop(reason: string) {
 process.on('SIGINT', () => { void stop('SIGINT'); });
 process.on('SIGTERM', () => { void stop('SIGTERM'); });
 // createIntakeSyntheticHost cleans its partial resources before rejecting.
-host = await createIntakeSyntheticHost();
+host = await createIntakeSyntheticHost(faqAi ? { profile: 'purpose-runtime', includeFaqAi: faqAiPublication ? 'publication' : true } : undefined);
 if (stopRequested) {
   await stop(stopRequested);
 } else {
@@ -40,9 +42,15 @@ if (stopRequested) {
   const help = () => console.info('固定命令：status | identity enabler | identity reviewer | identity agent | quit');
   console.info(JSON.stringify({ status: 'READY_SYNTHETIC_ONLY', apiOrigin: host.apiOrigin, identityOrigin: host.identityOrigin,
     candidate: host.candidate.key, expiresAt: host.expiresAt, hostDirectory: host.root, desktopProfile,
-    persistent: false, publicationPolicy: 'direct-v1' }));
-  console.info('当前身份：enabler。先在工作台查看材料、确认来源、完成人工质量检查，再点击发布并在原生弹窗二次确认。');
-  console.info('输入 identity agent 后在桌面退出并重新登录，可检索刚发布的通用 FAQ。该命令只选择下一次合成登录，不改变已有会话。');
+    persistent: false, publicationPolicy: 'direct-v1',
+    ...(faqAi ? { faqAiRunnerCredentialFile: host.faqAiRunnerCredentialFile } : {}) }));
+  if (faqAi) {
+    console.info('已启用合成产品 FAQ AI 开发端口。请用当前产品会话和本次 runner 凭据调用改稿、质量判断和证据回读。');
+    if (faqAiPublication) console.info('可用同一候选键验证发布。先确认来源和适用的质量检查，再由具有发布权限的账号提交。');
+  } else {
+    console.info('当前身份：enabler。先在工作台查看材料、确认来源、完成人工质量检查，再点击发布并在原生弹窗二次确认。');
+    console.info('输入 identity agent 后在桌面退出并重新登录，可检索刚发布的通用 FAQ。该命令只选择下一次合成登录，不改变已有会话。');
+  }
   console.info('数据和身份均为临时合成内容；发布不经过审批。约5分钟后事实资格到期并清理宿主PG/对象；需要更长验证时退出桌面并重新启动此入口，不延长生产TTL。');
   console.info(`桌面启动（需先构建）：CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE=faq-v2 CUSTOMER_AGENT_DESKTOP_API_ORIGIN=${host.apiOrigin} CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN=${host.identityOrigin} pnpm --filter @customer-agent/desktop exec electron --user-data-dir='${desktopProfile}' out/main/index.js`);
   console.info(`桌面目录由另起的Electron持有，本宿主不删除。退出Electron后请手动清理：${desktopProfile}`);

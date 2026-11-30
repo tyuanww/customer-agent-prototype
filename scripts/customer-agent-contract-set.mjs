@@ -56,6 +56,9 @@ const UPSTREAM_ROOT = 'contracts/upstream/customer-agent';
 const LOCK_FILE = 'contract-set.lock.json';
 const MANIFEST_FILE = 'contract-set.json';
 const INTAKE_STATUS = 'VERIFIED_NOT_ACTIVATED';
+const FAQ_AI_SCHEMA = 'customer-agent-faq-ai-contract-set/v1';
+const FAQ_AI_APPROVED_MANIFEST_SHA256 = '213ceb30fbf5bfe0a23bd42c6561fde9f79ef31f802b433f1b512adebd145208';
+const FAQ_AI_GOVERNANCE_PROJECT = 'business-docs/01-客服Agent项目';
 const OPENAPI_SOURCE_PATH = 'business-docs/01-客服Agent项目/20-设计-进行中/openapi.v1.yaml';
 const DATABASE_SOURCE_PATH = 'business-docs/01-客服Agent项目/20-设计-进行中/33-schema-v1-草案.sql';
 const OWNER_SOURCE_ROOT = 'business-docs/01-客服Agent项目/30-开发-进行中';
@@ -106,7 +109,8 @@ const sopResourceDisable = createSopResourceDisableProfile({ assertExactKeys, va
 const sopResourceCorrected = createSopResourceDisableProfile(
   { assertExactKeys, validateDescriptor, readJson, sha256Bytes, runGit }, SOP_RESOURCE_CORRECTED_PROFILE);
 const resourceProfiles = new Map([[SOP_RESOURCE_SCHEMA, sopResourceDisable], [SOP_RESOURCE_CORRECTED_SCHEMA, sopResourceCorrected]]);
-const SOP_QUERY_PROFILES = new Map([
+const INDEPENDENT_PROFILES = new Map([
+  [FAQ_AI_SCHEMA, { name: 'faqAi', lock: 'faq-ai-contract-set.lock.json', schema: 'customer-agent-faq-ai-contract-consumption/v1', verifyPredecessor: verifyFaqAiPredecessor }],
   [SOP_RESOURCE_CORRECTED_SCHEMA, { name: 'sopResourceDisableCorrected', lock: SOP_RESOURCE_CORRECTED_LOCK, schema: SOP_RESOURCE_CORRECTED_CONSUMPTION_SCHEMA, verifyPredecessor: verifySopResourcePredecessor }],
   [SOP_RESOURCE_SCHEMA, { name: 'sopResourceDisable', lock: SOP_RESOURCE_LOCK, schema: SOP_RESOURCE_CONSUMPTION_SCHEMA, verifyPredecessor: verifySopResourcePredecessor }],
   [SOP_QUERY_CONTRACT_SET_SCHEMA, { name: 'sopGraph', lock: SOP_QUERY_LOCK, schema: SOP_QUERY_CONSUMPTION_SCHEMA, verifyPredecessor: verifySopQueryPredecessor }],
@@ -362,6 +366,7 @@ function expectedMembers(manifest) {
 }
 
 function physicalDescriptors(manifest) {
+  if (manifest.schema === FAQ_AI_SCHEMA) return Object.entries(manifest.members).map(([file, descriptor]) => [file, { file, ...descriptor }]);
   return manifest.readiness ? Object.entries(manifest.readiness) : contractDescriptors(manifest);
 }
 
@@ -553,11 +558,11 @@ function verifySopUnifiedPredecessor(projectRoot) {
   const lockPath = path.join(projectRoot, UPSTREAM_ROOT, SOP_QUERY_LOCK);
   assertPathInsideRoot(projectRoot, lockPath);
   assertRegularFile(lockPath, 'SOP unified predecessor lock');
-  const lock = validateSopQueryConsumptionLock(readJson(lockPath, 'SOP unified predecessor lock'));
+  const lock = validateIndependentConsumptionLock(readJson(lockPath, 'SOP unified predecessor lock'));
   const directory = path.join(projectRoot, UPSTREAM_ROOT, lock.contract_set_id);
   assertPathInsideRoot(projectRoot, directory);
   const predecessor = verifyContractSetDirectory(directory);
-  assertSopQueryLockMatchesContractSet(lock, predecessor);
+  assertIndependentLockMatchesContractSet(lock, predecessor);
   sopUnified.verifyPredecessor(predecessor.manifest);
   verifySopQueryPredecessor(projectRoot, directory, predecessor.manifest);
 }
@@ -691,7 +696,14 @@ export function verifyContractSetDirectory(directory) {
   assertDirectory(resolvedDirectory, 'Contract-set directory');
   const manifestPath = path.join(resolvedDirectory, MANIFEST_FILE);
   assertRegularFile(manifestPath, 'Contract-set manifest');
-  const manifest = validateManifest(readJson(manifestPath, 'Contract-set manifest'));
+  const manifestBytes = readFileSync(manifestPath);
+  const rawManifest = JSON.parse(manifestBytes);
+  const isFaqAi = rawManifest?.schema === FAQ_AI_SCHEMA;
+  // Trust the exact approved export, not self-consistent hashes supplied by a bundle.
+  if (isFaqAi && sha256Bytes(manifestBytes) !== FAQ_AI_APPROVED_MANIFEST_SHA256) {
+    throw new Error('FAQ AI manifest does not match the approved export SHA-256');
+  }
+  const manifest = isFaqAi ? rawManifest : validateManifest(rawManifest);
   const actualMembers = readdirSync(resolvedDirectory).sort();
   const members = expectedMembers(manifest);
   if (
@@ -701,6 +713,7 @@ export function verifyContractSetDirectory(directory) {
     throw new Error(`Contract-set members mismatch: ${actualMembers.join(', ')}`);
   }
   for (const [label, descriptor] of physicalDescriptors(manifest)) assertMember(resolvedDirectory, descriptor, label);
+  if (isFaqAi) return Object.freeze({ directory: resolvedDirectory, manifest });
   verifyRuntimeReferences(resolvedDirectory, manifest);
   verifySopQueryReferences(resolvedDirectory, manifest);
   if (manifest.schema === SOP_UNIFIED_SCHEMA) sopUnified.verifyReferences(resolvedDirectory, manifest);
@@ -846,7 +859,14 @@ function verifySourceRepository(sourceRepositoryRoot, manifest) {
   }
   runGit(resolvedRepositoryRoot, ['cat-file', '-e', `${manifest.source_git_sha}^{commit}`]);
 
-  for (const [label, descriptor] of contractDescriptors(manifest)) {
+  const isFaqAi = manifest.schema === FAQ_AI_SCHEMA;
+  const sourceDescriptors = isFaqAi
+    ? physicalDescriptors(manifest).filter(([file]) => file !== manifest.openapi.file && file !== manifest.database.file)
+      .map(([file, descriptor]) => [file, { ...descriptor, source_path: file === 'authorization.v1.json'
+        ? `${FAQ_AI_GOVERNANCE_PROJECT}/90-评审/2026-11-30_产品FAQ_AI正式接入合同批准.json`
+        : `${FAQ_AI_GOVERNANCE_PROJECT}/30-开发-进行中/content-intake-faq-ai-v1/${file}` }])
+    : contractDescriptors(manifest);
+  for (const [label, descriptor] of sourceDescriptors) {
     const sourceTreeEntry = String(runGit(
       resolvedRepositoryRoot,
       ['ls-tree', manifest.source_git_sha, '--', descriptor.source_path],
@@ -866,7 +886,7 @@ function verifySourceRepository(sourceRepositoryRoot, manifest) {
       throw new Error(`${label} contract does not match the declared source Git commit`);
     }
   }
-  verifySourceApproval(resolvedRepositoryRoot, manifest);
+  if (!isFaqAi) verifySourceApproval(resolvedRepositoryRoot, manifest);
   return resolvedRepositoryRoot;
 }
 
@@ -976,14 +996,14 @@ function verifySopUnifiedMigrationTail(projectRoot, actual) {
   const lockPath = path.join(projectRoot, UPSTREAM_ROOT, SOP_CORRECTED_LOCK);
   assertPathInsideRoot(projectRoot, lockPath);
   assertRegularFile(lockPath, 'SOP corrected unified lock');
-  const profile = SOP_QUERY_PROFILES.get(SOP_CORRECTED_SCHEMA);
-  const lock = validateSopQueryConsumptionLock(readJson(lockPath, 'SOP corrected unified lock'), profile);
+  const profile = INDEPENDENT_PROFILES.get(SOP_CORRECTED_SCHEMA);
+  const lock = validateIndependentConsumptionLock(readJson(lockPath, 'SOP corrected unified lock'), profile);
   const directory = path.join(projectRoot, UPSTREAM_ROOT, lock.contract_set_id);
   assertPathInsideRoot(projectRoot, directory);
   // The high-level unified verifier re-enters predecessor verification.
   const verified = verifyContractSetDirectory(directory);
   if (verified.manifest.schema !== SOP_CORRECTED_SCHEMA) throw new Error('SOP corrected unified lock requires a v11 bundle');
-  assertSopQueryLockMatchesContractSet(lock, verified);
+  assertIndependentLockMatchesContractSet(lock, verified);
   const manifest = verified.manifest;
   const migrationRoot = path.join(projectRoot, 'packages/database/migrations');
   const prefix = actual.migrations.slice(0, 83);
@@ -1066,15 +1086,15 @@ function verifySopUnifiedMigrationTail(projectRoot, actual) {
       throw new Error('SOP resource lifecycle requires the immutable 87-migration predecessor');
     }
     const resourceSchema = currentSopResourceSchema(projectRoot);
-    const resourceProfile = SOP_QUERY_PROFILES.get(resourceSchema);
+    const resourceProfile = INDEPENDENT_PROFILES.get(resourceSchema);
     const resourceLockPath = path.join(projectRoot, UPSTREAM_ROOT, resourceProfile.lock);
     assertPathInsideRoot(projectRoot, resourceLockPath);
     assertRegularFile(resourceLockPath, 'SOP resource contract lock');
-    const resourceLock = validateSopQueryConsumptionLock(readJson(resourceLockPath, 'SOP resource contract lock'), resourceProfile);
+    const resourceLock = validateIndependentConsumptionLock(readJson(resourceLockPath, 'SOP resource contract lock'), resourceProfile);
     const resourceDirectory = path.join(projectRoot, UPSTREAM_ROOT, resourceLock.contract_set_id);
     assertPathInsideRoot(projectRoot, resourceDirectory);
     const resourceSet = verifyContractSetDirectory(resourceDirectory);
-    assertSopQueryLockMatchesContractSet(resourceLock, resourceSet);
+    assertIndependentLockMatchesContractSet(resourceLock, resourceSet);
     const sourcePath = path.join(projectRoot, SOP_RESOURCE_SOURCE.file);
     assertPathInsideRoot(projectRoot, sourcePath);
     assertRegularFile(sourcePath, 'SOP resource lifecycle implementation source');
@@ -1269,6 +1289,25 @@ function verifyReadinessIngested(projectRoot, repair) {
   return Object.freeze({...repairMetadata({...lock,path:directory,lock_path:lockPath}),lock:Object.freeze(lock),manifest:Object.freeze(verified.manifest),...sources});
 }
 
+function verifyFaqAiPredecessor(projectRoot, directory, manifest) {
+  const { developmentConsumer: reviewed } = readJson(path.join(directory, 'review.json'), 'FAQ AI approved review');
+  const negotiated = verifyReadinessIngested(projectRoot, verifyRepairIngested(projectRoot));
+  if (!negotiated || negotiated.contract_set_id !== manifest.predecessor.negotiated_faq_contract_set_id
+    || negotiated.source_git_sha !== reviewed.sourceGitSha || negotiated.lock.openapi_sha256 !== reviewed.openapi.sha256
+    || negotiated.lock.database_sha256 !== reviewed.database.sha256) {
+    throw new Error('Unknown FAQ AI negotiated predecessor');
+  }
+  const base = manifest.predecessor.product_git_sha;
+  runGit(projectRoot, ['merge-base', '--is-ancestor', base, 'HEAD']);
+  const migration = 'packages/database/migrations/0088_sop_resource_lifecycle.sql';
+  const current = path.join(projectRoot, migration);
+  assertPathInsideRoot(projectRoot, current);
+  assertRegularFile(current, 'FAQ AI publication predecessor');
+  if (sha256(current) !== sha256Bytes(runGit(projectRoot, ['show', `${base}:${migration}`]))) {
+    throw new Error('FAQ AI publication predecessor differs from the approved product baseline');
+  }
+}
+
 function consumptionLock(verifiedContractSet) {
   const { directory, manifest } = verifiedContractSet;
   return {
@@ -1285,9 +1324,9 @@ function consumptionLock(verifiedContractSet) {
   };
 }
 
-function sopQueryConsumptionLock(verifiedContractSet) {
+function independentConsumptionLock(verifiedContractSet) {
   const base = consumptionLock(verifiedContractSet);
-  const profile = SOP_QUERY_PROFILES.get(verifiedContractSet.manifest.schema);
+  const profile = INDEPENDENT_PROFILES.get(verifiedContractSet.manifest.schema);
   return {
     ...base,
     schema: profile.schema,
@@ -1295,24 +1334,24 @@ function sopQueryConsumptionLock(verifiedContractSet) {
   };
 }
 
-function validateSopQueryConsumptionLock(rawLock, profile = SOP_QUERY_PROFILES.get(SOP_QUERY_CONTRACT_SET_SCHEMA)) {
+function validateIndependentConsumptionLock(rawLock, profile = INDEPENDENT_PROFILES.get(SOP_QUERY_CONTRACT_SET_SCHEMA)) {
   assertExactKeys(rawLock, [
     'schema', 'profile', 'contract_set_id', 'source_repository', 'source_git_sha',
     'manifest_sha256', 'openapi_sha256', 'database_sha256', 'intake_status',
     'ddev_authorized', 'runtime_activated',
-  ], 'SOP query candidate lock');
+  ], 'Independent contract-set lock');
   if (rawLock.schema !== profile.schema || rawLock.profile !== profile.name) {
-    throw new Error('SOP query candidate lock identity is invalid');
+    throw new Error('Independent contract-set lock identity is invalid');
   }
   const baseLock = Object.fromEntries(Object.entries(rawLock).filter(([key]) => key !== 'profile'));
   validateConsumptionLock({ ...baseLock, schema: CONSUMPTION_SCHEMA });
   return rawLock;
 }
 
-function assertSopQueryLockMatchesContractSet(lock, verifiedContractSet) {
-  const expected = sopQueryConsumptionLock(verifiedContractSet);
+function assertIndependentLockMatchesContractSet(lock, verifiedContractSet) {
+  const expected = independentConsumptionLock(verifiedContractSet);
   for (const [key, value] of Object.entries(expected)) {
-    if (lock[key] !== value) throw new Error(`SOP query candidate lock mismatch at ${key}`);
+    if (lock[key] !== value) throw new Error(`Independent contract-set lock mismatch at ${key}`);
   }
 }
 
@@ -1389,7 +1428,7 @@ export function verifyIngestedContractSet({ projectRoot, expectedContractSetId }
   const destination = path.join(upstreamRoot, lock.contract_set_id);
   assertPathInsideRoot(resolvedRoot, destination);
   const verified = verifyContractSetDirectory(destination);
-  if (SOP_QUERY_PROFILES.has(verified.manifest.schema)) throw new Error('SOP unified requires its independent candidate lock');
+  if (INDEPENDENT_PROFILES.has(verified.manifest.schema)) throw new Error('Profile requires its independent candidate lock');
   assertLockMatchesContractSet(lock, verified);
   return Object.freeze({
     status: 'VERIFIED',
@@ -1403,27 +1442,27 @@ export function verifyIngestedContractSet({ projectRoot, expectedContractSetId }
   });
 }
 
-function verifyIngestedSopCandidate({ projectRoot, expectedContractSetId } = {}, schema) {
+function verifyIngestedIndependentContractSet({ projectRoot, expectedContractSetId } = {}, schema) {
   const resolvedRoot = assertProjectRoot(projectRoot ?? defaultProjectRoot());
   const upstreamRoot = path.join(resolvedRoot, UPSTREAM_ROOT);
-  const profile = SOP_QUERY_PROFILES.get(schema);
+  const profile = INDEPENDENT_PROFILES.get(schema);
   const lockPath = path.join(upstreamRoot, profile.lock);
   assertPathInsideRoot(resolvedRoot, lockPath);
-  assertRegularFile(lockPath, 'SOP unified candidate lock');
-  const lock = validateSopQueryConsumptionLock(readJson(lockPath, 'SOP unified candidate lock'), profile);
-  if (expectedContractSetId && lock.contract_set_id !== expectedContractSetId) throw new Error('Unexpected SOP unified contract set');
+  assertRegularFile(lockPath, 'Independent contract-set lock');
+  const lock = validateIndependentConsumptionLock(readJson(lockPath, 'Independent contract-set lock'), profile);
+  if (expectedContractSetId && lock.contract_set_id !== expectedContractSetId) throw new Error('Unexpected independent contract set');
   const directory = path.join(upstreamRoot, lock.contract_set_id);
   assertPathInsideRoot(resolvedRoot, directory);
   const verified = verifyContractSetDirectory(directory);
-  if (verified.manifest.schema !== schema) throw new Error(`SOP unified lock requires a ${schema.split('/')[1]} bundle`);
-  assertSopQueryLockMatchesContractSet(lock, verified);
+  if (verified.manifest.schema !== schema) throw new Error(`Independent contract-set lock requires a ${schema} bundle`);
+  assertIndependentLockMatchesContractSet(lock, verified);
   profile.verifyPredecessor(resolvedRoot, directory, verified.manifest);
   return Object.freeze({ status: 'VERIFIED', ...lock, path: directory, lock_path: lockPath,
     generateMigrations: false, generateContracts: false });
 }
 
 export function verifyIngestedSopUnifiedContractSet(options) {
-  return verifyIngestedSopCandidate(options, SOP_UNIFIED_SCHEMA);
+  return verifyIngestedIndependentContractSet(options, SOP_UNIFIED_SCHEMA);
 }
 
 function currentSopResourceSchema(projectRoot) {
@@ -1433,19 +1472,37 @@ function currentSopResourceSchema(projectRoot) {
 
 export function verifyCurrentSopResourceDisableContractSet(options = {}) {
   const projectRoot = assertProjectRoot(options.projectRoot ?? defaultProjectRoot());
-  return verifyIngestedSopCandidate({ ...options, projectRoot }, currentSopResourceSchema(projectRoot));
+  return verifyIngestedIndependentContractSet({ ...options, projectRoot }, currentSopResourceSchema(projectRoot));
 }
 
 export function verifyIngestedSopResourceDisableContractSet(options) {
-  return verifyIngestedSopCandidate(options, SOP_RESOURCE_SCHEMA);
+  return verifyIngestedIndependentContractSet(options, SOP_RESOURCE_SCHEMA);
 }
 
 export function verifyIngestedCorrectedSopResourceDisableContractSet(options) {
-  return verifyIngestedSopCandidate(options, SOP_RESOURCE_CORRECTED_SCHEMA);
+  return verifyIngestedIndependentContractSet(options, SOP_RESOURCE_CORRECTED_SCHEMA);
 }
 
 export function verifyIngestedCorrectedSopUnifiedContractSet(options) {
-  return verifyIngestedSopCandidate(options, SOP_CORRECTED_SCHEMA);
+  return verifyIngestedIndependentContractSet(options, SOP_CORRECTED_SCHEMA);
+}
+
+export function verifyIngestedFaqAiContractSet(options) {
+  return verifyIngestedIndependentContractSet(options, FAQ_AI_SCHEMA);
+}
+
+/** Return only the approved ordered upgrade, never the composite DDL export. */
+export function readVerifiedFaqAiUpgrade(options) {
+  const { path: directory } = verifyIngestedFaqAiContractSet(options);
+  const { manifest } = verifyContractSetDirectory(directory);
+  if (manifest.schema !== FAQ_AI_SCHEMA) throw new Error('Expected the approved FAQ AI contract-set');
+  return Object.freeze(manifest.database.install_order.map(file => {
+    const location = path.join(directory, file);
+    assertRegularFile(location, `FAQ AI upgrade member ${file}`);
+    const bytes = readFileSync(location);
+    if (sha256Bytes(bytes) !== manifest.members[file].sha256) throw new Error(`FAQ AI upgrade member ${file} SHA-256 mismatch`);
+    return bytes.toString('utf8');
+  }));
 }
 
 /**
@@ -1522,9 +1579,9 @@ export function ingestContractSet({ projectRoot, sourceDirectory, sourceReposito
   const destination = path.join(upstreamRoot, source.manifest.contract_set_id);
   const isReadiness = source.manifest.schema === READINESS_SCHEMA;
   const isRepair = source.manifest.schema === REPAIR_CONTRACT_SET_SCHEMA;
-  const queryProfile = SOP_QUERY_PROFILES.get(source.manifest.schema);
-  const isSopQuery = Boolean(queryProfile);
-  const lockPath = path.join(upstreamRoot, isReadiness ? READINESS_LOCK : isRepair ? REPAIR_LOCK : isSopQuery ? queryProfile.lock : LOCK_FILE);
+  const independentProfile = INDEPENDENT_PROFILES.get(source.manifest.schema);
+  const isIndependent = Boolean(independentProfile);
+  const lockPath = path.join(upstreamRoot, isReadiness ? READINESS_LOCK : isRepair ? REPAIR_LOCK : isIndependent ? independentProfile.lock : LOCK_FILE);
   assertPathInsideRoot(resolvedRoot, upstreamRoot);
   assertPathInsideRoot(resolvedRoot, destination);
   assertPathInsideRoot(resolvedRoot, lockPath);
@@ -1536,32 +1593,32 @@ export function ingestContractSet({ projectRoot, sourceDirectory, sourceReposito
     const readinessLockPath = path.join(upstreamRoot, READINESS_LOCK);
     if (existsSync(readinessLockPath)) {
       const existing = verifyReadinessIngested(resolvedRoot, verifyRepairIngested(resolvedRoot));
-      if ((!isReadiness && !isSopQuery) || (isReadiness && existing.contract_set_id !== source.manifest.contract_set_id)) {
+      if ((!isReadiness && !isIndependent) || (isReadiness && existing.contract_set_id !== source.manifest.contract_set_id)) {
         throw new Error('Refuse readiness lock downgrade or replacement');
       }
     }
     const repairLockPath = path.join(upstreamRoot, REPAIR_LOCK);
     if (existsSync(repairLockPath)) {
       const existingRepair = verifyRepairIngested(resolvedRoot);
-      if (!isSopQuery && !isReadiness && (!isRepair || existingRepair.contract_set_id !== source.manifest.contract_set_id)) {
+      if (!isIndependent && !isReadiness && (!isRepair || existingRepair.contract_set_id !== source.manifest.contract_set_id)) {
         throw new Error('Refuse repair lock downgrade or replacement');
       }
     }
     if (isReadiness) verifyReadinessPredecessor(resolvedRoot, source.directory, source.manifest, verifyRepairIngested(resolvedRoot));
     if (isRepair) verifyRepairPredecessor(resolvedRoot, source.directory);
-    if (isSopQuery) queryProfile.verifyPredecessor(resolvedRoot, source.directory, source.manifest);
+    if (isIndependent) independentProfile.verifyPredecessor(resolvedRoot, source.directory, source.manifest);
     const current = existsSync(path.join(upstreamRoot, LOCK_FILE))
       ? verifyIngestedContractSet({ projectRoot: resolvedRoot })
       : null;
 
-    if (isSopQuery && existsSync(lockPath)) {
-      assertRegularFile(lockPath, 'SOP query candidate lock');
-      const lock = validateSopQueryConsumptionLock(readJson(lockPath, 'SOP query candidate lock'), queryProfile);
-      assertSopQueryLockMatchesContractSet(lock, source);
-      if (!existsSync(destination)) throw new Error('Refuse orphaned SOP query candidate lock without its destination');
+    if (isIndependent && existsSync(lockPath)) {
+      assertRegularFile(lockPath, 'Independent contract-set lock');
+      const lock = validateIndependentConsumptionLock(readJson(lockPath, 'Independent contract-set lock'), independentProfile);
+      assertIndependentLockMatchesContractSet(lock, source);
+      if (!existsSync(destination)) throw new Error('Refuse orphaned independent contract-set lock without its destination');
     }
-    if (isSopQuery && existsSync(destination) && !existsSync(lockPath)) {
-      throw new Error('Refuse SOP query candidate destination without its lock');
+    if (isIndependent && existsSync(destination) && !existsSync(lockPath)) {
+      throw new Error('Refuse independent contract-set destination without its lock');
     }
 
     if (existsSync(destination)) {
@@ -1569,7 +1626,7 @@ export function ingestContractSet({ projectRoot, sourceDirectory, sourceReposito
       if (!manifestsMatch(existing.manifest, source.manifest)) {
         throw new Error('Existing contract-set manifest differs from the verified source');
       }
-      if (!isSopQuery && source.manifest.schema !== SOP_CONTRACT_SET_SCHEMA && (!current || current.contract_set_id !== source.manifest.contract_set_id)) {
+      if (!isIndependent && source.manifest.schema !== SOP_CONTRACT_SET_SCHEMA && (!current || current.contract_set_id !== source.manifest.contract_set_id)) {
         writeJsonAtomically(lockPath, consumptionLock(existing));
       }
       if (isReadiness) return Object.freeze({ ...repairMetadata(verifyReadinessIngested(resolvedRoot, verifyRepairIngested(resolvedRoot))), status: 'REUSED', generateMigrations: true, generateContracts: true });
@@ -1584,12 +1641,12 @@ export function ingestContractSet({ projectRoot, sourceDirectory, sourceReposito
           generateMigrations: true,
         });
       }
-      if (isSopQuery) {
-        const existingLock = validateSopQueryConsumptionLock(readJson(lockPath, 'SOP query candidate lock'), queryProfile);
-        assertSopQueryLockMatchesContractSet(existingLock, existing);
+      if (isIndependent) {
+        const existingLock = validateIndependentConsumptionLock(readJson(lockPath, 'Independent contract-set lock'), independentProfile);
+        assertIndependentLockMatchesContractSet(existingLock, existing);
         return Object.freeze({
           status: 'REUSED',
-          profile: queryProfile.name,
+          profile: independentProfile.name,
           contract_set_id: existing.manifest.contract_set_id,
           source_git_sha: existing.manifest.source_git_sha,
           path: destination,
@@ -1627,17 +1684,17 @@ export function ingestContractSet({ projectRoot, sourceDirectory, sourceReposito
         throw new Error('Staged contract-set manifest differs from the verified source');
       }
       const nextLock = consumptionLock(staged);
-      const nextSopQueryLock = isSopQuery ? sopQueryConsumptionLock(staged) : null;
+      const nextIndependentLock = isIndependent ? independentConsumptionLock(staged) : null;
       renameSync(stagingDirectory, destination);
       destinationInstalled = true;
-      if (isSopQuery) writeJsonAtomically(lockPath, nextSopQueryLock);
+      if (isIndependent) writeJsonAtomically(lockPath, nextIndependentLock);
       else if (source.manifest.schema !== SOP_CONTRACT_SET_SCHEMA) writeJsonAtomically(lockPath, nextLock);
-      if (isSopQuery) candidateLockInstalled = true;
+      if (isIndependent) candidateLockInstalled = true;
     } catch (error) {
       if (existsSync(stagingDirectory)) {
         rmSync(stagingDirectory, { recursive: true, force: true });
       }
-      if (isSopQuery && destinationInstalled && !candidateLockInstalled) {
+      if (isIndependent && destinationInstalled && !candidateLockInstalled) {
         rmSync(destination, { recursive: true, force: true });
       }
       throw error;
@@ -1656,11 +1713,11 @@ export function ingestContractSet({ projectRoot, sourceDirectory, sourceReposito
         generateMigrations: true,
       });
     }
-    if (isSopQuery) {
+    if (isIndependent) {
       const successor = verifyContractSetDirectory(destination);
       return Object.freeze({
         status: 'CREATED',
-        profile: queryProfile.name,
+        profile: independentProfile.name,
         contract_set_id: successor.manifest.contract_set_id,
         source_git_sha: successor.manifest.source_git_sha,
         path: destination,
@@ -1703,6 +1760,15 @@ function defaultProjectRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 }
 
+const PROFILE_VERIFIERS = {
+  faqAi: verifyIngestedFaqAiContractSet,
+  sopCandidates: options => verifySopCandidateContractSet(options).summary,
+  sopResourceDisableCorrected: verifyIngestedCorrectedSopResourceDisableContractSet,
+  sopResourceDisable: verifyIngestedSopResourceDisableContractSet,
+  sopUnified: verifyIngestedSopUnifiedContractSet,
+  sopUnifiedCorrected: verifyIngestedCorrectedSopUnifiedContractSet,
+};
+
 export function parseCliArguments(argv) {
   const command = argv[0] ?? 'verify';
   if (command !== 'ingest' && command !== 'verify') {
@@ -1719,20 +1785,19 @@ export function parseCliArguments(argv) {
     }
     options[match[1]] = match[2];
   }
-  if (options.profile && (command !== 'verify' || !['sopUnified', 'sopUnifiedCorrected', 'sopResourceDisable', 'sopResourceDisableCorrected', 'sopCandidates'].includes(options.profile))) throw new Error('Unsupported contract-set profile');
+  if (options.profile && (command !== 'verify' || !Object.hasOwn(PROFILE_VERIFIERS, options.profile))) throw new Error('Unsupported contract-set profile');
   return { command, options };
 }
 
 function runCli() {
   const { command, options } = parseCliArguments(process.argv.slice(2));
-  const verifiers = { sopCandidates: options => verifySopCandidateContractSet(options).summary, sopResourceDisableCorrected: verifyIngestedCorrectedSopResourceDisableContractSet, sopResourceDisable: verifyIngestedSopResourceDisableContractSet, sopUnified: verifyIngestedSopUnifiedContractSet, sopUnifiedCorrected: verifyIngestedCorrectedSopUnifiedContractSet };
   const result = command === 'ingest'
     ? ingestContractSetAndGenerate({
         projectRoot: options['project-root'],
         sourceDirectory: options.source,
         sourceRepositoryRoot: options['source-repository-root'],
       })
-    : (verifiers[options.profile] ?? verifyIngestedContractSet)({
+    : (PROFILE_VERIFIERS[options.profile] ?? verifyIngestedContractSet)({
         projectRoot: options['project-root'],
         expectedContractSetId: options.id,
       });
