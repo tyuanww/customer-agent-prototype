@@ -1,6 +1,6 @@
 import { createServer } from 'node:net';
 import { createIdentityProvider } from '../../../../scripts/synthetic-stack/identity-provider.ts';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,6 +70,33 @@ test('review-only administrator manages accounts from Settings without grant con
     await create.getByRole('button', { name: '保存账号', exact: true }).click();
     const row = table.getByRole('row').filter({ hasText: 'review-seat-ui' });
     await expect(row).toContainText('使用中');
+    await expect(row).toContainText('已设置');
+
+    const recoveryUsername = 'review-seat-recovery';
+    const recoveryPassword = 'synthetic-recovered-password';
+    const accountFile = host.seatPasswordAccountsFile;
+    const validAccounts = readFileSync(accountFile);
+    await dashboard.getByRole('button', { name: '新建账号', exact: true }).click();
+    await create.getByLabel('姓名', { exact: true }).fill('合成恢复账号');
+    await create.getByLabel('登录名', { exact: true }).fill(recoveryUsername);
+    await create.getByLabel('密码', { exact: true }).fill('synthetic-initial-password');
+    const recover = create.getByRole('button', { name: '立即重置密码', exact: true });
+    try {
+      writeFileSync(accountFile, '{');
+      await create.getByRole('button', { name: '保存账号', exact: true }).click();
+      await expect(create.getByRole('alert')).toContainText('账号已创建');
+      await expect(recover).toBeVisible();
+      await expect(row).toContainText('暂无法确认');
+    } finally {
+      writeFileSync(accountFile, validAccounts);
+    }
+    await recover.click();
+    const recovery = dashboard.getByRole('dialog', { name: '重置密码', exact: true });
+    await expect(recovery).toContainText(recoveryUsername);
+    await recovery.getByLabel('新密码', { exact: true }).fill(recoveryPassword);
+    await recovery.getByRole('button', { name: '确认重置', exact: true }).click();
+    await expect(recovery).toHaveCount(0);
+    await expect(table.getByRole('row').filter({ hasText: recoveryUsername })).toContainText('已设置');
 
     const reservation = createServer();
     await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
@@ -85,6 +112,12 @@ test('review-only administrator manages accounts from Settings without grant con
     closeIdentity = () => identity.close();
     const passwordOrigin = await identity.listen();
     host.useSeatPasswordIdentity(passwordOrigin);
+    const recoveredLogin = await fetch(`${passwordOrigin}/password`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: recoveryUsername, password: recoveryPassword }),
+    });
+    expect(recoveredLogin.status).toBe(200);
+    await recoveredLogin.body?.cancel();
     let attempt = 0;
     const verifyDesktopLogin = async (password: string, previous?: string) => {
       const seatUserData = path.join(directory, `seat-${++attempt}`);
@@ -140,12 +173,14 @@ test('review-only administrator manages accounts from Settings without grant con
     await row.getByRole('button', { name: '停用', exact: true }).click();
     const disable = dashboard.getByRole('dialog', { name: '停用账号', exact: true });
     await disable.getByRole('button', { name: '确认停用', exact: true }).click();
+    await expect(disable).toHaveCount(0);
     await expect(row).toContainText('已停用');
 
     const seats = await host.requestAs('roster-review-only', '/v1/intake/seats');
     expect(seats.ok).toBe(true);
-    expect(((await seats.json()) as { seats: { username: string; enabled: boolean }[] }).seats)
-      .toContainEqual(expect.objectContaining({ username: 'review-seat-ui', enabled: false }));
+    expect((await seats.json()).seats).toContainEqual({
+      displayName: '合成审核账号', username: 'review-seat-ui', post: '客服', enabled: false,
+    });
 
     const rejected = await fetch(`${passwordOrigin}/password`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'review-seat-ui', password: passwordA }) });
     expect(rejected.status).toBe(401);
@@ -157,6 +192,7 @@ test('review-only administrator manages accounts from Settings without grant con
     const requests = (await host.status()).requests;
     expect(requests).toContain('/v1/access/settings');
     expect(requests).toContain('/v1/intake/seats');
+    expect(requests).toContain('/v1/intake/seats/status');
     expect(requests.some(path => path.startsWith('/v1/intake/sources?'))).toBe(false);
     expect(requests.some(path => path.startsWith('/v1/intake/principals?'))).toBe(false);
     const directoryPage = await host.requestAs('roster-director', '/v1/intake/principals?sourceId=source-a&purpose=contributor');
@@ -165,7 +201,7 @@ test('review-only administrator manages accounts from Settings without grant con
     console.info(JSON.stringify({
       status: 'PASS',
       flow: 'review-only-settings-accounts',
-      seats: ['list', 'create', 'reset-A-B-A', 'password-login', 'previous-password-refused', 'disable'],
+      seats: ['list', 'credential-status', 'create', 'partial-create-recovery', 'reset-A-B-A', 'password-login', 'previous-password-refused', 'disable'],
       grantControls: 'absent',
       screenshots: evidence,
     }));

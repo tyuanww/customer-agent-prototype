@@ -5,7 +5,7 @@ import type { DashboardIterationTask } from '@shared/dashboard-iteration';
 import type { DashboardUsageLogApi, UsageLogRow } from '@shared/dashboard-usage-log';
 import { usageExportPreviewCounts } from '@shared/usage-log-csv';
 import type { DashboardWordingEntry, DashboardWordingView } from '@shared/dashboard-wording';
-import type { SeatAccountIntent, SeatAccountRecord, SeatAccountReply } from '@shared/seat-account-intent';
+import type { SeatAccountIntent, SeatAccountReply, SeatAccountStatusRecord } from '@shared/seat-account-intent';
 
 const REVIEW_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
@@ -143,9 +143,9 @@ export function installIntakeReviewBridge(location: Location = window.location):
   if (!REVIEW_HOSTS.has(location.hostname) || new URLSearchParams(location.search).get('preview') !== 'intake') return false;
   let materials = managementView();
   const permissions = permissionView();
-  let seats: SeatAccountRecord[] = [
-    { displayName: '外包甲', username: 'seat-jia', post: '客服', enabled: true },
-    { displayName: '外包乙', username: 'seat-yi', post: '客服主管', enabled: true },
+  let seats: SeatAccountStatusRecord[] = [
+    { displayName: '外包甲', username: 'seat-jia', post: '客服', enabled: true, credentialStatus: 'configured' },
+    { displayName: '外包乙', username: 'seat-yi', post: '客服主管', enabled: true, credentialStatus: 'not-configured' },
   ];
   exposePreview('dashboardIntake', {
     mode: async () => ({ ok: true, enabled: true }),
@@ -196,10 +196,13 @@ export function installIntakeReviewBridge(location: Location = window.location):
       if (intent.action === 'list') return { ok: true, action: 'list', seats };
       if (intent.action === 'create') {
         const seat = { displayName: intent.displayName, username: intent.username, post: intent.post, enabled: true };
-        seats = [...seats, seat];
+        seats = [...seats, { ...seat, credentialStatus: 'configured' }];
         return { ok: true, action: 'create', seat };
       }
-      if (intent.action === 'reset') return { ok: true, action: 'reset', username: intent.username };
+      if (intent.action === 'reset') {
+        seats = seats.map(seat => seat.username === intent.username ? { ...seat, credentialStatus: 'configured' } : seat);
+        return { ok: true, action: 'reset', username: intent.username };
+      }
       seats = seats.map(seat => seat.username === intent.username ? { ...seat, enabled: false } : seat);
       return { ok: true, action: 'disable', username: intent.username };
     },

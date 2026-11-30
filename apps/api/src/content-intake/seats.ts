@@ -1,4 +1,4 @@
-import { createSeatPasswordFile, seatPasswordFilePath, type SeatPasswordFile } from './seat-password-file.js';
+import { createSeatPasswordFile, seatBindingIdFor, seatPasswordFilePath, type SeatCredentialStatus, type SeatPasswordFile } from './seat-password-file.js';
 import type { IntakePool, IntakeTransaction } from './transaction.js';
 
 /**
@@ -22,6 +22,8 @@ export type SeatView = Readonly<{
   enabled: boolean;
 }>;
 
+type SeatStatusView = SeatView & Readonly<{ credentialStatus: SeatCredentialStatus }>;
+
 /** The refusal vocabulary these routes use. They sit outside the frozen OpenAPI bundle, the same
  *  way `GET /v1/auth/job` does, so the reasons are theirs and not the intake enum's. Every value
  *  here is something an operator can act on; anything else stays an internal failure. */
@@ -40,7 +42,6 @@ export class SeatRefusal extends Error {
 
 const POSTS: readonly string[] = Object.freeze(['客服', '客服主管']);
 const ACTIONABLE = new Set<string>(SEAT_REASONS);
-const USERNAME = /^[A-Za-z0-9_-]{1,64}$/;
 const UNIQUE_SEAT_CONSTRAINTS: Readonly<Record<string, SeatReason>> = Object.freeze({
   subject_bindings_pkey: 'SEAT_EXISTS',
   subject_bindings_user_id_key: 'SEAT_EXISTS',
@@ -71,11 +72,12 @@ function keysOnly(input: unknown, keys: readonly string[]): Record<string, unkno
   return record;
 }
 
-function usernameOf(value: unknown): string {
+function seatIdentity(value: unknown): { username: string; bindingId: string } {
   if (typeof value !== 'string') throw new SeatRefusal('SEAT_USERNAME_INVALID');
-  const trimmed = value.trim();
-  if (!USERNAME.test(trimmed)) throw new SeatRefusal('SEAT_USERNAME_INVALID');
-  return trimmed;
+  const username = value.trim();
+  const bindingId = seatBindingIdFor(username);
+  if (bindingId === null) throw new SeatRefusal('SEAT_USERNAME_INVALID');
+  return { username, bindingId };
 }
 
 function passwordOf(value: unknown): string {
@@ -88,6 +90,7 @@ function passwordOf(value: unknown): string {
 export type SeatService = Readonly<{
   capabilities: (actorId: string) => Promise<{ readonly canManage: boolean }>;
   list: (actorId: string) => Promise<readonly SeatView[]>;
+  listStatuses: (actorId: string) => Promise<readonly SeatStatusView[]>;
   create: (actorId: string, input: unknown) => Promise<SeatView>;
   reset: (actorId: string, input: unknown) => Promise<{ username: string }>;
   disable: (actorId: string, input: unknown) => Promise<{ username: string }>;
@@ -146,12 +149,20 @@ export function createSeatService(
       return list();
     },
 
+    async listStatuses(actorId) {
+      await requireAdministrator(actorId);
+      const seats = await list();
+      if (seats.length === 0) return [];
+      const statuses = await passwordFile.statuses(seats.map((seat) => seat.username));
+      return seats.map((seat) => ({ ...seat, credentialStatus: statuses.get(seat.username) ?? 'unavailable' }));
+    },
+
     async create(actorId, input) {
       await requireAdministrator(actorId);
       const record = keysOnly(input, ['displayName', 'username', 'password', 'post']);
       const displayName = typeof record.displayName === 'string' ? record.displayName.trim() : '';
       if (displayName.length < 1 || displayName.length > 256) throw new SeatRefusal('SEAT_DISPLAY_NAME_INVALID');
-      const username = usernameOf(record.username);
+      const { username, bindingId } = seatIdentity(record.username);
       const post = typeof record.post === 'string' && POSTS.includes(record.post) ? record.post : null;
       if (!post) throw new SeatRefusal('SEAT_POST_INVALID');
       const password = passwordOf(record.password);
@@ -165,7 +176,7 @@ export function createSeatService(
       // log in, which the list shows and a reset repairs; the reverse order would leave a working
       // password for a binding that was rolled back.
       try {
-        await passwordFile.upsert(username, `synthetic_seat_${username}`, password);
+        await passwordFile.upsert(username, bindingId, password);
       } catch (error) {
         throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN', { cause: error });
       }
@@ -177,12 +188,12 @@ export function createSeatService(
       // The HTTP route puts the path username into this object after rejecting a body copy.
       // Dropping it here made every reset look like a bad request.
       const record = keysOnly(input, ['username', 'password']);
-      const username = usernameOf(record.username);
+      const { username, bindingId } = seatIdentity(record.username);
       const password = passwordOf(record.password);
       // Reset writes no database state, so existence comes from the list the operator reads.
       if (!(await list()).some((seat) => seat.username === username)) throw new SeatRefusal('SEAT_NOT_FOUND');
       try {
-        await passwordFile.upsert(username, `synthetic_seat_${username}`, password);
+        await passwordFile.upsert(username, bindingId, password);
       } catch (error) {
         throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN', { cause: error });
       }
@@ -192,7 +203,7 @@ export function createSeatService(
     async disable(actorId, input) {
       await requireAdministrator(actorId);
       const record = keysOnly(input, ['username']);
-      const username = usernameOf(record.username);
+      const { username } = seatIdentity(record.username);
       await rows('SELECT backend_identity.disable_seat($1,$2,$3)', [username, home.tenantId, home.appId]);
       return { username };
     },

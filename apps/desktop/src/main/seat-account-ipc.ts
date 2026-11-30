@@ -1,6 +1,7 @@
 import { app, ipcMain, type WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { isSeatAccountIntent, type SeatAccountIntent, type SeatAccountRecord, type SeatAccountReply } from '../shared/seat-account-intent';
+import { isSeatAccountIntent, isSeatAccountUsername, parseSeatAccountRecord, SEAT_CREATED_WITHOUT_PASSWORD, type SeatAccountIntent, type SeatAccountReply, type SeatAccountStatusRecord } from '../shared/seat-account-intent';
+import { exactKeys } from '../shared/product-session';
 import { isTrustedMainFrameSender } from './sender-guard';
 import type { ProductSession } from './product-session';
 import { ProductHttpError } from './product-http';
@@ -21,8 +22,7 @@ import {
  * and `package.json`, so the call always failed there. The work now goes to the server, where
  * `backend_identity.create_seat` owns the identity writes.
  *
- * The renderer contract is unchanged: `dashboard:seats-command` still takes the same four intents
- * and still answers with the same reply shape. Only the transport moved.
+ * `dashboard:seats-command` takes four intents and projects account data and write outcomes.
  */
 const CHANNEL = 'dashboard:seats-command';
 const NOT_SAVED_MESSAGE = '账号没有保存。';
@@ -46,8 +46,7 @@ function seatOutcome(
   username: string,
 ): DashboardDomainOutcome<SeatAccountReply> {
   if (reply.ok) return { kind: 'committed', result: reply, resultRef: username };
-  const failure = reply as { ok: false; message: string };
-  if (failure.message === NOT_SAVED_MESSAGE) {
+  if (reply.message === NOT_SAVED_MESSAGE) {
     return { kind: 'unknown', result: UNKNOWN };
   }
   return { kind: 'failed', result: reply, failureCode: 'FORBIDDEN' };
@@ -75,10 +74,7 @@ const REFUSALS: Readonly<Record<string, string>> = Object.freeze({
   FILE_INVALID: '账号输入无效。',
   SCOPE_DENIED: '当前身份不能管理账号。',
   SEAT_FORBIDDEN: '当前身份不能管理账号。',
-  SEAT_PASSWORD_NOT_WRITTEN: '身份记录没有丢失，但口令没有写入。请从账号列表重试重置密码。',
 });
-
-type SeatRow = Readonly<{ displayName: string; username: string; post: string; enabled: boolean }>;
 
 /** Each confirmation is a new command, even when its desired password matches an old command. */
 type SeatCommandIdentity = Readonly<{
@@ -87,14 +83,6 @@ type SeatCommandIdentity = Readonly<{
   username: string;
 }>;
 
-function sameRow(value: unknown): SeatRow | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const row = value as Record<string, unknown>;
-  if (typeof row.displayName !== 'string' || typeof row.username !== 'string'
-    || typeof row.post !== 'string' || typeof row.enabled !== 'boolean') return null;
-  return { displayName: row.displayName, username: row.username, post: row.post, enabled: row.enabled };
-}
-
 /** Reasons arrive as `details.reason` on an intake failure, which `ProductHttpError` carries
  *  through unchanged. The enum is open on the server side, so read the field rather than a closed
  *  contract schema these routes sit outside of. */
@@ -102,7 +90,15 @@ function refusalReason(error: unknown): string | null {
   return error instanceof ProductHttpError && typeof error.reason === 'string' ? error.reason : null;
 }
 
-function seatFailureReply(error: unknown): SeatAccountReply | null {
+function seatFailureReply(error: unknown, identity: SeatCommandIdentity): SeatAccountReply | null {
+  if (refusalReason(error) === 'SEAT_PASSWORD_NOT_WRITTEN') {
+    if (!(error instanceof ProductHttpError) || error.response?.status !== 500) return null;
+    if (identity.action === 'create' && isSeatAccountUsername(identity.username)) {
+      return { ok: false, kind: 'created-without-password', username: identity.username, message: SEAT_CREATED_WITHOUT_PASSWORD };
+    }
+    if (identity.action === 'reset') return { ok: false, message: '密码未能确认写入。请重试重置密码。' };
+    return null;
+  }
   const message = REFUSALS[refusalReason(error) ?? ''];
   if (message) return { ok: false, message };
   if (error instanceof ProductHttpError
@@ -118,7 +114,7 @@ export function registerSeatAccountIpc(
   devUrl: () => string | undefined,
   enabled: () => boolean,
   canManageAccounts: () => boolean,
-  listSeats: ((epoch: number) => Promise<{ readonly seats: readonly SeatAccountRecord[] } | { readonly state: 'closed' }>) | null = null,
+  listSeats: ((epoch: number) => Promise<{ readonly seats: readonly SeatAccountStatusRecord[] } | { readonly state: 'closed' }>) | null = null,
 ) {
   const plane = session
     ? dashboardControlPlaneForSession(session, userDataDirectory())
@@ -176,7 +172,7 @@ export function registerSeatAccountIpc(
                 return seatOutcome(await work(operation), username);
               } catch (error) {
                 if (operation.signal.aborted) throw error;
-                const reply = seatFailureReply(error);
+                const reply = seatFailureReply(error, identity);
                 if (reply) {
                   return {
                     kind: 'failed',
@@ -204,15 +200,16 @@ export function registerSeatAccountIpc(
             method: 'POST',
             body: { displayName: intent.displayName, username: intent.username, password: intent.password, post: intent.post },
           }, operation);
-          const seat = sameRow((value as { seat?: unknown }).seat);
-          return seat ? { ok: true, action: 'create', seat: seat as SeatAccountRecord } : NOT_SAVED;
+          const seat = exactKeys(value, ['seat']) ? parseSeatAccountRecord(value.seat) : null;
+          return seat?.username === intent.username ? { ok: true, action: 'create', seat } : NOT_SAVED;
         }, intent.username);
       }
       if (intent.action === 'reset') {
         return runMutation(async (operation) => {
-          await request(epoch, `/v1/intake/seats/${encodeURIComponent(intent.username)}/password`, {
+          const value = await request(epoch, `/v1/intake/seats/${encodeURIComponent(intent.username)}/password`, {
             method: 'POST', body: { password: intent.password },
           }, operation);
+          if (!exactKeys(value, ['reset']) || !exactKeys(value.reset, ['username']) || value.reset.username !== intent.username) return NOT_SAVED;
           return { ok: true, action: 'reset', username: intent.username };
         }, intent.username);
       }

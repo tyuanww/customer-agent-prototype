@@ -64,13 +64,15 @@ node --input-type=module -e 'import { INTAKE_DESTINATION_ROWS as rows } from "./
 | `reset` | `username`、`password` | `{ ok: true, action: "reset", username }` |
 | `disable` | `username` | `{ ok: true, action: "disable", username }` |
 
-`seats` 的每一项和 create 的 `seat` 都是 `displayName`、`username`、`post`、`enabled`。类型在 `apps/desktop/src/shared/seat-account-intent.ts`：`isSeatAccountIntent`、`seatAccountReply`、`SeatAccountApi`、`SeatAccountRecord`。`isSeatAccountIntent` 只核对字段形状和岗位是两种之一，不核对登录名正则。
+列表和创建回执共用 `displayName`、`username`、`post`、`enabled`。列表另返回 `credentialStatus`，界面分别显示「已设置」「未设置」「暂无法确认」。密码状态与「使用中」「已停用」分别展示。停用账号可以保留已设置的密码。`apps/desktop/src/shared/seat-account-intent.ts` 维护意图、回复和账号投影类型。意图检查验证字段形状及岗位，登录名正则由 API 校验。
 
 登录名必须匹配 `^[A-Za-z0-9_-]{1,64}$`，姓名为 1 至 256 字且不含控制字符。API 创建及重设接受 8 至 256 个字符的口令，前后空白原样保留；桌面登录保留旧账号的 1 至 7 字符口令兼容，并接受到 256 字符，不裁剪口令。绑定 ID 是 `synthetic_seat_` 加登录名。停用只把人员标成不可用，不删除。
 
-Main 把服务端的可操作拒绝映射为岗位、登录名、重名、权限或口令文件错误。回复形状不通过 `seatAccountReply`、IPC 输入或窗口校验失败时返回明确失败，不伪造保存成功。
+Main 验证列表和创建、重置回执的形状，把服务端的可操作拒绝映射为岗位、登录名、重名、权限或口令文件错误。
 
-Electron 主进程把意图交给产品 API 的账号路由（`GET /v1/intake/seats/administration`、`GET`/`POST /v1/intake/seats`、`POST /v1/intake/seats/:username/password`、`DELETE /v1/intake/seats/:username`）。身份行由迁移 `0068` 引入的 `SECURITY DEFINER` 函数写入：`backend_identity.create_seat`、`list_seats`、`disable_seat`。它们的所有者是集群所有者，`EXECUTE` 只授给 `intake_business`，能力角色拿不到任何身份表的写权限。
+Electron 主进程把意图交给产品 API 的账号路由（`GET /v1/intake/seats/administration`、`GET /v1/intake/seats/status`、`GET`/`POST /v1/intake/seats`、`POST /v1/intake/seats/:username/password`、`DELETE /v1/intake/seats/:username`）。旧列表 `GET /v1/intake/seats` 继续返回四个账号字段。Main 只在新版路由返回 Fastify 的未注册路由 404 时回读旧列表，并为每行显示「暂无法确认」。身份行由迁移 `0068` 引入的 `SECURITY DEFINER` 函数写入：`backend_identity.create_seat`、`list_seats`、`disable_seat`。它们的所有者是集群所有者，`EXECUTE` 只授给 `intake_business`，能力角色拿不到任何身份表的写权限。
+
+状态路由通过现有账号管理门禁，先按已配置租户和应用读取坐席，再读取一次口令文件快照。登录名与绑定 ID 唯一对应且条目满足登录读取格式时为 `configured`。可用快照中既没有对应登录名也没有其绑定时为 `not-configured`。文件缺失、不可读、结构损坏或没有可用条目时为 `unavailable`。有关条目冲突、绑定不符或格式无效时，该坐席同样为 `unavailable`。回复只包含账号字段和枚举状态。
 
 迁移 `0078` 将建席与业务授权分开。创建和登录只建立身份、岗位及其事实，不签发或恢复业务授权，也不要求存在已发布或可分配来源。管理员需另行人工授予查询权限。迁移不修改已有授权；已有自动授权需要按实际业务情况另行审查。
 
@@ -78,11 +80,11 @@ Electron 主进程把意图交给产品 API 的账号路由（`GET /v1/intake/se
 
 每次确认账号写入都由 Main 分配独立命令标识。控制面只对该标识、动作和登录名计算持久摘要，口令只在执行期间的内存和受控 HTTP 请求中使用。已完成历史不能代替后续新重设；操作的等待、取消和结果未知仍由控制面记录。同账号相同的执行中提交共享等待，不同提交会被阻止；未知结果在重启后仍阻止该账号的新写入，不从列表存在推断口令已保存。旧记录没有账号目标时保守阻止新的账号写入。当前服务端没有账号命令回执，无法自动证明未知重设完成，须由管理员受控核对和恢复。历史控制面摘要保留，升级不改写旧审计字段。
 
-创建、重设、停用的失败在当前弹窗中显示并保留输入。登录窗内容超出当前可用高度时可滚动，错误提示不会让登录按钮永久落在不可达区域。
+一般的创建、重设、停用拒绝在当前弹窗中显示并保留输入。登录窗内容超出当前可用高度时可滚动，错误提示不会让登录按钮永久落在不可达区域。
 
 口令只以 salt 和 scrypt 哈希写入服务端 `CUSTOMER_AGENT_STACK_ROOT` 下的 `password-accounts.json`，由身份服务的 `/password` 每次重读，所以写入立即生效。明文密码不进页面、不进数据库、不进 git。
 
-身份行与口令文件是两个存储边界，不能伪装成单个原子提交。数据库身份先提交，口令随后写入。口令写入失败时 API 返回 `SEAT_PASSWORD_NOT_WRITTEN`，界面明确提示身份记录没有丢失并引导从账号列表重置密码，不误报“账号没有保存”。该恢复路径不要求重新创建登录名。
+数据库身份先提交，随后写入口令文件。创建请求收到 `SEAT_PASSWORD_NOT_WRITTEN` 的明确回执时，Main 用已确认创建命令的登录名通知工作台。新建弹窗清空已输入的密码，显示「账号已创建，密码未能确认写入」和「立即重置密码」。点击后在同一弹窗为该登录名输入新密码。确认重置成功后关闭弹窗并刷新列表。密码状态是当前文件快照，未知重置的围栏继续保留。
 
 同一口令文件的写入由相邻的 `.lock` 目录跨进程串行。创建和重置先异步计算 scrypt 哈希，再在短临界区内读取、修改、同步临时文件并原子替换账号文件。锁等待使用异步定时器，不阻塞 API 事件循环，10 秒后失败。锁目录记录随机持有者令牌和进程 ID；持有进程仍存活时，即使目录时间很旧也不能抢锁。持有进程已退出时可以立即回收。无法读到持有者的锁目录超过 30 秒后才回收。释放时先复核令牌仍属于自己，再删除锁。两个管理员并发写入时，后完成的一方会读到前一方提交的完整文件，不会用旧快照覆盖它。
 

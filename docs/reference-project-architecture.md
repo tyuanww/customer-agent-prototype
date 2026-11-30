@@ -102,7 +102,7 @@ Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、
 | `apps/desktop/src/main/content-intake-permissions.ts` / `content-intake-permissions-ipc.ts` | 内容管理内的业务权限配置；复用完整授权/来源发现与已登记人员目录，持有限时选择句柄、只读预览、精确保存/撤销请求、未知结果恢复及窗口关闭提醒；人员自己的较早截止独立失效 | 仅 FAQ 合成 profile；renderer 不构造主体/范围/操作键；当前姓名不可用的历史授权按记录编号、范围和原原因核对，不猜名字；本片 UI 不新增 delegation/root allocation/接管操作 |
 | `apps/desktop/src/main/page-use.ts` / `seat-account-ipc.ts` | `PageUseReader` 并行投影授权分配资格与账号管理资格，使用同一 session epoch 拒绝迟到结果；`dashboard:seats-command` 把 list/create/reset/disable 意图交给产品 API | 远程及显式 FAQ 合成工作台可用；Setting 入口只认 active grant 或 active account 能力，仅有恢复说明的 closed grant 不打开；Main 校验主帧和当前账号快照，renderer 不持主体 ID；建账号不自动授予业务权限 |
 | `apps/api/src/content-intake/seats.ts` | 管理员资格检查采用请求时授权；成功检查是命令的授权线性化点，后续撤销不取消已受理命令，撤销后的新命令失败 | 资格检查与数据库写入不在同一事务；数据库身份与外部口令文件也不是单个原子提交；create、reset、disable 各自完成边界见资料页文档 |
-| `apps/desktop/src/shared/seat-account-intent.ts` | `isSeatAccountIntent`、`seatAccountReply`、`SeatAccountApi`、`SeatAccountRecord`（`displayName`、`username`、`post`、`enabled`） | 只校验四种意图的字段形状；登录名正则在合成栈 `seatUsername` |
+| `apps/desktop/src/shared/seat-account-intent.ts` | 四种账号意图、账号列表与口令写入结果的类型和解析器 | 账号列表由 Main 读取；密码状态和创建补救行为见[坐席命令](reference-intake-pages.md#坐席命令) |
 | `apps/desktop/src/shared/runtime-ports.ts` | 开发、WSL 测试、生产的固定 loopback 端口对，以及合成栈保留端口和相邻端口对判定 | 环境根目录、数据库、进程生命周期和用户数据路径；这些分别由合成栈脚本与 Main 的配置边界拥有 |
 | `apps/api/src/content-intake/discovery.ts` managementContext | 在原内容事务和发布锁内投影当前来源版本、本人 principal、事实版本、发布基线及最早有效期；只允许当前来源 import，receive 重新验权并比较版本 | 只读输入提示，不是资格、租约或提交票据；仅隔离宿主注册，不从 userId 推断主体或把未知基线当空值 |
 | `apps/api/src/content-intake/discovery.ts` candidates | 会话及完整权限绑定的候选游标；每页最多扫描 limit 个版本，readiness 复用 readCandidate | 可因动态状态过滤返回带 nextCursor 的空页；非同一时刻快照；不推断当前发布基线 |

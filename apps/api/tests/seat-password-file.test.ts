@@ -68,6 +68,45 @@ describe('seat password file', () => {
     file = seatPasswordFilePath(root);
     writeFileSync(file, `${JSON.stringify([buildAccount('synthetic_owner', 'synthetic_owner', 'baseline pass')])}\n`, { mode: 0o600 });
   });
+
+  it('projects only requested usernames with usable, unique, matching credential bindings', async () => {
+    const store = createSeatPasswordFile(file);
+    const account = (username: string, bindingId = `synthetic_seat_${username}`) => ({
+      username, bindingId, salt: 'a'.repeat(32), hash: 'b'.repeat(128),
+    });
+    writeFileSync(file, JSON.stringify([
+      account('configured'),
+      account('duplicate'), account('duplicate'),
+      account('wrong-binding', 'synthetic_seat_other'),
+      account('aliased'), account('alias', 'synthetic_seat_aliased'),
+      { ...account('malformed'), hash: 'invalid' },
+      account('unrequested'),
+    ]));
+    expect(await store.statuses(['configured', 'missing', 'duplicate', 'wrong-binding', 'other', 'aliased', 'malformed']))
+      .toEqual(new Map([
+        ['configured', 'configured'],
+        ['missing', 'not-configured'],
+        ['duplicate', 'unavailable'],
+        ['wrong-binding', 'unavailable'],
+        ['other', 'unavailable'],
+        ['aliased', 'unavailable'],
+        ['malformed', 'unavailable'],
+      ]));
+  });
+
+  it('cannot confirm absence when the file is missing, unreadable, corrupt or has no usable account', async () => {
+    const store = createSeatPasswordFile(file);
+    const expected = new Map([['seat-not-yet-configured', 'unavailable']]);
+    rmSync(file);
+    expect(await store.statuses([...expected.keys()])).toEqual(expected);
+    mkdirSync(file);
+    expect(await store.statuses([...expected.keys()])).toEqual(expected);
+    rmSync(file, { recursive: true });
+    for (const fileContents of ['{', '[]', JSON.stringify([{ username: 'seat-not-yet-configured' }])]) {
+      writeFileSync(file, fileContents);
+      expect(await store.statuses([...expected.keys()])).toEqual(expected);
+    }
+  });
   afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
   it('writes an entry the identity server accepts', async () => {

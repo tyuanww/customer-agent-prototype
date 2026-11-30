@@ -43,6 +43,7 @@ function runtimeFixture(parent: string): string {
     .map((name) => `packages/${name}`).concat('apps/api');
   const archive = execFileSync('git', ['archive', 'HEAD',
     '.gitignore', 'package.json', 'VERSION', 'scripts/synthetic-stack',
+    'apps/api/src/content-intake/seat-password-file.ts',
     'apps/desktop/src/shared/runtime-ports.ts', 'apps/desktop/src/shared/synthetic-catalog.ts',
     'packages/database/migrations/manifest.generated.json',
     ...packages.map((directory) => `${directory}/package.json`),

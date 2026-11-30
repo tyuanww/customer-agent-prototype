@@ -37,17 +37,19 @@ function fixture(write: (password: string) => Promise<void> = async () => undefi
         if (typeof password !== 'string') throw new Error('missing synthetic password');
         writes.push(password);
         await write(password);
-        return { status: 200, value: {} };
+        return { status: 200, value: { reset: { username: path.split('/')[4] } } };
       }
       throw new Error(`unexpected path ${path}`);
     }),
   } as unknown as ProductSession;
-  const owned = registerSeatAccountIpc(session, () => dashboard, () => 'http://127.0.0.1:5173/', () => true, () => accountsOpen);
+  const owned = registerSeatAccountIpc(session, () => dashboard, () => 'http://127.0.0.1:5173/', () => true, () => accountsOpen,
+    async () => ({ seats: [{ displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true, credentialStatus: 'configured' }] }));
   const command = mock.handlers.get('dashboard:seats-command')!;
   const event = { sender: dashboard, senderFrame: frame } as IpcMainInvokeEvent;
   return {
     session, writes, dispose: owned.dispose,
     revoke: () => { accountsOpen = false; },
+    list: () => command(event, { action: 'list' }),
     reset: (password: string, username = 'synthetic-seat') => command(event, { action: 'reset', username, password }),
   };
 }
@@ -98,6 +100,7 @@ it('keeps a lost response unknown across restart and never replaces it with a ne
     const plane = dashboardControlPlaneForSession(f.session, directory);
     const original = plane.currentSync()[0];
     expect(original).toMatchObject({ domain: 'accounts', state: 'unknown', canRecover: true });
+    await expect(f.list()).resolves.toMatchObject({ ok: true, seats: [{ username: 'synthetic-seat', credentialStatus: 'configured' }] });
     await expect(plane.recover('accounts')).resolves.toMatchObject({ operationId: original?.operationId, state: 'unknown' });
     await expect(f.reset('fixture-password-B')).resolves.toMatchObject({ ok: false, message: expect.stringContaining('还未确认') });
     await expect(f.reset('fixture-password-B', 'other-seat')).resolves.toMatchObject({ ok: true });

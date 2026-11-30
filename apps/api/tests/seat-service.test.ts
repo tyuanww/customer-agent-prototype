@@ -30,6 +30,7 @@ function harness(
     },
   } as unknown as IntakePool;
   const passwordFile: SeatPasswordFile = {
+    async statuses() { return new Map(); },
     async upsert(username, bindingId, password) {
       if (passwordFailure) throw passwordFailure;
       passwords.push({ username, bindingId, password });
@@ -67,6 +68,7 @@ describe('seat service', () => {
   it('refuses every operation when the caller may not administer seats, and writes nothing', async () => {
     const { service, queries, passwords } = harness([], false);
     await expect(service.list('agent')).rejects.toMatchObject({ reason: 'SEAT_FORBIDDEN' });
+    await expect(service.listStatuses('agent')).rejects.toMatchObject({ reason: 'SEAT_FORBIDDEN' });
     await expect(service.create('agent', {
       displayName: '合成客服', username: 'alice', password: 'correct horse', post: '客服',
     })).rejects.toMatchObject({ reason: 'SEAT_FORBIDDEN' });
@@ -126,6 +128,7 @@ describe('seat routes', () => {
     const seats: SeatService = {
       async capabilities() { return { canManage: false }; },
       async list() { return refuse('list'); },
+      async listStatuses() { return refuse('listStatuses'); },
       async create() { return refuse('create'); },
       async reset() { return refuse('reset'); },
       async disable() { return refuse('disable'); },
@@ -137,6 +140,7 @@ describe('seat routes', () => {
     const headers = { 'x-mock-user': 'user-agent', 'x-mock-role': 'agent' };
     const capability = await app.inject({ method: 'GET', url: '/v1/intake/seats/administration', headers });
     const listed = await app.inject({ method: 'GET', url: '/v1/intake/seats', headers });
+    const listedStatuses = await app.inject({ method: 'GET', url: '/v1/intake/seats/status', headers });
     const created = await app.inject({
       method: 'POST', url: '/v1/intake/seats', headers: { ...headers, 'content-type': 'application/json' },
       payload: { displayName: '合成客服', username: 'alice', password: 'correct horse', post: '客服' },
@@ -148,11 +152,11 @@ describe('seat routes', () => {
     const disabled = await app.inject({ method: 'DELETE', url: '/v1/intake/seats/alice', headers });
     expect(capability.statusCode).toBe(200);
     expect(capability.json()).toEqual({ canManage: false });
-    for (const response of [listed, created, reset, disabled]) {
+    for (const response of [listed, listedStatuses, created, reset, disabled]) {
       expect(response.statusCode).toBe(403);
       expect(response.json()).toMatchObject({ error: { code: 'FORBIDDEN', details: { reason: 'SEAT_FORBIDDEN' } } });
     }
-    expect(calls).toEqual(['list', 'create', 'reset', 'disable']);
+    expect(calls).toEqual(['list', 'listStatuses', 'create', 'reset', 'disable']);
     await app.close();
   });
 
@@ -161,6 +165,7 @@ describe('seat routes', () => {
     const seats: SeatService = {
       async capabilities() { return { canManage: true }; },
       async list() { return []; },
+      async listStatuses() { return []; },
       async create() { throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN'); },
       async reset() { throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN'); },
       async disable() { return { username: 'alice' }; },

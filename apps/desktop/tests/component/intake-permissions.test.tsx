@@ -8,7 +8,7 @@ import { afterEach,expect,it,vi } from 'vitest';
 import { ContentIntakePermissions } from '../../src/main/content-intake-permissions';
 import type { IntakePermissionCommand, IntakePermissionReply, IntakePermissionView } from '../../src/shared/content-intake-permissions';
 import { actionsForIntakePost } from '../../src/shared/intake-post-actions';
-import type { SeatAccountApi, SeatAccountIntent, SeatAccountRecord } from '../../src/shared/seat-account-intent';
+import { SEAT_CREATED_WITHOUT_PASSWORD, type SeatAccountApi, type SeatAccountIntent, type SeatAccountStatusRecord } from '../../src/shared/seat-account-intent';
 import { IntakePermissions } from '../../src/renderer/features/dashboard/IntakePermissions';
 import { intakePermissionsData } from '../fixtures/intake-permissions-data';
 const PAGE = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/renderer/features/dashboard/IntakePermissions.tsx');
@@ -158,11 +158,11 @@ it('does not offer a post the current scope cannot grant',async()=>{
 it('creates an outsourced seat from an intent and does not keep the password on the page',async()=>{
  const main=new ContentIntakePermissions(intakePermissionsData().session),user=userEvent.setup();
  const intents:SeatAccountIntent[]=[];
- const seats:SeatAccountRecord[]=[{displayName:'已有坐席',username:'seatkept',post:'客服主管',enabled:true}];
+ const seats:SeatAccountStatusRecord[]=[{displayName:'已有坐席',username:'seatkept',post:'客服主管',enabled:true,credentialStatus:'configured'}];
  window.dashboardPermissions={current:async()=>({ok:true,view:main.view()}),command:async c=>({ok:true,view:await main.command(c)}),onInvalidated:fn=>main.subscribe(fn)};
  window.dashboardSeats={command:async intent=>{intents.push(structuredClone(intent));
   if(intent.action==='list')return {ok:true,action:'list',seats:seats.map(seat=>({...seat}))};
-  if(intent.action==='create'){const seat={displayName:intent.displayName,username:intent.username,post:intent.post,enabled:true};seats.push(seat);return {ok:true,action:'create',seat};}
+  if(intent.action==='create'){const seat={displayName:intent.displayName,username:intent.username,post:intent.post,enabled:true};seats.push({...seat,credentialStatus:'configured'});return {ok:true,action:'create',seat};}
   if(intent.action==='reset')return {ok:true,action:'reset',username:intent.username};
   const row=seats.find(seat=>seat.username===intent.username); if(row) row.enabled=false;
   return {ok:true,action:'disable',username:intent.username};}};
@@ -203,11 +203,13 @@ it('creates an outsourced seat from an intent and does not keep the password on 
   await user.click(within(row).getByRole('button',{name:'重置密码'}));
   setPassword(screen.getByLabelText('新密码'), 'pw-seat-reset');
   await user.click(screen.getByRole('button',{name:'确认重置'}));
-  expect(intents.at(-1)).toEqual({action:'reset',username:'seatui',password:'pw-seat-reset'});
+  expect(intents.at(-2)).toEqual({action:'reset',username:'seatui',password:'pw-seat-reset'});
+  expect(intents.at(-1)).toEqual({action:'list'});
   expect(document.body.innerHTML).not.toContain('pw-seat-reset');
   expect(screen.queryByLabelText('新密码')).not.toBeInTheDocument();
-  expect(within(row).queryByRole('button',{name:'确认停用'})).not.toBeInTheDocument();
-  await user.click(within(row).getByRole('button',{name:'停用'}));
+  const refreshedRow=await screen.findByRole('row',{name:/seatui/});
+  expect(within(refreshedRow).queryByRole('button',{name:'确认停用'})).not.toBeInTheDocument();
+  await user.click(within(refreshedRow).getByRole('button',{name:'停用'}));
   const confirm=screen.getByRole('button',{name:'确认停用'});
   expect(confirm).toHaveClass('ant-btn-dangerous');
   expect(intents.some(intent=>intent.action==='disable')).toBe(false);
@@ -731,7 +733,7 @@ it('ignores a late read rejection after a newer accounts list loads', async () =
   let rejectOldRead: (error: Error) => void = () => undefined;
   const command = vi.fn<SeatAccountApi['command']>()
     .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOldRead = reject; }))
-    .mockResolvedValue({ ok: true, action: 'list', seats: [{ displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true }] });
+    .mockResolvedValue({ ok: true, action: 'list', seats: [{ displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true, credentialStatus: 'configured' }] });
   window.dashboardSeats = { command };
   render(<StrictMode><IntakePermissions canViewGrantSettings={false} canManageAccounts active /></StrictMode>);
   expect(await screen.findByRole('row', { name: /合成坐席/ })).toBeVisible();
@@ -744,7 +746,7 @@ it('keeps account refusal inside the open create and reset dialogs with inputs i
   const user = userEvent.setup();
   const message = '密码须为 8 至 256 个字符，前后空格会保留。';
   window.dashboardSeats = { command: async intent => intent.action === 'list'
-    ? { ok: true, action: 'list', seats: [{ displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true }] }
+    ? { ok: true, action: 'list', seats: [{ displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true, credentialStatus: 'configured' }] }
     : { ok: false, message } };
   render(<IntakePermissions canViewGrantSettings={false} canManageAccounts active />);
   const table = await screen.findByRole('table', { name: '账号' });
@@ -763,4 +765,53 @@ it('keeps account refusal inside the open create and reset dialogs with inputs i
   await user.click(within(reset).getByRole('button', { name: '确认重置' }));
   expect(await within(reset).findByRole('alert')).toHaveTextContent(message);
   expect(within(reset).getByLabelText('新密码')).toHaveValue('short');
+});
+
+it('recovers a partially created account in the same dialog and reloads the confirmed password status', async () => {
+  const user = userEvent.setup();
+  const seats: SeatAccountStatusRecord[] = [
+    { displayName: '合成已停用坐席', username: 'disabled-seat', post: '客服', enabled: false, credentialStatus: 'configured' },
+    { displayName: '合成状态未知坐席', username: 'unknown-seat', post: '客服', enabled: true, credentialStatus: 'unavailable' },
+  ];
+  const command = vi.fn<SeatAccountApi['command']>(async intent => {
+    if (intent.action === 'list') return { ok: true, action: 'list', seats: structuredClone(seats) };
+    if (intent.action === 'create') {
+      seats.push({ displayName: intent.displayName, username: intent.username, post: intent.post, enabled: true, credentialStatus: 'not-configured' });
+      return { ok: false, kind: 'created-without-password', username: intent.username, message: SEAT_CREATED_WITHOUT_PASSWORD };
+    }
+    if (intent.action === 'reset' && seats[2]?.username === intent.username) {
+      seats[2].credentialStatus = 'configured';
+      return { ok: true, action: 'reset', username: intent.username };
+    }
+    throw new Error('unexpected synthetic seat command');
+  });
+  window.dashboardSeats = { command };
+  render(<IntakePermissions canViewGrantSettings={false} canManageAccounts active />);
+  const table = await screen.findByRole('table', { name: '账号' });
+  expect(within(table).getByRole('columnheader', { name: '密码状态' })).toBeVisible();
+  expect(within(table).getByRole('row', { name: /合成已停用坐席/ })).toHaveTextContent('已停用已设置');
+  expect(within(table).getByRole('row', { name: /合成状态未知坐席/ })).toHaveTextContent('暂无法确认');
+  await user.click(screen.getByRole('button', { name: '新建账号' }));
+  const dialog = screen.getByRole('dialog', { name: '新建账号' });
+  await user.type(within(dialog).getByLabelText('姓名'), '合成待恢复坐席');
+  await user.type(within(dialog).getByLabelText('登录名'), 'synthetic-recovery');
+  setPassword(within(dialog).getByLabelText('密码'), 'synthetic-dropped-password');
+  await user.click(within(dialog).getByRole('button', { name: '保存账号' }));
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(SEAT_CREATED_WITHOUT_PASSWORD);
+  expect(within(dialog).queryByRole('button', { name: '保存账号' })).not.toBeInTheDocument();
+  expect(dialog.querySelector('input[type="password"]')).toBeNull();
+  expect(await screen.findByRole('row', { name: /合成待恢复坐席/ })).toHaveTextContent('未设置');
+  const recover = within(dialog).getByRole('button', { name: '立即重置密码' });
+  expect(recover).toHaveFocus();
+  await user.click(recover);
+  expect(screen.getByRole('dialog', { name: '重置密码' })).toBe(dialog);
+  expect(dialog).toHaveTextContent('synthetic-recovery');
+  const newPassword = within(dialog).getByLabelText('新密码');
+  expect(newPassword).toHaveValue('');
+  expect(newPassword).toHaveFocus();
+  setPassword(newPassword, 'synthetic-recovered-password');
+  await user.click(within(dialog).getByRole('button', { name: '确认重置' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  expect(await screen.findByRole('row', { name: /合成待恢复坐席/ })).toHaveTextContent('已设置');
+  expect(command.mock.calls.map(([intent]) => intent.action)).toEqual(['list', 'create', 'list', 'reset', 'list']);
 });

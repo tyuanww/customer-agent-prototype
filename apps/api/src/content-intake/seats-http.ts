@@ -14,7 +14,7 @@ import { SEAT_REASONS, SeatRefusal, type SeatService, type SeatReason } from './
  * words for "that login name is taken".
  *
  * Responses carry no password material and no principal ids. The operator sees a display name, a
- * login name, a post and whether the account is enabled.
+ * login name, a post, whether the account is enabled, and a password status on the status route.
  */
 const noQuery = (request: FastifyRequest) => Object.keys(request.query as object).length === 0;
 const jsonOnly = (request: FastifyRequest) => (request.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() === 'application/json';
@@ -77,6 +77,12 @@ export const contentIntakeSeatRoutes: FastifyPluginAsync<{
     if (!noQuery(request)) return seatFailure(reply, 'SEAT_INPUT_INVALID');
     const who = actor(request);
     return respond(reply, async () => ({ seats: await seats.list(who.user_id) }));
+  });
+
+  app.get('/v1/intake/seats/status', { exposeHeadRoute: false }, async (request, reply) => {
+    if (!noQuery(request)) return seatFailure(reply, 'SEAT_INPUT_INVALID');
+    const who = actor(request);
+    return respond(reply, async () => ({ seats: await seats.listStatuses(who.user_id) }));
   });
 
   app.post('/v1/intake/seats', { bodyLimit: 8_192 }, async (request, reply) => {

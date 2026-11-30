@@ -25,42 +25,88 @@ const LOCK_TIMEOUT_MS = 10_000;
 const LOCK_STALE_MS = 30_000;
 
 export type SeatPasswordFile = Readonly<{
+  statuses: (usernames: readonly string[]) => Promise<ReadonlyMap<string, SeatCredentialStatus>>;
   /** Replaces any existing entry for the username, so a retried reset cannot fail on a leftover. */
   upsert: (username: string, bindingId: string, password: string) => Promise<void>;
   remove: (username: string) => Promise<boolean>;
 }>;
 
-type Row = Readonly<{ username: string; bindingId: string; salt: string; hash: string }>;
+export type SeatCredentialStatus = 'configured' | 'not-configured' | 'unavailable';
+export type PasswordAccount = Readonly<{ username: string; bindingId: string; salt: string; hash: string }>;
 type LockOwner = Readonly<{ token: string; pid: number }>;
 
-async function readRows(file: string): Promise<Row[]> {
+function passwordAccountFields(entry: unknown): PasswordAccount | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const { username, bindingId, salt, hash } = entry as Record<string, unknown>;
+  if (typeof username !== 'string' || typeof bindingId !== 'string'
+    || typeof salt !== 'string' || typeof hash !== 'string') return null;
+  return { username, bindingId, salt, hash };
+}
+
+/** Validation shared with the identity server's actual login reader. */
+export function parsePasswordAccount(entry: unknown): PasswordAccount | null {
+  const row = passwordAccountFields(entry);
+  if (!row || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.bindingId)
+    || (!USERNAME.test(row.username) && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(row.username))
+    || !/^[0-9a-f]{32}$/.test(row.salt) || !/^[0-9a-f]{128}$/.test(row.hash)) return null;
+  return row;
+}
+
+/** The binding id derived by backend_identity.create_seat. */
+export function seatBindingIdFor(username: string): string | null {
+  return USERNAME.test(username) ? `synthetic_seat_${username}` : null;
+}
+
+async function readRows(file: string, { allowMissing = false } = {}): Promise<PasswordAccount[]> {
   let text: string;
   try {
     text = await readFile(file, 'utf8');
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return [];
+    if (allowMissing && error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return [];
     throw error;
   }
   const raw: unknown = JSON.parse(text);
   if (!Array.isArray(raw)) throw new Error('password account file is not an array');
-  const rows: Row[] = [];
+  const rows: PasswordAccount[] = [];
   for (const entry of raw) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new Error('password account file has a row this writer cannot preserve');
-    }
-    const row = entry as Record<string, unknown>;
+    const row = passwordAccountFields(entry);
     // A row this module cannot read is not silently dropped: rewriting the file without it would
     // delete an account somebody else created.
-    if (typeof row.username !== 'string' || typeof row.bindingId !== 'string'
-      || typeof row.salt !== 'string' || typeof row.hash !== 'string') {
-      throw new Error('password account file has a row this writer cannot preserve');
-    }
-    rows.push({ username: row.username, bindingId: row.bindingId, salt: row.salt, hash: row.hash });
+    if (!row) throw new Error('password account file has a row this writer cannot preserve');
+    rows.push(row);
   }
   return rows;
 }
 
-async function writeRows(file: string, rows: readonly Row[]): Promise<void> {
+async function readStatuses(file: string, usernames: readonly string[]): Promise<ReadonlyMap<string, SeatCredentialStatus>> {
+  const statuses = new Map<string, SeatCredentialStatus>();
+  let rows: PasswordAccount[];
+  try {
+    rows = await readRows(file);
+    if (!rows.some(parsePasswordAccount)) throw new Error('password account file has no usable account');
+  } catch {
+    // Missing, unreadable and corrupt files cannot establish a credential's absence.
+    for (const username of usernames) statuses.set(username, 'unavailable');
+    return statuses;
+  }
+  const byUsername = new Map<string, PasswordAccount | null>();
+  const bindingCounts = new Map<string, number>();
+  for (const row of rows) {
+    byUsername.set(row.username, byUsername.has(row.username) ? null : row);
+    bindingCounts.set(row.bindingId, (bindingCounts.get(row.bindingId) ?? 0) + 1);
+  }
+  for (const username of usernames) {
+    const bindingId = seatBindingIdFor(username);
+    const row = byUsername.get(username);
+    const count = bindingId === null ? 0 : bindingCounts.get(bindingId) ?? 0;
+    if (bindingId !== null && row === undefined && count === 0) statuses.set(username, 'not-configured');
+    else if (row && row.bindingId === bindingId && count === 1 && parsePasswordAccount(row)) statuses.set(username, 'configured');
+    else statuses.set(username, 'unavailable');
+  }
+  return statuses;
+}
+
+async function writeRows(file: string, rows: readonly PasswordAccount[]): Promise<void> {
   const directory = path.dirname(file);
   const prefix = `${path.basename(file)}.tmp-`;
   for (const entry of await readdir(directory)) {
@@ -190,6 +236,7 @@ export function seatPasswordFilePath(stackRoot: string): string {
 
 export function createSeatPasswordFile(file: string): SeatPasswordFile {
   return Object.freeze({
+    statuses: (usernames) => readStatuses(file, usernames),
     async upsert(username, bindingId, password) {
       if (!USERNAME.test(username)) throw new Error('seat username is not valid');
       if (typeof password !== 'string' || password.length < 8 || password.length > 256) {
@@ -198,7 +245,7 @@ export function createSeatPasswordFile(file: string): SeatPasswordFile {
       const salt = randomBytes(SALT_BYTES).toString('hex');
       const hash = await hashPassword(password, salt);
       await withFileLock(file, async () => {
-        const rows = (await readRows(file)).filter((row) => row.username !== username);
+        const rows = (await readRows(file, { allowMissing: true })).filter((row) => row.username !== username);
         rows.push({ username, bindingId, salt, hash });
         rows.sort((left, right) => left.username.localeCompare(right.username));
         await writeRows(file, rows);
@@ -206,7 +253,7 @@ export function createSeatPasswordFile(file: string): SeatPasswordFile {
     },
     async remove(username) {
       return withFileLock(file, async () => {
-        const rows = await readRows(file);
+        const rows = await readRows(file, { allowMissing: true });
         const kept = rows.filter((row) => row.username !== username);
         if (kept.length === rows.length) return false;
         await writeRows(file, kept);
