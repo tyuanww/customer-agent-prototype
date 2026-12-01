@@ -1,10 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 import { createMockAuthService } from '../src/auth-service.js';
 import { contentIntakeSeatRoutes } from '../src/content-intake/seats-http.js';
 import { createSeatService, SeatRefusal, type SeatService } from '../src/content-intake/seats.js';
 import type { IntakePool } from '../src/content-intake/transaction.js';
-import type { SeatPasswordFile } from '../src/content-intake/seat-password-file.js';
+import { SeatPasswordWriteUncertain, type SeatPasswordFile } from '../src/content-intake/seat-password-file.js';
 
 const HOME = { tenantId: 'tenant-menokin', appId: 'app-customer-agent', departmentId: 'dept-menokin' };
 
@@ -16,6 +17,7 @@ function harness(
 ) {
   const queries: { sql: string; values: readonly unknown[] }[] = [];
   const passwords: { username: string; bindingId: string; password: string }[] = [];
+  const receipts = new Map<string, string>();
   const pool = {
     async connect() {
       return {
@@ -31,9 +33,12 @@ function harness(
   } as unknown as IntakePool;
   const passwordFile: SeatPasswordFile = {
     async statuses() { return new Map(); },
-    async upsert(username, bindingId, password) {
+    async hasResetReceipt(username, receipt) { return receipts.get(username) === receipt; },
+    async upsert(username, bindingId, password, receipt) {
       if (passwordFailure) throw passwordFailure;
       passwords.push({ username, bindingId, password });
+      if (receipt === undefined) receipts.delete(username);
+      else receipts.set(username, receipt);
     },
     async remove() { return false; },
   };
@@ -73,6 +78,8 @@ describe('seat service', () => {
       displayName: '合成客服', username: 'alice', password: 'correct horse', post: '客服',
     })).rejects.toMatchObject({ reason: 'SEAT_FORBIDDEN' });
     await expect(service.reset('agent', { username: 'alice', password: 'correct horse' }))
+      .rejects.toMatchObject({ reason: 'SEAT_FORBIDDEN' });
+    await expect(service.resetReceipt('agent', 'alice', randomUUID()))
       .rejects.toMatchObject({ reason: 'SEAT_FORBIDDEN' });
     await expect(service.disable('agent', { username: 'alice' }))
       .rejects.toMatchObject({ reason: 'SEAT_FORBIDDEN' });
@@ -118,6 +125,78 @@ describe('seat service', () => {
 });
 
 describe('seat routes', () => {
+  it('confirms the current reset for its operation and actor without writing on receipt lookup', async () => {
+    const app = Fastify();
+    const { service, passwords } = harness([
+      { out_username: 'alice', out_display_name: '合成客服', out_post: '客服', out_enabled: true },
+    ]);
+    await app.register(contentIntakeSeatRoutes, { auth: createMockAuthService(), seats: service });
+    try {
+      const operationId = randomUUID();
+      const actorHeaders = { 'x-mock-user': 'user-owner', 'x-mock-role': 'owner' };
+      const headers = { ...actorHeaders, 'x-seat-reset-operation': operationId };
+      const resetUrl = '/v1/intake/seats/alice/password';
+      const receiptUrl = `${resetUrl}/receipt`;
+      const reset = (resetHeaders: Record<string, string>) => app.inject({
+        method: 'POST', url: resetUrl, headers: { ...resetHeaders, 'content-type': 'application/json' },
+        payload: { password: 'synthetic seat password' },
+      });
+
+      expect((await reset(headers)).json()).toEqual({ reset: { username: 'alice' } });
+      for (let repeat = 0; repeat < 2; repeat += 1) {
+        const receipt = await app.inject({ url: receiptUrl, headers });
+        expect(receipt.statusCode).toBe(200);
+        expect(receipt.headers['cache-control']).toBe('no-store');
+        expect(receipt.json()).toEqual({ status: 'confirmed' });
+      }
+      expect((await app.inject({ url: receiptUrl, headers: { ...headers, 'x-mock-user': 'user-other' } })).json())
+        .toEqual({ status: 'unknown' });
+      expect((await app.inject({ url: receiptUrl, headers: { ...headers, 'x-seat-reset-operation': randomUUID() } })).json())
+        .toEqual({ status: 'unknown' });
+      expect((await app.inject({ url: '/v1/intake/seats/bob/password/receipt', headers })).json())
+        .toEqual({ status: 'unknown' });
+      expect((await app.inject({ url: receiptUrl, headers: { 'x-seat-reset-operation': operationId } })).statusCode).toBe(401);
+      expect((await app.inject({ url: receiptUrl, headers: actorHeaders })).statusCode).toBe(400);
+      expect((await app.inject({ url: `${receiptUrl}?id=${operationId}`, headers })).statusCode).toBe(400);
+      expect((await app.inject({ url: '/v1/intake/seats/alice%20/password/receipt', headers })).statusCode).toBe(400);
+      for (const invalid of [`${operationId}, ${operationId}`, '00000000-0000-0000-0000-000000000000']) {
+        const invalidHeaders = { ...headers, 'x-seat-reset-operation': invalid };
+        expect((await app.inject({ url: receiptUrl, headers: invalidHeaders })).statusCode).toBe(400);
+        expect((await reset(invalidHeaders)).statusCode).toBe(400);
+      }
+      expect(passwords).toHaveLength(1);
+      expect((await reset(actorHeaders)).json()).toEqual({ reset: { username: 'alice' } });
+      expect((await app.inject({ url: receiptUrl, headers })).json()).toEqual({ status: 'unknown' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    [new Error('before replacement'), 'SEAT_RESET_NOT_WRITTEN'],
+    [new SeatPasswordWriteUncertain(new Error('after replacement')), 'SEAT_RESET_RESULT_UNKNOWN'],
+  ])('keeps the legacy 500 and classifies the tagged reset failure as %s', async (error, reason) => {
+    const app = Fastify();
+    const { service } = harness([
+      { out_username: 'alice', out_display_name: '合成客服', out_post: '客服', out_enabled: true },
+    ], true, error);
+    await app.register(contentIntakeSeatRoutes, { auth: createMockAuthService(), seats: service });
+    try {
+      const actorHeaders = { 'x-mock-user': 'user-owner', 'x-mock-role': 'owner', 'content-type': 'application/json' };
+      const reset = (headers: Record<string, string>) => app.inject({
+        method: 'POST', url: '/v1/intake/seats/alice/password', headers, payload: { password: 'synthetic seat password' },
+      });
+      const tagged = await reset({ ...actorHeaders, 'x-seat-reset-operation': randomUUID() });
+      expect(tagged.statusCode).toBe(500);
+      expect(tagged.json()).toMatchObject({ error: { code: 'INTERNAL_ERROR', details: { reason } } });
+      const legacy = await reset(actorHeaders);
+      expect(legacy.statusCode).toBe(500);
+      expect(legacy.json()).toMatchObject({ error: { code: 'INTERNAL_ERROR', details: { reason: 'SEAT_PASSWORD_NOT_WRITTEN' } } });
+    } finally {
+      await app.close();
+    }
+  });
+
   it('returns 403 on every seat route when the caller is refused, and does not pretend the write happened', async () => {
     const app = Fastify();
     const calls: string[] = [];
@@ -131,6 +210,7 @@ describe('seat routes', () => {
       async listStatuses() { return refuse('listStatuses'); },
       async create() { return refuse('create'); },
       async reset() { return refuse('reset'); },
+      async resetReceipt() { return refuse('resetReceipt'); },
       async disable() { return refuse('disable'); },
     };
     await app.register(contentIntakeSeatRoutes, {
@@ -149,14 +229,18 @@ describe('seat routes', () => {
       method: 'POST', url: '/v1/intake/seats/alice/password', headers: { ...headers, 'content-type': 'application/json' },
       payload: { password: 'correct horse' },
     });
+    const receipt = await app.inject({
+      method: 'GET', url: '/v1/intake/seats/alice/password/receipt',
+      headers: { ...headers, 'x-seat-reset-operation': randomUUID() },
+    });
     const disabled = await app.inject({ method: 'DELETE', url: '/v1/intake/seats/alice', headers });
     expect(capability.statusCode).toBe(200);
     expect(capability.json()).toEqual({ canManage: false });
-    for (const response of [listed, listedStatuses, created, reset, disabled]) {
+    for (const response of [listed, listedStatuses, created, reset, receipt, disabled]) {
       expect(response.statusCode).toBe(403);
       expect(response.json()).toMatchObject({ error: { code: 'FORBIDDEN', details: { reason: 'SEAT_FORBIDDEN' } } });
     }
-    expect(calls).toEqual(['list', 'listStatuses', 'create', 'reset', 'disable']);
+    expect(calls).toEqual(['list', 'listStatuses', 'create', 'reset', 'resetReceipt', 'disable']);
     await app.close();
   });
 
@@ -168,6 +252,7 @@ describe('seat routes', () => {
       async listStatuses() { return []; },
       async create() { throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN'); },
       async reset() { throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN'); },
+      async resetReceipt() { return { status: 'unknown' }; },
       async disable() { return { username: 'alice' }; },
     };
     await app.register(contentIntakeSeatRoutes, { auth: createMockAuthService(), seats });

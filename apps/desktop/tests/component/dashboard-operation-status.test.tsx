@@ -50,6 +50,18 @@ it('keeps unknown visible when durable lookup still cannot settle it', async () 
   expect(await screen.findByText('内容发布结果还未确认。请按原请求确认结果。')).toBeInTheDocument();
 });
 
+it('directs an unknown account reset to its dialog without offering global recovery', async () => {
+  const account = { ...operation, domain: 'accounts' as const, command: 'accounts-manage' as const };
+  window.dashboardOperations = {
+    current: vi.fn(async () => ({ ok: true as const, view: account, views: [account] })),
+    command: vi.fn(),
+    onChanged: () => () => undefined,
+  };
+  render(<DashboardOperationStatus />);
+  expect(await screen.findByRole('status')).toHaveTextContent('密码重置可在对应账号的重置弹窗核对。');
+  expect(screen.queryByRole('button', { name: '确认结果' })).not.toBeInTheDocument();
+});
+
 it('offers stop-wait for a running operation and refresh for a committed release update', async () => {
   window.dashboardOperations = {
     current: vi.fn(async () => ({

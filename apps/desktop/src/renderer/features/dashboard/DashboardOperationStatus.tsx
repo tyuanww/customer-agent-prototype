@@ -51,9 +51,10 @@ const DOMAIN_LABEL: Readonly<Record<DashboardOperationDomain, string>> = {
 };
 
 function activeOperation(views: readonly DashboardOperationView[]): DashboardOperationView | null {
-  return views.find((view) => view.state === 'unknown')
+  return views.find((view) => view.state === 'unknown' && view.domain !== 'accounts')
     ?? views.find((view) => view.state === 'running' || view.state === 'accepted')
     ?? views.find((view) => view.state === 'committed' && view.releaseInvalidationPending)
+    ?? views.find((view) => view.state === 'unknown')
     ?? null;
 }
 
@@ -86,14 +87,18 @@ export function DashboardOperationStatus() {
   const operation = activeOperation(views);
   if (!operation && !notice) return null;
   const domain = operation ? DOMAIN_LABEL[operation.domain] : '操作';
+  const accountUncertain = operation?.domain === 'accounts' && operation.state === 'unknown';
   const message = notice ?? (
-    operation?.state === 'unknown'
+    accountUncertain
+      ? '账号修改结果还未确认。密码重置可在对应账号的重置弹窗核对。'
+      : operation?.state === 'unknown'
       ? `${domain}结果还未确认。请按原请求确认结果。`
       : operation?.state === 'committed'
         ? `${domain}已保存，正在更新当前内容。`
         : `${domain}正在处理，可以停止等待。`
   );
-  const action = operation?.state === 'unknown' ? 'recover'
+  const action = accountUncertain ? null
+    : operation?.state === 'unknown' ? 'recover'
     : operation?.canCancel ? 'cancel'
       : operation?.state === 'committed' ? 'recover'
         : null;

@@ -180,6 +180,7 @@ export const PROTECTED_ROUTE_POLICIES = createRoutePolicyRegistry([
   ['GET /v1/intake/seats/status', requires('accounts-manage')],
   ['POST /v1/intake/seats', requires('accounts-manage')],
   ['POST /v1/intake/seats/:username/password', requires('accounts-manage')],
+  ['GET /v1/intake/seats/:username/password/receipt', requires('accounts-manage')],
   ['DELETE /v1/intake/seats/:username', requires('accounts-manage')],
 ]);
 

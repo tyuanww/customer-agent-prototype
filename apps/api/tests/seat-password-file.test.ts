@@ -132,6 +132,35 @@ describe('seat password file', () => {
     expect([...loadPasswordAccounts(file).keys()].sort()).toEqual(['alice', 'synthetic_owner']);
   });
 
+  it('retains only the current receipt through other account writes and validates the usable login row', async () => {
+    const store = createSeatPasswordFile(file);
+    const firstReceipt = 'a'.repeat(64);
+    const secondReceipt = 'b'.repeat(64);
+    await store.upsert('alice', 'synthetic_seat_alice', 'first synthetic password', firstReceipt);
+    expect(await store.hasResetReceipt('alice', firstReceipt)).toBe(true);
+    expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(false);
+    await store.upsert('bob', 'synthetic_seat_bob', 'other synthetic password');
+    expect(await store.hasResetReceipt('alice', firstReceipt)).toBe(true);
+    expect(await store.hasResetReceipt('bob', firstReceipt)).toBe(false);
+    expect(loadPasswordAccounts(file).get('alice')).not.toHaveProperty('resetReceipt');
+
+    await store.upsert('alice', 'synthetic_seat_alice', 'second synthetic password', secondReceipt);
+    expect(await store.hasResetReceipt('alice', firstReceipt)).toBe(false);
+    expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(true);
+    expect(passwordMatches(loadPasswordAccounts(file).get('alice')!, 'second synthetic password')).toBe(true);
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>[];
+    const alice = saved.find(row => row.username === 'alice')!;
+    for (const invalid of [[...saved, alice], [...saved, { ...alice, username: 'alias' }], [{ ...alice, hash: 'invalid' }]]) {
+      writeFileSync(file, JSON.stringify(invalid));
+      expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(false);
+    }
+    writeFileSync(file, JSON.stringify(saved));
+    await store.upsert('alice', 'synthetic_seat_alice', 'legacy synthetic password');
+    expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(false);
+    rmSync(file);
+    expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(false);
+  });
+
   it('refuses to rewrite a file holding a row it cannot read', async () => {
     // Dropping the row would silently delete an account somebody else created.
     const rows = JSON.parse(readFileSync(file, 'utf8')) as unknown[];

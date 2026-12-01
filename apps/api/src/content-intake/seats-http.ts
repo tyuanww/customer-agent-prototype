@@ -18,6 +18,12 @@ import { SEAT_REASONS, SeatRefusal, type SeatService, type SeatReason } from './
  */
 const noQuery = (request: FastifyRequest) => Object.keys(request.query as object).length === 0;
 const jsonOnly = (request: FastifyRequest) => (request.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() === 'application/json';
+const RESET_OPERATION_HEADER = 'x-seat-reset-operation';
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function resetOperationId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length === 36 && UUID_V4.test(value) ? value.toLowerCase() : undefined;
+}
 
 const STATUS: Readonly<Record<SeatReason, number>> = Object.freeze({
   SEAT_INPUT_INVALID: 400,
@@ -33,12 +39,14 @@ const STATUS: Readonly<Record<SeatReason, number>> = Object.freeze({
   SEAT_NOT_FOUND: 404,
   SEAT_FORBIDDEN: 403,
   SEAT_PASSWORD_NOT_WRITTEN: 500,
+  SEAT_RESET_NOT_WRITTEN: 500,
+  SEAT_RESET_RESULT_UNKNOWN: 500,
 });
 
 function seatFailure(reply: FastifyReply, reason: SeatReason, diagnosticId: string = randomUUID()) {
   const code = reason === 'SEAT_NOT_FOUND' ? 'NOT_FOUND'
     : reason === 'SEAT_FORBIDDEN' ? 'FORBIDDEN'
-      : reason === 'SEAT_PASSWORD_NOT_WRITTEN' ? 'INTERNAL_ERROR'
+      : STATUS[reason] === 500 ? 'INTERNAL_ERROR'
         : 'VALIDATION';
   return reply.code(STATUS[reason]).send({
     error: {
@@ -96,9 +104,20 @@ export const contentIntakeSeatRoutes: FastifyPluginAsync<{
     const who = actor(request);
     const username = (request.params as { username: string }).username;
     const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {};
+    const header = request.headers[RESET_OPERATION_HEADER];
+    const operationId = resetOperationId(header);
     // The path decides which seat; a body `username` would be a second, silently ignored answer.
-    if ('username' in body) return seatFailure(reply, 'SEAT_INPUT_INVALID');
-    return respond(reply, async () => ({ reset: await seats.reset(who.user_id, { ...body, username }) }));
+    if ('username' in body || (header !== undefined && operationId === undefined)) return seatFailure(reply, 'SEAT_INPUT_INVALID');
+    return respond(reply, async () => ({ reset: await seats.reset(who.user_id, { ...body, username }, operationId) }));
+  });
+
+  app.get('/v1/intake/seats/:username/password/receipt', { exposeHeadRoute: false }, async (request, reply) => {
+    if (!noQuery(request)) return seatFailure(reply, 'SEAT_INPUT_INVALID');
+    const who = actor(request);
+    const operationId = resetOperationId(request.headers[RESET_OPERATION_HEADER]);
+    if (operationId === undefined) return seatFailure(reply, 'SEAT_INPUT_INVALID');
+    const username = (request.params as { username: string }).username;
+    return respond(reply, async () => seats.resetReceipt(who.user_id, username, operationId));
   });
 
   app.delete('/v1/intake/seats/:username', { exposeHeadRoute: false }, async (request, reply) => {

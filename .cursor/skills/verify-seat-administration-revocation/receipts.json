@@ -1,13 +1,13 @@
 {
-  "syncCommit": "2209830a7f05c764b5f5302b284f55fba15e98b1",
+  "syncCommit": "5ffe12b36c888b03e57d10a27b2654ce98d25394",
   "workingTree": "covered source hashes verified with uncommitted changes based on syncCommit",
-  "capturedAt": "2026-11-30T16:53:50.317Z",
+  "capturedAt": "2026-12-01T09:07:14.858Z",
   "files": {
     "apps/api/src/content-intake/authority.ts": "5b3914fccf0b5b61399e7afb91c45b4e56e46d4b8fac18d68990a23a7c301d42",
     "apps/api/src/content-intake/organization/facts-writer.ts": "0aa7cc516c97f7bc4553ca6e553fb3b4924a7474544872217d441527dcffcd5b",
-    "apps/api/src/content-intake/seat-password-file.ts": "173769913b26a5ea825317ff6f474fbe8d101bd48f2b84ebecc305d6384551fd",
-    "apps/api/src/content-intake/seats-http.ts": "fb5671663078fbb582f577781b03a0820ca7adf7edbb18a461a9cdca5b117110",
-    "apps/api/src/content-intake/seats.ts": "14069d3a36d0d10fba1e248d5e597c5f5385451971861f16e818397507caa7e5",
+    "apps/api/src/content-intake/seat-password-file.ts": "655ee8dd52053d3c8616283f4ec14536e336a5b0ba60a1e3c1e429ad4c037d7f",
+    "apps/api/src/content-intake/seats-http.ts": "3dfff22aa23786a190511034257fcc147304c5d25db1c44e20ebac5f934846b4",
+    "apps/api/src/content-intake/seats.ts": "5787f2e076304322475550a14a8a08b6c726b85b3d5f3a363edf4ff1f4760bfc",
     "packages/database/migrations/0058_grant_steward_no_restore.sql": "d64654b5beef9b38e70d4e0ac144841e47d7fcb51b194d3df2286da91856f147",
     "packages/database/migrations/0068_seat_lifecycle.sql": "8ebd5bfd6fb24c442cfb4dfaf97a388bac5e61d8de5a356d21a04ca353514ebd"
   }

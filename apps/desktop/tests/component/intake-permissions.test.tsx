@@ -8,7 +8,7 @@ import { afterEach,expect,it,vi } from 'vitest';
 import { ContentIntakePermissions } from '../../src/main/content-intake-permissions';
 import type { IntakePermissionCommand, IntakePermissionReply, IntakePermissionView } from '../../src/shared/content-intake-permissions';
 import { actionsForIntakePost } from '../../src/shared/intake-post-actions';
-import { SEAT_CREATED_WITHOUT_PASSWORD, type SeatAccountApi, type SeatAccountIntent, type SeatAccountStatusRecord } from '../../src/shared/seat-account-intent';
+import { SEAT_CREATED_WITHOUT_PASSWORD, SEAT_RESET_UNCONFIRMED, type SeatAccountApi, type SeatAccountIntent, type SeatAccountStatusRecord } from '../../src/shared/seat-account-intent';
 import { IntakePermissions } from '../../src/renderer/features/dashboard/IntakePermissions';
 import { intakePermissionsData } from '../fixtures/intake-permissions-data';
 const PAGE = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/renderer/features/dashboard/IntakePermissions.tsx');
@@ -814,4 +814,38 @@ it('recovers a partially created account in the same dialog and reloads the conf
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   expect(await screen.findByRole('row', { name: /合成待恢复坐席/ })).toHaveTextContent('已设置');
   expect(command.mock.calls.map(([intent]) => intent.action)).toEqual(['list', 'create', 'list', 'reset', 'list']);
+});
+
+it('checks the selected reset without a password, keeps uncertainty visible, and refreshes on confirmation', async () => {
+  const user = userEvent.setup();
+  let confirmed = false;
+  const command = vi.fn<SeatAccountApi['command']>(async intent => {
+    if (intent.action === 'list') return {
+      ok: true, action: 'list',
+      seats: [{ displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true, credentialStatus: 'configured' }],
+    };
+    if (intent.action === 'recover-reset' && confirmed) return { ok: true, action: 'reset', username: 'synthetic-seat' };
+    return { ok: false, kind: 'reset-unconfirmed', message: SEAT_RESET_UNCONFIRMED };
+  });
+  window.dashboardSeats = { command };
+  render(<IntakePermissions canViewGrantSettings={false} canManageAccounts active />);
+  const row = await screen.findByRole('row', { name: /synthetic-seat/ });
+  await user.click(within(row).getByRole('button', { name: '重置密码' }));
+  const dialog = screen.getByRole('dialog', { name: '重置密码' });
+  const input = within(dialog).getByLabelText('新密码');
+  setPassword(input, 'synthetic new password');
+  const submit = within(dialog).getByRole('button', { name: '确认重置' });
+  const check = within(dialog).getByRole('button', { name: '核对上次重置' });
+  await user.click(submit);
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(SEAT_RESET_UNCONFIRMED);
+  expect(input).toHaveValue('');
+  expect(submit).toBeDisabled();
+  await user.click(check);
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(SEAT_RESET_UNCONFIRMED);
+  expect(command).toHaveBeenLastCalledWith({ action: 'recover-reset', username: 'synthetic-seat' });
+  confirmed = true;
+  await user.click(check);
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(screen.getByText('上次重置已确认。')).toHaveAttribute('role', 'status');
+  expect(command.mock.calls.map(([intent]) => intent.action)).toEqual(['list', 'reset', 'recover-reset', 'recover-reset', 'list']);
 });
