@@ -1,4 +1,5 @@
-import { createSeatPasswordFile, seatBindingIdFor, seatPasswordFilePath, type SeatCredentialStatus, type SeatPasswordFile } from './seat-password-file.js';
+import { createHash } from 'node:crypto';
+import { createSeatPasswordFile, seatBindingIdFor, seatPasswordFilePath, SeatPasswordWriteUncertain, type SeatCredentialStatus, type SeatPasswordFile } from './seat-password-file.js';
 import type { IntakePool, IntakeTransaction } from './transaction.js';
 
 /**
@@ -32,7 +33,7 @@ export const SEAT_REASONS = Object.freeze([
   'SEAT_POST_INVALID', 'SEAT_PASSWORD_INVALID', 'SEAT_ROLE_NOT_IN_CEILING',
   'SEAT_HOME_INVALID', 'SEAT_HOME_UNKNOWN', 'SEAT_EXISTS',
   'SEAT_DISPLAY_NAME_TAKEN', 'SEAT_NOT_FOUND', 'SEAT_FORBIDDEN',
-  'SEAT_PASSWORD_NOT_WRITTEN',
+  'SEAT_PASSWORD_NOT_WRITTEN', 'SEAT_RESET_NOT_WRITTEN', 'SEAT_RESET_RESULT_UNKNOWN',
 ] as const);
 export type SeatReason = (typeof SEAT_REASONS)[number];
 
@@ -87,12 +88,17 @@ function passwordOf(value: unknown): string {
   return value;
 }
 
+function resetReceiptFor(actorId: string, operationId: string): string {
+  return createHash('sha256').update(JSON.stringify([actorId, operationId])).digest('hex');
+}
+
 export type SeatService = Readonly<{
   capabilities: (actorId: string) => Promise<{ readonly canManage: boolean }>;
   list: (actorId: string) => Promise<readonly SeatView[]>;
   listStatuses: (actorId: string) => Promise<readonly SeatStatusView[]>;
   create: (actorId: string, input: unknown) => Promise<SeatView>;
-  reset: (actorId: string, input: unknown) => Promise<{ username: string }>;
+  reset: (actorId: string, input: unknown, operationId?: string) => Promise<{ username: string }>;
+  resetReceipt: (actorId: string, username: string, operationId: string) => Promise<{ status: 'confirmed' | 'unknown' }>;
   disable: (actorId: string, input: unknown) => Promise<{ username: string }>;
 }>;
 
@@ -183,7 +189,7 @@ export function createSeatService(
       return Object.freeze({ displayName, username, post, enabled: true });
     },
 
-    async reset(actorId, input) {
+    async reset(actorId, input, operationId) {
       await requireAdministrator(actorId);
       // The HTTP route puts the path username into this object after rejecting a body copy.
       // Dropping it here made every reset look like a bad request.
@@ -193,11 +199,23 @@ export function createSeatService(
       // Reset writes no database state, so existence comes from the list the operator reads.
       if (!(await list()).some((seat) => seat.username === username)) throw new SeatRefusal('SEAT_NOT_FOUND');
       try {
-        await passwordFile.upsert(username, bindingId, password);
+        const receipt = operationId === undefined ? undefined : resetReceiptFor(actorId, operationId);
+        await passwordFile.upsert(username, bindingId, password, receipt);
       } catch (error) {
-        throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN', { cause: error });
+        if (operationId === undefined) throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN', { cause: error });
+        throw new SeatRefusal(error instanceof SeatPasswordWriteUncertain
+          ? 'SEAT_RESET_RESULT_UNKNOWN' : 'SEAT_RESET_NOT_WRITTEN', { cause: error });
       }
       return { username };
+    },
+
+    async resetReceipt(actorId, requestedUsername, operationId) {
+      await requireAdministrator(actorId);
+      const { username } = seatIdentity(requestedUsername);
+      if (username !== requestedUsername) throw new SeatRefusal('SEAT_USERNAME_INVALID');
+      if (!(await list()).some((seat) => seat.username === username)) return { status: 'unknown' };
+      const confirmed = await passwordFile.hasResetReceipt(username, resetReceiptFor(actorId, operationId));
+      return { status: confirmed ? 'confirmed' : 'unknown' };
     },
 
     async disable(actorId, input) {

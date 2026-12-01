@@ -18,6 +18,7 @@ import { setTimeout as delay } from 'node:timers/promises';
  * otherwise both read the same snapshot and the later rename erases the earlier account.
  */
 const USERNAME = /^[A-Za-z0-9_-]{1,64}$/;
+const RESET_RECEIPT = /^[0-9a-f]{64}$/;
 const SALT_BYTES = 16;
 const KEY_BYTES = 64;
 const LOCK_RETRY_MS = 10;
@@ -26,14 +27,20 @@ const LOCK_STALE_MS = 30_000;
 
 export type SeatPasswordFile = Readonly<{
   statuses: (usernames: readonly string[]) => Promise<ReadonlyMap<string, SeatCredentialStatus>>;
-  /** Replaces any existing entry for the username, so a retried reset cannot fail on a leftover. */
-  upsert: (username: string, bindingId: string, password: string) => Promise<void>;
+  hasResetReceipt: (username: string, receipt: string) => Promise<boolean>;
+  /** Replaces the password and its reset receipt together in the account file. */
+  upsert: (username: string, bindingId: string, password: string, resetReceipt?: string) => Promise<void>;
   remove: (username: string) => Promise<boolean>;
 }>;
 
 export type SeatCredentialStatus = 'configured' | 'not-configured' | 'unavailable';
 export type PasswordAccount = Readonly<{ username: string; bindingId: string; salt: string; hash: string }>;
+type StoredPasswordAccount = PasswordAccount & Readonly<{ resetReceipt?: unknown }>;
 type LockOwner = Readonly<{ token: string; pid: number }>;
+
+export class SeatPasswordWriteUncertain extends Error {
+  constructor(cause: unknown) { super('password account file replaced before write completion failed', { cause }); }
+}
 
 function passwordAccountFields(entry: unknown): PasswordAccount | null {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
@@ -57,7 +64,7 @@ export function seatBindingIdFor(username: string): string | null {
   return USERNAME.test(username) ? `synthetic_seat_${username}` : null;
 }
 
-async function readRows(file: string, { allowMissing = false } = {}): Promise<PasswordAccount[]> {
+async function readRows(file: string, { allowMissing = false } = {}): Promise<StoredPasswordAccount[]> {
   let text: string;
   try {
     text = await readFile(file, 'utf8');
@@ -67,20 +74,37 @@ async function readRows(file: string, { allowMissing = false } = {}): Promise<Pa
   }
   const raw: unknown = JSON.parse(text);
   if (!Array.isArray(raw)) throw new Error('password account file is not an array');
-  const rows: PasswordAccount[] = [];
+  const rows: StoredPasswordAccount[] = [];
   for (const entry of raw) {
     const row = passwordAccountFields(entry);
     // A row this module cannot read is not silently dropped: rewriting the file without it would
     // delete an account somebody else created.
     if (!row) throw new Error('password account file has a row this writer cannot preserve');
-    rows.push(row);
+    const { resetReceipt } = entry as Record<string, unknown>;
+    rows.push({ ...row, resetReceipt });
   }
   return rows;
 }
 
+function indexAccounts(rows: readonly StoredPasswordAccount[]) {
+  const byUsername = new Map<string, StoredPasswordAccount | null>();
+  const bindingCounts = new Map<string, number>();
+  for (const row of rows) {
+    byUsername.set(row.username, byUsername.has(row.username) ? null : row);
+    bindingCounts.set(row.bindingId, (bindingCounts.get(row.bindingId) ?? 0) + 1);
+  }
+  return { byUsername, bindingCounts };
+}
+
+function isUsableAccount(
+  row: StoredPasswordAccount | null | undefined, bindingId: string | null, count: number,
+): row is StoredPasswordAccount {
+  return Boolean(row && row.bindingId === bindingId && count === 1 && parsePasswordAccount(row));
+}
+
 async function readStatuses(file: string, usernames: readonly string[]): Promise<ReadonlyMap<string, SeatCredentialStatus>> {
   const statuses = new Map<string, SeatCredentialStatus>();
-  let rows: PasswordAccount[];
+  let rows: StoredPasswordAccount[];
   try {
     rows = await readRows(file);
     if (!rows.some(parsePasswordAccount)) throw new Error('password account file has no usable account');
@@ -89,24 +113,19 @@ async function readStatuses(file: string, usernames: readonly string[]): Promise
     for (const username of usernames) statuses.set(username, 'unavailable');
     return statuses;
   }
-  const byUsername = new Map<string, PasswordAccount | null>();
-  const bindingCounts = new Map<string, number>();
-  for (const row of rows) {
-    byUsername.set(row.username, byUsername.has(row.username) ? null : row);
-    bindingCounts.set(row.bindingId, (bindingCounts.get(row.bindingId) ?? 0) + 1);
-  }
+  const { byUsername, bindingCounts } = indexAccounts(rows);
   for (const username of usernames) {
     const bindingId = seatBindingIdFor(username);
     const row = byUsername.get(username);
     const count = bindingId === null ? 0 : bindingCounts.get(bindingId) ?? 0;
     if (bindingId !== null && row === undefined && count === 0) statuses.set(username, 'not-configured');
-    else if (row && row.bindingId === bindingId && count === 1 && parsePasswordAccount(row)) statuses.set(username, 'configured');
+    else if (isUsableAccount(row, bindingId, count)) statuses.set(username, 'configured');
     else statuses.set(username, 'unavailable');
   }
   return statuses;
 }
 
-async function writeRows(file: string, rows: readonly PasswordAccount[]): Promise<void> {
+async function writeRows(file: string, rows: readonly StoredPasswordAccount[], onReplaced?: () => void): Promise<void> {
   const directory = path.dirname(file);
   const prefix = `${path.basename(file)}.tmp-`;
   for (const entry of await readdir(directory)) {
@@ -122,6 +141,7 @@ async function writeRows(file: string, rows: readonly PasswordAccount[]): Promis
       await descriptor.close();
     }
     await rename(temporary, file);
+    onReplaced?.();
     if (process.platform !== 'win32') {
       const directoryDescriptor = await open(directory, 'r');
       try {
@@ -237,19 +257,40 @@ export function seatPasswordFilePath(stackRoot: string): string {
 export function createSeatPasswordFile(file: string): SeatPasswordFile {
   return Object.freeze({
     statuses: (usernames) => readStatuses(file, usernames),
-    async upsert(username, bindingId, password) {
+    async hasResetReceipt(username, receipt) {
+      const bindingId = seatBindingIdFor(username);
+      if (!bindingId || receipt.length !== 64 || !RESET_RECEIPT.test(receipt)) return false;
+      try {
+        const { byUsername, bindingCounts } = indexAccounts(await readRows(file));
+        const row = byUsername.get(username);
+        return isUsableAccount(row, bindingId, bindingCounts.get(bindingId) ?? 0) && row.resetReceipt === receipt;
+      } catch {
+        // A missing, unreadable or corrupt snapshot gives no proof of which password was written.
+        return false;
+      }
+    },
+    async upsert(username, bindingId, password, resetReceipt) {
       if (!USERNAME.test(username)) throw new Error('seat username is not valid');
       if (typeof password !== 'string' || password.length < 8 || password.length > 256) {
         throw new Error('seat password is not valid');
       }
+      if (resetReceipt !== undefined && (resetReceipt.length !== 64 || !RESET_RECEIPT.test(resetReceipt))) {
+        throw new Error('seat reset receipt is not valid');
+      }
       const salt = randomBytes(SALT_BYTES).toString('hex');
       const hash = await hashPassword(password, salt);
-      await withFileLock(file, async () => {
-        const rows = (await readRows(file, { allowMissing: true })).filter((row) => row.username !== username);
-        rows.push({ username, bindingId, salt, hash });
-        rows.sort((left, right) => left.username.localeCompare(right.username));
-        await writeRows(file, rows);
-      });
+      let replaced = false;
+      try {
+        await withFileLock(file, async () => {
+          const rows = (await readRows(file, { allowMissing: true })).filter((row) => row.username !== username);
+          rows.push({ username, bindingId, salt, hash, resetReceipt });
+          rows.sort((left, right) => left.username.localeCompare(right.username));
+          await writeRows(file, rows, () => { replaced = true; });
+        });
+      } catch (error) {
+        if (replaced) throw new SeatPasswordWriteUncertain(error);
+        throw error;
+      }
     },
     async remove(username) {
       return withFileLock(file, async () => {

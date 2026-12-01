@@ -1,10 +1,10 @@
 import { app, ipcMain, type WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { isSeatAccountIntent, isSeatAccountUsername, parseSeatAccountRecord, SEAT_CREATED_WITHOUT_PASSWORD, type SeatAccountIntent, type SeatAccountReply, type SeatAccountStatusRecord } from '../shared/seat-account-intent';
+import { isSeatAccountIntent, isSeatAccountUsername, parseSeatAccountRecord, SEAT_CREATED_WITHOUT_PASSWORD, SEAT_RESET_UNCONFIRMED, type SeatAccountIntent, type SeatAccountReply, type SeatAccountStatusRecord } from '../shared/seat-account-intent';
 import { exactKeys } from '../shared/product-session';
 import { isTrustedMainFrameSender } from './sender-guard';
 import type { ProductSession } from './product-session';
-import { ProductHttpError } from './product-http';
+import { ProductHttpError, SEAT_RESET_OPERATION_HEADER, type ProductRequestHeaders } from './product-http';
 import { WORKBENCH_EMPTY } from '../shared/workbench-empty';
 import {
   DashboardControlPlaneError,
@@ -22,7 +22,7 @@ import {
  * and `package.json`, so the call always failed there. The work now goes to the server, where
  * `backend_identity.create_seat` owns the identity writes.
  *
- * `dashboard:seats-command` takes four intents and projects account data and write outcomes.
+ * `dashboard:seats-command` projects account data, write outcomes and the selected reset receipt.
  */
 const CHANNEL = 'dashboard:seats-command';
 const NOT_SAVED_MESSAGE = '账号没有保存。';
@@ -32,6 +32,13 @@ const NO_SESSION: SeatAccountReply = { ok: false, message: WORKBENCH_EMPTY.intak
 const DENIED: SeatAccountReply = { ok: false, message: '没有权限，请找人开通。' };
 const UNCONFIRMED: SeatAccountReply = { ok: false, message: '该账号的上一操作结果还未确认。请先确认原操作结果。' };
 const UNKNOWN: SeatAccountReply = { ok: false, message: '账号操作结果还未确认。请先确认原操作结果。' };
+const RESET_UNCONFIRMED: SeatAccountReply = { ok: false, kind: 'reset-unconfirmed', message: SEAT_RESET_UNCONFIRMED };
+const RESET_CAPABILITY = 'accounts:reset';
+type SeatMutation = Exclude<SeatAccountIntent, { action: 'list' | 'recover-reset' }>;
+
+function resetPath(username: string): string {
+  return `/v1/intake/seats/${encodeURIComponent(username)}/password`;
+}
 
 function userDataDirectory(): string | null {
   try {
@@ -43,11 +50,11 @@ function userDataDirectory(): string | null {
 
 function seatOutcome(
   reply: SeatAccountReply,
-  username: string,
+  identity: SeatCommandIdentity,
 ): DashboardDomainOutcome<SeatAccountReply> {
-  if (reply.ok) return { kind: 'committed', result: reply, resultRef: username };
+  if (reply.ok) return { kind: 'committed', result: reply, resultRef: identity.username };
   if (reply.message === NOT_SAVED_MESSAGE) {
-    return { kind: 'unknown', result: UNKNOWN };
+    return { kind: 'unknown', result: identity.action === 'reset' ? RESET_UNCONFIRMED : UNKNOWN };
   }
   return { kind: 'failed', result: reply, failureCode: 'FORBIDDEN' };
 }
@@ -79,7 +86,7 @@ const REFUSALS: Readonly<Record<string, string>> = Object.freeze({
 /** Each confirmation is a new command, even when its desired password matches an old command. */
 type SeatCommandIdentity = Readonly<{
   confirmationId: string;
-  action: Exclude<SeatAccountIntent['action'], 'list'>;
+  action: SeatMutation['action'];
   username: string;
 }>;
 
@@ -91,16 +98,23 @@ function refusalReason(error: unknown): string | null {
 }
 
 function seatFailureReply(error: unknown, identity: SeatCommandIdentity): SeatAccountReply | null {
-  if (refusalReason(error) === 'SEAT_PASSWORD_NOT_WRITTEN') {
+  const reason = refusalReason(error);
+  if (reason === 'SEAT_RESET_NOT_WRITTEN' && identity.action === 'reset') {
+    return error instanceof ProductHttpError && error.response?.status === 500
+      ? { ok: false, message: '密码没有写入。请重试重置密码。' } : null;
+  }
+  if (reason === 'SEAT_RESET_RESULT_UNKNOWN') return null;
+  if (reason === 'SEAT_PASSWORD_NOT_WRITTEN') {
     if (!(error instanceof ProductHttpError) || error.response?.status !== 500) return null;
     if (identity.action === 'create' && isSeatAccountUsername(identity.username)) {
       return { ok: false, kind: 'created-without-password', username: identity.username, message: SEAT_CREATED_WITHOUT_PASSWORD };
     }
-    if (identity.action === 'reset') return { ok: false, message: '密码未能确认写入。请重试重置密码。' };
+    // An older server uses the same reason whether the reset failed before or after rename.
     return null;
   }
-  const message = REFUSALS[refusalReason(error) ?? ''];
+  const message = REFUSALS[reason ?? ''];
   if (message) return { ok: false, message };
+  if (identity.action === 'reset' && error instanceof ProductHttpError && error.code === 'STALE') return null;
   if (error instanceof ProductHttpError
     && !['UNAVAILABLE', 'OVERLOADED', 'RATE_LIMITED', 'CANCELLED'].includes(error.code)) {
     return NOT_SAVED;
@@ -119,12 +133,29 @@ export function registerSeatAccountIpc(
   const plane = session
     ? dashboardControlPlaneForSession(session, userDataDirectory())
     : null;
-  type SeatMutation = Exclude<SeatAccountIntent, { action: 'list' }>;
-  const flights = new Map<string, { intent: SeatMutation; result: Promise<SeatAccountReply> }>();
+  const flights = new Map<string, {
+    epoch: number | undefined;
+    intent: Exclude<SeatAccountIntent, { action: 'list' }>;
+    result: Promise<SeatAccountReply>;
+  }>();
+
+  plane?.registerRecovery('accounts', async ({ command, domainRef, operationId, session: recoverySession }) => {
+    if (command !== 'accounts-manage' || !isSeatAccountUsername(domainRef) || !canManageAccounts()) {
+      return { kind: 'unknown' };
+    }
+    const { sessionEpoch } = recoverySession.view();
+    const { value } = await recoverySession.request(sessionEpoch, `${resetPath(domainRef)}/receipt`, {
+      method: 'GET', headers: { [SEAT_RESET_OPERATION_HEADER]: operationId }, maxResponseBytes: 1_024,
+    });
+    return canManageAccounts() && exactKeys(value, ['status']) && value.status === 'confirmed'
+      ? { kind: 'committed', resultRef: domainRef }
+      : { kind: 'unknown' };
+  });
+
   async function request(
     epoch: number,
     path: string,
-    init: { method: 'GET' | 'POST' | 'DELETE'; body?: unknown },
+    init: { method: 'POST' | 'DELETE'; body?: unknown; headers?: ProductRequestHeaders },
     operation?: DashboardOperationContext,
   ) {
     operation?.signal.throwIfAborted();
@@ -147,6 +178,15 @@ export function registerSeatAccountIpc(
         if (!('seats' in listed)) return DENIED;
         return { ok: true, action: 'list', seats: [...listed.seats] };
       }
+      if (intent.action === 'recover-reset') {
+        try {
+          const result = await plane?.recover('accounts', { reference: intent.username, capability: RESET_CAPABILITY });
+          if (result?.state === 'committed') return { ok: true, action: 'reset', username: intent.username };
+          return result ? RESET_UNCONFIRMED : { ok: false, message: '暂无法确认上次重置结果。' };
+        } catch (error) {
+          return controlSeatFailure(error);
+        }
+      }
       const runMutation = async (
         work: (operation?: DashboardOperationContext) => Promise<SeatAccountReply>,
         username: string,
@@ -161,7 +201,7 @@ export function registerSeatAccountIpc(
           const run = await plane.submit({
             domain: 'accounts',
             command: 'accounts-manage',
-            capability: `accounts:${intent.action}`,
+            capability: intent.action === 'reset' ? RESET_CAPABILITY : `accounts:${intent.action}`,
             expectedVersion: 0,
             // Only command identity reaches persistent hashes. Passwords stay in this execution.
             intent: identity,
@@ -169,7 +209,7 @@ export function registerSeatAccountIpc(
             execute: async (operation) => {
               try {
                 await operation.noteDomainRef(username);
-                return seatOutcome(await work(operation), username);
+                return seatOutcome(await work(operation), identity);
               } catch (error) {
                 if (operation.signal.aborted) throw error;
                 const reply = seatFailureReply(error, identity);
@@ -180,11 +220,13 @@ export function registerSeatAccountIpc(
                     failureCode: error instanceof ProductHttpError ? error.code : 'UNAVAILABLE',
                   };
                 }
-                return { kind: 'unknown', result: UNKNOWN };
+                return { kind: 'unknown', result: intent.action === 'reset' ? RESET_UNCONFIRMED : UNKNOWN };
               }
             },
           });
-          return run.result ?? {
+          if (run.result) return run.result;
+          if (run.view.state === 'unknown' && intent.action === 'reset') return RESET_UNCONFIRMED;
+          return {
             ok: false,
             message: run.view.state === 'unknown'
               ? '操作结果还未确认。请刷新账号列表核对。'
@@ -206,8 +248,9 @@ export function registerSeatAccountIpc(
       }
       if (intent.action === 'reset') {
         return runMutation(async (operation) => {
-          const value = await request(epoch, `/v1/intake/seats/${encodeURIComponent(intent.username)}/password`, {
+          const value = await request(epoch, resetPath(intent.username), {
             method: 'POST', body: { password: intent.password },
+            ...(operation ? { headers: { [SEAT_RESET_OPERATION_HEADER]: operation.operationId } } : {}),
           }, operation);
           if (!exactKeys(value, ['reset']) || !exactKeys(value.reset, ['username']) || value.reset.username !== intent.username) return NOT_SAVED;
           return { ok: true, action: 'reset', username: intent.username };
@@ -240,19 +283,21 @@ export function registerSeatAccountIpc(
     if (!isSeatAccountIntent(intent)) return INVALID;
     if (!canManageAccounts()) return DENIED;
     if (intent.action === 'list') return perform(intent);
-    const mutation = { ...intent, username: intent.username.trim() };
-    if (mutation.username.length < 1 || mutation.username.length > 64) return INVALID;
-    const pending = flights.get(mutation.username);
+    const command = { ...intent, username: intent.username.trim() };
+    if (command.username.length < 1 || command.username.length > 64) return INVALID;
+    const epoch = session?.view().sessionEpoch;
+    const pending = flights.get(command.username);
     if (pending) {
-      return JSON.stringify(pending.intent) === JSON.stringify(mutation) ? pending.result : UNCONFIRMED;
+      return epoch === pending.epoch && JSON.stringify(pending.intent) === JSON.stringify(command) ? pending.result : UNCONFIRMED;
     }
     const result = (async () => {
-      if (plane && await plane.unresolved('accounts', mutation.username)) return UNCONFIRMED;
-      return perform(mutation);
+      if (command.action !== 'recover-reset' && plane && await plane.unresolved('accounts', command.username)) return UNCONFIRMED;
+      if (session?.view().sessionEpoch !== epoch) return NO_SESSION;
+      return perform(command);
     })();
-    flights.set(mutation.username, { intent: mutation, result });
+    flights.set(command.username, { epoch, intent: command, result });
     try { return await result; }
-    finally { flights.delete(mutation.username); }
+    finally { flights.delete(command.username); }
   });
   return { dispose: () => { ipcMain.removeHandler(CHANNEL); } };
 }

@@ -741,26 +741,36 @@ export class DashboardControlPlane {
     return this.project(candidate);
   }
 
-  async recover(domain: DashboardOperationDomain): Promise<DashboardOperationView | null> {
+  async recover(
+    domain: DashboardOperationDomain,
+    target?: Readonly<{ reference: string; capability: string }>,
+  ): Promise<DashboardOperationView | null> {
+    // Account recovery must come from the selected account, never the global latest record.
+    if (domain === 'accounts' && !target) return null;
     await this.ready();
-    await this.retryPendingReleaseInvalidations();
+    if (!target) await this.retryPendingReleaseInvalidations();
     const view = this.options.session.view();
-    if (!view.signedIn || !view.userId) {
+    if (!view.signedIn || !view.userId || (target && (!view.ok || !view.enabled))) {
       throw new DashboardControlPlaneError('UNAUTHORIZED', '请先登录。');
     }
-    const pendingInvalidation = [...this.records.values()]
-      .filter((entry) => entry.domain === domain
-        && entry.status.userId === view.userId
-        && entry.status.state === 'committed'
-        && entry.invalidation === 'pending')
-      .sort((left, right) => Date.parse(right.status.updatedAt) - Date.parse(left.status.updatedAt))[0];
-    if (pendingInvalidation) return this.project(pendingInvalidation);
+    if (!target) {
+      const pendingInvalidation = [...this.records.values()]
+        .filter((entry) => entry.domain === domain
+          && entry.status.userId === view.userId
+          && entry.status.state === 'committed'
+          && entry.invalidation === 'pending')
+        .sort((left, right) => Date.parse(right.status.updatedAt) - Date.parse(left.status.updatedAt))[0];
+      if (pendingInvalidation) return this.project(pendingInvalidation);
+    }
     const candidate = [...this.records.values()]
       .filter((entry) => entry.domain === domain
         && entry.status.userId === view.userId
+        && (!target || (entry.domainRef === target.reference && entry.capability === target.capability))
         && entry.status.state === 'unknown')
       .sort((left, right) => Date.parse(right.status.updatedAt) - Date.parse(left.status.updatedAt))[0];
     if (!candidate) return null;
+    const deadline = Date.parse(candidate.status.recoveryDeadline);
+    if (target && this.now() >= deadline) return this.project(candidate);
     const handler = this.recoveryHandlers.get(domain);
     if (!handler) return this.project(candidate);
     let outcome: DashboardRecoveryOutcome;
@@ -776,8 +786,13 @@ export class DashboardControlPlane {
     } catch {
       outcome = { kind: 'unknown' };
     }
+    if (target) {
+      const current = this.options.session.view();
+      if (!current.ok || !current.enabled || !current.signedIn || current.userId !== view.userId || current.sessionEpoch !== view.sessionEpoch
+        || this.now() >= deadline) return this.project(candidate);
+    }
     if (outcome.kind === 'unknown' || outcome.kind === 'not-found') {
-      if (outcome.kind === 'not-found' && this.now() >= Date.parse(candidate.status.recoveryDeadline)) {
+      if (!target && outcome.kind === 'not-found' && this.now() >= deadline) {
         return this.project(await this.transition(candidate, 'expired', { kind: 'expired' }));
       }
       return this.project(candidate);

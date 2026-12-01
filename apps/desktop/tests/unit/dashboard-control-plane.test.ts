@@ -337,6 +337,44 @@ describe('DashboardControlPlane lifecycle', () => {
     });
   });
 
+  it('recovers only the signed-in user’s unknown reset for the selected account within the recovery window', async () => {
+    const session = fakeSession();
+    let now = Date.parse('2026-11-05T08:00:00.000Z');
+    const control = plane(session, { now: () => now });
+    const submit = (capability: string, username: string | null) => control.submit({
+      domain: 'accounts', command: 'accounts-manage', capability, intent: { capability, username },
+      async execute(operation) {
+        if (username !== null) await operation.noteDomainRef(username);
+        return { kind: 'unknown' };
+      },
+    });
+    const selected = await submit('accounts:reset', 'seat-a');
+    now += 1_000;
+    const otherAccount = await submit('accounts:reset', 'seat-b');
+    await submit('accounts:create', 'seat-a');
+    await submit('accounts:reset', null);
+    session.setView(signedInView(7, 'user-other'));
+    await submit('accounts:reset', 'seat-a');
+    session.setView(signedInView());
+
+    const lookup = vi.fn(async () => ({ kind: 'committed' as const, resultRef: 'seat-a' }));
+    lookup.mockImplementationOnce(async () => {
+      session.setView(signedInView(8, 'user-other'));
+      return { kind: 'committed', resultRef: 'seat-a' };
+    });
+    control.registerRecovery('accounts', lookup);
+    const target = { reference: 'seat-a', capability: 'accounts:reset' };
+    await expect(control.recover('accounts', target)).resolves.toMatchObject({ operationId: selected.view.operationId, state: 'unknown' });
+    session.setView(signedInView(9));
+    await expect(control.recover('accounts', target)).resolves.toMatchObject({ operationId: selected.view.operationId, state: 'committed' });
+    expect(lookup).toHaveBeenLastCalledWith(expect.objectContaining({ operationId: selected.view.operationId, domainRef: 'seat-a' }));
+
+    now = Date.parse(otherAccount.view.recoveryDeadline);
+    await expect(control.recover('accounts', { ...target, reference: 'seat-b' }))
+      .resolves.toMatchObject({ operationId: otherAccount.view.operationId, state: 'unknown' });
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
   it('does not invent success on restart and preserves an unknown durable receipt', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dashboard-operation-store-'));
     temporaryDirectories.push(directory);

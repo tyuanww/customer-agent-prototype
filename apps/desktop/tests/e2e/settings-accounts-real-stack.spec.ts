@@ -8,6 +8,18 @@ import { expect, test, type ElectronApplication } from '@playwright/test';
 import { closeOwnedElectron } from '../support/owned-electron';
 import { launchIntakeElectron } from '../support/intake-electron';
 
+async function openLogin(app: ElectronApplication) {
+  await expect.poll(() => app.windows().some(window => window.url().includes('role=query'))).toBe(true);
+  const query = app.windows().find(window => window.url().includes('role=query'))!;
+  await query.waitForFunction(() => Boolean(window.customerAgent?.product));
+  await app.evaluate(({ app }) => app.focus({ steal: true }));
+  await query.evaluate(() => window.customerAgent!.openSearch());
+  await expect(query.getByTestId('query-shell')).toHaveAttribute('data-parked', 'false');
+  await query.getByRole('button', { name: '登录', exact: true }).click();
+  await expect.poll(() => app.windows().some(window => window.url().includes('role=login'))).toBe(true);
+  return { query, login: app.windows().find(window => window.url().includes('role=login'))! };
+}
+
 test('review-only administrator manages accounts from Settings without grant controls', async () => {
   test.skip(process.env.CUSTOMER_AGENT_INTAKE_SYNTHETIC_E2E !== '1', 'Explicit PG15/Electron synthetic gate');
   test.setTimeout(300_000);
@@ -32,14 +44,8 @@ test('review-only administrator manages accounts from Settings without grant con
       identityOrigin: host.identityOrigin,
       evidenceDirectory: evidence,
     });
-    await expect.poll(() => app!.windows().some(window => window.url().includes('role=query'))).toBe(true);
-    const query = app.windows().find(window => window.url().includes('role=query'))!;
-    await query.waitForFunction(() => Boolean(window.customerAgent?.product));
-    await app.evaluate(({ app }) => app.focus({ steal: true }));
-    await query.evaluate(() => window.customerAgent!.openSearch());
-    await query.getByRole('button', { name: '登录', exact: true }).click();
-    await expect.poll(() => app!.windows().some(window => window.url().includes('role=login'))).toBe(true);
-    await app.windows().find(window => window.url().includes('role=login'))!.getByRole('button', { name: '飞书登录' }).click();
+    const { query, login } = await openLogin(app);
+    await login.getByRole('button', { name: '飞书登录' }).click();
     await expect.poll(async () => {
       const status = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());
       return status.ok && status.signedIn;
@@ -125,13 +131,7 @@ test('review-only administrator manages accounts from Settings without grant con
       const seatApp = await launchIntakeElectron({ desktopRoot, userDataDirectory: seatUserData,
         apiOrigin: host.apiOrigin, identityOrigin: host.identityOrigin, evidenceDirectory: evidence });
       try {
-        await expect.poll(() => seatApp.windows().some(window => window.url().includes('role=query'))).toBe(true);
-        const seatQuery = seatApp.windows().find(window => window.url().includes('role=query'))!;
-        await seatQuery.waitForFunction(() => Boolean(window.customerAgent?.product));
-        await seatQuery.evaluate(() => window.customerAgent!.openSearch());
-        await seatQuery.getByRole('button', { name: '登录', exact: true }).click();
-        await expect.poll(() => seatApp.windows().some(window => window.url().includes('role=login'))).toBe(true);
-        const login = seatApp.windows().find(window => window.url().includes('role=login'))!;
+        const { query: seatQuery, login } = await openLogin(seatApp);
         await seatApp.evaluate(({ BrowserWindow }) => {
           BrowserWindow.getAllWindows().find(window => window.webContents.getURL().includes('role=login'))!.setContentSize(520, 360);
         });
@@ -170,6 +170,45 @@ test('review-only administrator manages accounts from Settings without grant con
       previous = password;
     }
 
+    const resetAfterWriteFailure = 'synthetic-reset-after-write-failure';
+    const accountsBeforeFailedReset = readFileSync(accountFile);
+    await row.getByRole('button', { name: '重置密码', exact: true }).click();
+    const failedReset = dashboard.getByRole('dialog', { name: '重置密码', exact: true });
+    await failedReset.getByLabel('新密码', { exact: true }).fill(resetAfterWriteFailure);
+    try {
+      writeFileSync(accountFile, '{');
+      await failedReset.getByRole('button', { name: '确认重置', exact: true }).click();
+      await expect(failedReset.getByRole('alert')).toContainText('请重试');
+      await expect(failedReset.getByRole('button', { name: '确认重置', exact: true })).toBeEnabled();
+    } finally {
+      writeFileSync(accountFile, accountsBeforeFailedReset);
+    }
+    await failedReset.getByRole('button', { name: '确认重置', exact: true }).click();
+    await expect(failedReset).toHaveCount(0);
+    previous = resetAfterWriteFailure;
+
+    const passwordAfterLostReply = 'synthetic-reset-with-lost-reply';
+    const resetPath = '/v1/intake/seats/review-seat-ui/password';
+    const resetWrites = async () => (await host.status()).requests.filter(request => request === resetPath).length;
+    const writesBeforeLostReply = await resetWrites();
+    const wasReplyDropped = host.dropNextSeatResetReply('review-seat-ui');
+    await row.getByRole('button', { name: '重置密码', exact: true }).click();
+    const lostReset = dashboard.getByRole('dialog', { name: '重置密码', exact: true });
+    await lostReset.getByLabel('新密码', { exact: true }).fill(passwordAfterLostReply);
+    await lostReset.getByRole('button', { name: '确认重置', exact: true }).click();
+    await expect(lostReset.getByRole('alert')).toContainText(/还未确认|暂无法确认/);
+    expect(wasReplyDropped()).toBe(true);
+    const checkReset = lostReset.getByRole('button', { name: '核对上次重置', exact: true });
+    await expect(checkReset).toBeVisible();
+    await expect(lostReset.getByLabel('新密码', { exact: true })).toHaveValue('');
+    await expect(lostReset.getByRole('button', { name: '确认重置', exact: true })).toBeDisabled();
+    await dashboard.screenshot({ path: path.join(evidence, 'lost-reset-reply.png') });
+    await checkReset.click();
+    await expect(lostReset).toHaveCount(0);
+    await expect(dashboard.getByText('上次重置已确认。', { exact: true })).toBeVisible();
+    expect(await resetWrites() - writesBeforeLostReply).toBe(1);
+    await verifyDesktopLogin(passwordAfterLostReply, previous);
+
     await row.getByRole('button', { name: '停用', exact: true }).click();
     const disable = dashboard.getByRole('dialog', { name: '停用账号', exact: true });
     await disable.getByRole('button', { name: '确认停用', exact: true }).click();
@@ -182,7 +221,7 @@ test('review-only administrator manages accounts from Settings without grant con
       displayName: '合成审核账号', username: 'review-seat-ui', post: '客服', enabled: false,
     });
 
-    const rejected = await fetch(`${passwordOrigin}/password`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'review-seat-ui', password: passwordA }) });
+    const rejected = await fetch(`${passwordOrigin}/password`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'review-seat-ui', password: passwordAfterLostReply }) });
     expect(rejected.status).toBe(401);
 
     const grantRead = await dashboard.evaluate(() => window.dashboardPermissions!.current());
@@ -193,6 +232,7 @@ test('review-only administrator manages accounts from Settings without grant con
     expect(requests).toContain('/v1/access/settings');
     expect(requests).toContain('/v1/intake/seats');
     expect(requests).toContain('/v1/intake/seats/status');
+    expect(requests).toContain(`${resetPath}/receipt`);
     expect(requests.some(path => path.startsWith('/v1/intake/sources?'))).toBe(false);
     expect(requests.some(path => path.startsWith('/v1/intake/principals?'))).toBe(false);
     const directoryPage = await host.requestAs('roster-director', '/v1/intake/principals?sourceId=source-a&purpose=contributor');
@@ -201,7 +241,7 @@ test('review-only administrator manages accounts from Settings without grant con
     console.info(JSON.stringify({
       status: 'PASS',
       flow: 'review-only-settings-accounts',
-      seats: ['list', 'credential-status', 'create', 'partial-create-recovery', 'reset-A-B-A', 'password-login', 'previous-password-refused', 'disable'],
+      seats: ['list', 'credential-status', 'create', 'partial-create-recovery', 'reset-A-B-A', 'retry-after-failed-reset', 'lost-reset-reply-recovery', 'password-login', 'previous-password-refused', 'disable'],
       grantControls: 'absent',
       screenshots: evidence,
     }));

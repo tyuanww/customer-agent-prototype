@@ -22,7 +22,10 @@ vi.mock('electron', () => ({
 }));
 afterEach(() => { mock.userData = undefined; });
 
-function fixture(write: (password: string) => Promise<void> = async () => undefined) {
+function fixture(
+  write: (password: string) => Promise<void> = async () => undefined,
+  readReceipt: (operationId: string) => 'confirmed' | 'unknown' = () => 'unknown',
+) {
   const frame = { parent: null };
   const dashboard = { id: 1, mainFrame: frame, isDestroyed: () => false, getURL: () => 'http://127.0.0.1:5173/?role=dashboard' } as unknown as WebContents;
   const writes: string[] = [];
@@ -30,7 +33,7 @@ function fixture(write: (password: string) => Promise<void> = async () => undefi
   const session = {
     view: () => ({ ok: true, enabled: true, signedIn: true, sessionEpoch: 3, userId: 'synthetic-admin', role: 'owner', authMode: 'mock', expiresAt: '2099-01-01T00:00:00.000Z', displayName: 'Admin', job: null }),
     subscribe: vi.fn(() => () => undefined),
-    request: vi.fn(async (_epoch: number, path: string, options: { body?: { password?: string } }) => {
+    request: vi.fn(async (_epoch: number, path: string, options: { body?: { password?: string }; headers?: Record<string, string> }) => {
       if (path === '/v1/access/settings') return { status: 200, value: { state: 'open', accessRevision: accountsOpen ? 4 : 5, expiresAt: '2099-01-01T00:00:00.000Z', grants: 'closed', accounts: accountsOpen ? 'open' : 'closed', denyReason: null } };
       if (/^\/v1\/intake\/seats\/(synthetic-seat|other-seat)\/password$/.test(path)) {
         const password = options.body?.password;
@@ -38,6 +41,11 @@ function fixture(write: (password: string) => Promise<void> = async () => undefi
         writes.push(password);
         await write(password);
         return { status: 200, value: { reset: { username: path.split('/')[4] } } };
+      }
+      if (path === '/v1/intake/seats/synthetic-seat/password/receipt') {
+        const operationId = options.headers?.['x-seat-reset-operation'];
+        if (!operationId) throw new Error('missing synthetic reset operation');
+        return { status: 200, value: { status: readReceipt(operationId) } };
       }
       throw new Error(`unexpected path ${path}`);
     }),
@@ -51,6 +59,7 @@ function fixture(write: (password: string) => Promise<void> = async () => undefi
     revoke: () => { accountsOpen = false; },
     list: () => command(event, { action: 'list' }),
     reset: (password: string, username = 'synthetic-seat') => command(event, { action: 'reset', username, password }),
+    recoverReset: () => command(event, { action: 'recover-reset', username: 'synthetic-seat' }),
   };
 }
 
@@ -89,7 +98,7 @@ it('joins an identical in-flight confirmation and refuses a conflicting concurre
   } finally { f.dispose(); }
 });
 
-it('keeps a lost response unknown across restart and never replaces it with a new successful command', async () => {
+it('keeps a lost response unknown across restart until the original reset is confirmed', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'seat-unknown-'));
   mock.userData = directory;
   const f = fixture(async password => {
@@ -101,12 +110,13 @@ it('keeps a lost response unknown across restart and never replaces it with a ne
     const original = plane.currentSync()[0];
     expect(original).toMatchObject({ domain: 'accounts', state: 'unknown', canRecover: true });
     await expect(f.list()).resolves.toMatchObject({ ok: true, seats: [{ username: 'synthetic-seat', credentialStatus: 'configured' }] });
-    await expect(plane.recover('accounts')).resolves.toMatchObject({ operationId: original?.operationId, state: 'unknown' });
+    await expect(f.recoverReset()).resolves.toMatchObject({ ok: false, kind: 'reset-unconfirmed' });
     await expect(f.reset('fixture-password-B')).resolves.toMatchObject({ ok: false, message: expect.stringContaining('还未确认') });
     await expect(f.reset('fixture-password-B', 'other-seat')).resolves.toMatchObject({ ok: true });
     expect(f.writes).toEqual(['fixture-password-A', 'fixture-password-B']);
     f.dispose();
-    const restarted = fixture();
+    const readReceipt = vi.fn((operationId: string) => operationId === original?.operationId ? 'confirmed' as const : 'unknown' as const);
+    const restarted = fixture(undefined, readReceipt);
     try {
       await expect(restarted.reset('fixture-password-B')).resolves.toMatchObject({ ok: false, message: expect.stringContaining('还未确认') });
       await expect(restarted.reset('fixture-password-B', 'other-seat')).resolves.toMatchObject({ ok: true });
@@ -114,6 +124,11 @@ it('keeps a lost response unknown across restart and never replaces it with a ne
       expect(dashboardControlPlaneForSession(restarted.session, directory).currentSync()).toEqual(expect.arrayContaining([
         expect.objectContaining({ operationId: original?.operationId, state: 'unknown' }),
       ]));
+      await expect(restarted.recoverReset()).resolves.toEqual({ ok: true, action: 'reset', username: 'synthetic-seat' });
+      expect(readReceipt).toHaveBeenCalledExactlyOnceWith(original?.operationId);
+      expect(restarted.writes).toEqual(['fixture-password-B']);
+      await expect(restarted.reset('fixture-password-C')).resolves.toMatchObject({ ok: true });
+      expect(restarted.writes).toEqual(['fixture-password-B', 'fixture-password-C']);
     } finally { restarted.dispose(); }
   } finally { f.dispose(); await rm(directory, { recursive: true, force: true }); }
 });

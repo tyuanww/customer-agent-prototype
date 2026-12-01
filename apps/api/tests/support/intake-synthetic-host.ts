@@ -209,6 +209,7 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
   let app: FastifyInstance | undefined;
   let apiOrigin = '', identityOrigin = '', selectedIdentity: DesktopSyntheticIdentity = 'enabler';
   let seatPasswordIdentityOrigin: string | null = null;
+  let droppedReset: { path: string; dropped: boolean } | null = null;
   let faqAiRunnerCredentialFile: string | null = null;
   let portReservation: AdjacentLoopbackPortReservation | undefined;
   const loginCodes = new Map<string, { binding: DesktopSyntheticIdentity; expires: number }>();
@@ -583,10 +584,20 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
     const report = (id: string, error: unknown) => { hooks.observeError?.(error); diagnostics.push({ id, reason: error instanceof IntakeRejection ? error.reason : 'UNEXPECTED' }); };
     const queryFactWriter = createSyntheticSopQueryFactWriter(createIntakeTransactions(pool, report, { requireProductSession: true }));
     const ownerQueryFactWriter = createOwnerReviewedSopQueryFactWriter(createIntakeTransactions(pool, report, { requireProductSession: true }));
-    const recordSyntheticRequestPaths = (server: FastifyInstance) => {
+    const installSyntheticRequestHooks = (server: FastifyInstance) => {
       server.addHook('onRequest', async (request, reply) => {
         if (request.headers.host !== new URL(apiOrigin).host) return reply.code(403).send();
         if (requests.length < 1000) requests.push(request.url.split('?')[0]!);
+      });
+      server.addHook('onSend', (request, reply, payload, done) => {
+        if (droppedReset && request.method === 'POST' && request.url === droppedReset.path && reply.statusCode === 200) {
+          droppedReset.dropped = true;
+          droppedReset = null;
+          reply.hijack();
+          reply.raw.destroy();
+          return;
+        }
+        done(null, payload);
       });
     };
     if (hooks.includeSopCandidates && purposePools) {
@@ -611,10 +622,10 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
           diagnostics.push({ id: diagnostic.code, reason: diagnostic.databaseCode ?? 'UNEXPECTED' });
         },
       });
-      recordSyntheticRequestPaths(app);
+      installSyntheticRequestHooks(app);
     } else {
       app = Fastify({ logger: false, exposeHeadRoutes: false, routerOptions: { maxParamLength: 128 } });
-      recordSyntheticRequestPaths(app);
+      installSyntheticRequestHooks(app);
       registerProductAuthRoutes(app, auth);
       registerAuthRoutes(app, auth, async (userId) => readStoredRosterPermission(admin!, userId), async (user) => readAuthorizationActions(admin!, user));
       registerAccessRoutes(app, createDatabaseAccessEvaluator(pool), auth);
@@ -690,6 +701,11 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
     return {
       apiOrigin, identityOrigin, root: pg.root, seatPasswordAccountsFile: seatPasswordFilePath(seatRoot), expiresAt: facts.rows[0].expires.toISOString(),
       faqAiRunnerCredentialFile, candidate: prepared?.candidate ?? null, object: prepared?.object ?? null, requestAs,
+      dropNextSeatResetReply(username: string) {
+        const next = { path: `/v1/intake/seats/${encodeURIComponent(username)}/password`, dropped: false };
+        droppedReset = next;
+        return () => next.dropped;
+      },
       useSeatPasswordIdentity(origin: string) {
         const url = new URL(origin);
         if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port

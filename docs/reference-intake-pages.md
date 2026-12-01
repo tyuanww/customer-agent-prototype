@@ -55,13 +55,14 @@ node --input-type=module -e 'import { INTAKE_DESTINATION_ROWS as rows } from "./
 
 ## 坐席命令
 
-通道是 `dashboard:seats-command`。远程工作台和显式 FAQ 合成工作台可使用；窗口、会话与账号管理权限由 Main 和服务端检查。账号能力来自 `GET /v1/intake/seats/administration` 的 `{ canManage: boolean }`；Main 在每次调用前检查当前 `settings.accounts`，服务端再用 `content_intake.seat_administration_allowed(actorId)` 复核。renderer 提交下面四种意图，不能带主体 ID、URL 或操作 ID。
+通道是 `dashboard:seats-command`。远程工作台和显式 FAQ 合成工作台可使用。Main 检查窗口、会话和当前 `settings.accounts`，服务端通过 `content_intake.seat_administration_allowed(actorId)` 复核。账号能力来自 `GET /v1/intake/seats/administration` 的 `{ canManage: boolean }`。Renderer 只提交表中的字段。
 
 | `action` | 字段 | 成功回复 |
 | --- | --- | --- |
 | `list` | 无 | `{ ok: true, action: "list", seats }` |
 | `create` | `displayName`、`username`、`password`、`post` | `{ ok: true, action: "create", seat }` |
 | `reset` | `username`、`password` | `{ ok: true, action: "reset", username }` |
+| `recover-reset` | `username` | `{ ok: true, action: "reset", username }` |
 | `disable` | `username` | `{ ok: true, action: "disable", username }` |
 
 列表和创建回执共用 `displayName`、`username`、`post`、`enabled`。列表另返回 `credentialStatus`，界面分别显示「已设置」「未设置」「暂无法确认」。密码状态与「使用中」「已停用」分别展示。停用账号可以保留已设置的密码。`apps/desktop/src/shared/seat-account-intent.ts` 维护意图、回复和账号投影类型。意图检查验证字段形状及岗位，登录名正则由 API 校验。
@@ -70,7 +71,7 @@ node --input-type=module -e 'import { INTAKE_DESTINATION_ROWS as rows } from "./
 
 Main 验证列表和创建、重置回执的形状，把服务端的可操作拒绝映射为岗位、登录名、重名、权限或口令文件错误。
 
-Electron 主进程把意图交给产品 API 的账号路由（`GET /v1/intake/seats/administration`、`GET /v1/intake/seats/status`、`GET`/`POST /v1/intake/seats`、`POST /v1/intake/seats/:username/password`、`DELETE /v1/intake/seats/:username`）。旧列表 `GET /v1/intake/seats` 继续返回四个账号字段。Main 只在新版路由返回 Fastify 的未注册路由 404 时回读旧列表，并为每行显示「暂无法确认」。身份行由迁移 `0068` 引入的 `SECURITY DEFINER` 函数写入：`backend_identity.create_seat`、`list_seats`、`disable_seat`。它们的所有者是集群所有者，`EXECUTE` 只授给 `intake_business`，能力角色拿不到任何身份表的写权限。
+Electron 主进程把意图交给产品 API 的账号路由（`GET /v1/intake/seats/administration`、`GET /v1/intake/seats/status`、`GET`/`POST /v1/intake/seats`、`POST /v1/intake/seats/:username/password`、`GET /v1/intake/seats/:username/password/receipt`、`DELETE /v1/intake/seats/:username`）。旧列表 `GET /v1/intake/seats` 继续返回四个账号字段。Main 只在状态路由返回 Fastify 的未注册路由 404 时回读旧列表，并为每行显示「暂无法确认」。身份行由迁移 `0068` 引入的 `SECURITY DEFINER` 函数 `backend_identity.create_seat`、`list_seats`、`disable_seat` 管理。它们由集群所有者持有，`EXECUTE` 只授给 `intake_business`。
 
 状态路由通过现有账号管理门禁，先按已配置租户和应用读取坐席，再读取一次口令文件快照。登录名与绑定 ID 唯一对应且条目满足登录读取格式时为 `configured`。可用快照中既没有对应登录名也没有其绑定时为 `not-configured`。文件缺失、不可读、结构损坏或没有可用条目时为 `unavailable`。有关条目冲突、绑定不符或格式无效时，该坐席同样为 `unavailable`。回复只包含账号字段和枚举状态。
 
@@ -78,7 +79,13 @@ Electron 主进程把意图交给产品 API 的账号路由（`GET /v1/intake/se
 
 迁移 `0089` 将初始 `app_users` 姓名投影和绑定、主体、岗位、事实放在同一个创建事务中，保持 256 字姓名合同。它按既有坐席与同租户绑定回填历史缺失姓名；已有角色及停用状态保持不变，不产生业务授权，也不扩大 `set_operator_display_name` 的调用角色。
 
-每次确认账号写入都由 Main 分配独立命令标识。控制面只对该标识、动作和登录名计算持久摘要，口令只在执行期间的内存和受控 HTTP 请求中使用。已完成历史不能代替后续新重设；操作的等待、取消和结果未知仍由控制面记录。同账号相同的执行中提交共享等待，不同提交会被阻止；未知结果在重启后仍阻止该账号的新写入，不从列表存在推断口令已保存。旧记录没有账号目标时保守阻止新的账号写入。当前服务端没有账号命令回执，无法自动证明未知重设完成，须由管理员受控核对和恢复。历史控制面摘要保留，升级不改写旧审计字段。
+每次确认账号写入都由 Main 分配独立命令标识。控制面只对该标识、动作和登录名计算持久摘要，口令只在执行期间的内存和受控 HTTP 请求中使用。同一会话对同一账号重复提交相同操作时共享等待，其他提交会被阻止。未知结果在重启后仍阻止该账号的新写入。没有账号目标的旧未知记录仍保守阻止新的账号写入。
+
+重置结果未知时，弹窗清空密码。管理员可在原账号的重置弹窗选择「核对上次重置」。Main 只查询当前管理员在该登录名下记录的未知重置。核对使用控制面的 `recoveryDeadline`，默认在受理后约 24 小时。窗口内重新登录同一管理员仍可核对，读取期间切换会话或失去账号管理权限会使结果失效。回复确认后，弹窗关闭，账号列表刷新并显示「上次重置已确认」。缺少精确证明、旧服务没有此路由或已过截止时间时，未知记录继续阻止新写入。
+
+Main 在重置 POST 和回执 GET 使用 `x-seat-reset-operation` 传递原操作的 UUID v4。旧客户端可以省略 POST 的头字段，POST 的请求体和成功回复沿用原合同。回执 GET 使用账号管理门禁，并按 API 配置的租户和应用查找账号。该读取只返回 `{ status: "confirmed" }` 或 `{ status: "unknown" }`，不会重发 POST。服务端仅在当前口令行满足登录格式、登录名和绑定 ID 都唯一、且行内回执匹配时返回 `confirmed`。
+
+回执是服务端对管理员 ID 和操作 ID 组成的 JSON 二元组计算的 SHA-256 摘要。口令哈希和该回执在同一次原子替换中写入私有口令文件。其他账号的写入保留该回执。同账号的后续写入可替换或清除它，旧版本写入也可能移除它。GET 回复只投影状态。
 
 一般的创建、重设、停用拒绝在当前弹窗中显示并保留输入。登录窗内容超出当前可用高度时可滚动，错误提示不会让登录按钮永久落在不可达区域。
 
@@ -92,7 +99,7 @@ Electron 主进程把意图交给产品 API 的账号路由（`GET /v1/intake/se
 
 三个命令的完成边界分别如下。新建账号在身份提交且口令文件写入成功后完成；口令写入失败时保留身份，由重置口令恢复。重置密码在口令文件原子替换后完成，数据库只读取并确认账号存在。停用在数据库绑定被标记为停用后完成，口令条目保留，登录准入拒绝已停用绑定。
 
-网络延迟不改变服务端语义。请求到达后，资格查询在撤销提交前返回 `true`，该命令已经受理，可以在撤销后完成；资格查询在撤销提交后执行，必须返回 `SEAT_FORBIDDEN`。API 回复丢失时，操作结果可能未知。`create` 可由列表和重置口令恢复；`reset` 可再次用同一目标账号重置；`disable` 是幂等操作。客户端不能根据超时推断这些操作失败。
+网络延迟不改变服务端语义。资格查询在撤销提交前返回 `true` 时，已经受理的命令可以在撤销后完成。资格查询在撤销提交后执行时返回 `SEAT_FORBIDDEN`。API 回复丢失或超时会使操作结果未知。带操作头的重置在原子替换前明确失败时返回 `SEAT_RESET_NOT_WRITTEN`，允许重新提交。替换之后的同步或锁清理失败返回 `SEAT_RESET_RESULT_UNKNOWN`，由回执查询确认。新版桌面对旧服务的 `SEAT_PASSWORD_NOT_WRITTEN` 重置回复也会保持未知。旧客户端和创建账号仍沿用原有 500 回复。停用操作具有幂等性。
 
 旧路径（桌面 `spawn` `scripts/synthetic-stack/seat-account-runtime.ts` 并以 `stack_owner` 连 `customer_agent_synthetic`）已删除：那个脚本不在安装包内，那个 socket 也不在坐席的机器上，所以按钮在打包版里从未成功过。
 

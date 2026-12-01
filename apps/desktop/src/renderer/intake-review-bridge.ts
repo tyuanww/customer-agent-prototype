@@ -203,6 +203,7 @@ export function installIntakeReviewBridge(location: Location = window.location):
         seats = seats.map(seat => seat.username === intent.username ? { ...seat, credentialStatus: 'configured' } : seat);
         return { ok: true, action: 'reset', username: intent.username };
       }
+      if (intent.action === 'recover-reset') return { ok: false, message: '暂无法确认上次重置结果。' };
       seats = seats.map(seat => seat.username === intent.username ? { ...seat, enabled: false } : seat);
       return { ok: true, action: 'disable', username: intent.username };
     },

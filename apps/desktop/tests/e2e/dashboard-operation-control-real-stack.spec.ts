@@ -70,8 +70,9 @@ test('real preload IPC projects running, unknown, committed, failed, cancelled, 
     async function openQuery() {
       await app!.evaluate(({ app }) => app.focus({ steal: true }));
       await query.evaluate(() => window.customerAgent!.openSearch());
-      await expect(query.getByTestId('query-shell')).toHaveAttribute('data-parked', 'false');
-      await query.bringToFront();
+      const shell = query.getByTestId('query-shell');
+      await expect(shell).toHaveAttribute('data-parked', 'false');
+      await expect(shell).toHaveAttribute('data-opening', 'false');
     }
     async function login() {
       await openQuery();
@@ -107,6 +108,7 @@ test('real preload IPC projects running, unknown, committed, failed, cancelled, 
     await login();
     async function searchCurrentContent() {
       await openQuery();
+      await expect(query.locator('[data-testid^="answer-text-"]')).toHaveCount(0);
       const filters = query.getByRole('button', { name: '查询范围', exact: true });
       if (await filters.count()) {
         await filters.click();
@@ -136,8 +138,6 @@ test('real preload IPC projects running, unknown, committed, failed, cancelled, 
     await expect(query.getByTestId('query-shell')).toHaveAttribute('data-phase', 'SEARCH_INPUT');
     await query.evaluate(() => window.customerAgent!.dismiss());
     await expect(query.getByTestId('query-shell')).toHaveAttribute('data-parked', 'true');
-    await openQuery();
-    await expect(query.locator('[data-testid^="answer-text-"]')).toHaveCount(0);
     await searchCurrentContent();
     let dashboard = await dashboardPage();
     expect((await current(dashboard)).some(view => view.domain === 'release' && view.state === 'committed')).toBe(true);
@@ -166,19 +166,19 @@ test('real preload IPC projects running, unknown, committed, failed, cancelled, 
           };
         };
       }).__dashboardOperationTest.plane;
-      plane.registerRecovery('accounts', async () => ({ kind: 'unknown' }));
+      plane.registerRecovery('permissions', async () => ({ kind: 'unknown' }));
       await plane.submit({
-        domain: 'accounts',
-        command: 'accounts-manage',
-        capability: 'accounts:reset',
+        domain: 'permissions',
+        command: 'grants-manage',
+        capability: 'permissions:grant',
         intent: { case: 'unknown' },
         execute: async () => ({ kind: 'unknown' }),
       });
     });
-    await expect(dashboard.getByText('账号修改结果还未确认。请按原请求确认结果。')).toBeVisible();
+    await expect(dashboard.getByText('权限修改结果还未确认。请按原请求确认结果。')).toBeVisible();
     await dashboard.screenshot({ path: path.join(evidence, 'operation-unknown.png') });
     await dashboard.getByRole('button', { name: '确认结果' }).click();
-    await expect(dashboard.getByText('账号修改结果还未确认。请按原请求确认结果。')).toBeVisible();
+    await expect(dashboard.getByText('权限修改结果还未确认。请按原请求确认结果。')).toBeVisible();
 
     await app.evaluate(async () => {
       const plane = (globalThis as unknown as {
@@ -188,9 +188,9 @@ test('real preload IPC projects running, unknown, committed, failed, cancelled, 
           };
         };
       }).__dashboardOperationTest.plane;
-      plane.registerRecovery('accounts', async () => ({
+      plane.registerRecovery('permissions', async () => ({
         kind: 'committed',
-        resultRef: 'seat-a',
+        resultRef: 'grant-a',
       }));
     });
     await dashboard.getByRole('button', { name: '确认结果' }).click();
