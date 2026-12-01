@@ -16,6 +16,10 @@ export async function passwordBindingAllowedFromStack(bindingId: string): Promis
     port: profile.pgPort,
     user: 'stack_intake_business',
     database: profile.databaseName,
+    connectionTimeoutMillis: 2_000,
+    statement_timeout: 3_000,
+    // First password change waits for query replies while holding the password-file lock.
+    query_timeout: 3_500,
   });
   try {
     await client.connect();

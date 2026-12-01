@@ -155,10 +155,11 @@ completion boundary.
 
 The password file has one writer across API processes. A sibling lock directory serializes each
 read-modify-write. Writers compute the password hash before entering the short critical section.
-The lock has a 10-second acquisition timeout. The lock directory records a random owner token and
-the process ID. A live process keeps its lock even when the directory timestamp is old. A dead
-process is reclaimed immediately. A directory with no readable owner is reclaimed only after
-30 seconds. Release removes the directory only when its token still belongs to the current writer.
+The lock has a 10-second acquisition timeout. Each writer atomically publishes a lock directory
+with a unique marker that names its process ID. A live process keeps its lock even when the
+directory is old. A dead process is reclaimed immediately. Release and reclamation unlink the
+observed owner's marker and remove only an empty directory. A legacy empty directory or an
+interrupted legacy owner marker has a 30-second reclamation grace period.
 
 Temporary files are synced and then renamed over the account file. The parent directory is synced
 on macOS and Unix. The next writer removes interrupted temporary files with the target prefix.

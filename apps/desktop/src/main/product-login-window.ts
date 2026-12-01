@@ -1,13 +1,12 @@
-import { BrowserWindow, ipcMain, session, shell, type Event } from 'electron';
+import { BrowserWindow, ipcMain, session, shell, type Event, type IpcMainInvokeEvent } from 'electron';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { productOrigin, ProductHttpError } from './product-http';
 import { desktopFetch } from './desktop-fetch.ts';
 import { applySessionSecurity } from './window-security.ts';
-import { loadRenderer } from './overlay-renderer-loader';
 import { IPC_CHANNELS } from '../shared/ipc-channels';
 import type { LoginWindow } from './product-session';
-import type { LoginWindowCommandResult } from '../shared/login-window';
+import type { AccountLoginResult, FirstPasswordRecovery, InitialPasswordChangeResult, LoginWindowCommandResult } from '../shared/login-window';
 
 const FEISHU_AUTHORIZE_HOST = 'accounts.feishu.cn';
 /** Password POST and callback GET go through the named tunnel on product-remote. */
@@ -64,14 +63,18 @@ export function createLoginWindow(
   const provider = productOrigin(providerOrigin); const api = productOrigin(apiOrigin);
   const openExternal = host.openExternal ?? ((url: string) => shell.openExternal(url));
   const transport = host.fetch ?? desktopFetch;
+  // Keep a password-free recovery hint through chooser closure and login expiry.
+  // It belongs to this Main process and the authenticated login name.
+  let recovery: { username: string; outcome: 'pending' | FirstPasswordRecovery } | null = null;
   return {
-    open(url, operation) {
+    open(url, operation, renewAuthorization) {
       const signal = operation.signal;
       if (signal.aborted || !allowedLoginUrl(url, provider, api)) return Promise.reject(new ProductHttpError('VALIDATION'));
       ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU);
       ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT);
+      ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD);
       ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CANCEL);
-      return new Promise<void>((resolve, reject) => {
+      return new Promise<(() => void) | void>((resolve, reject) => {
         // Isolated cookies/storage. Renderer HTML must not emit `crossorigin`
         // (see stripCrossOriginAttributes) or this partition cannot load file:// modules.
         const isolated = session.fromPartition(`synthetic-login-${randomUUID()}`);
@@ -89,17 +92,24 @@ export function createLoginWindow(
         });
         let closed = false;
         let handedOff = false;
+        let initialUsername: string | null = null;
+        let accountPending = false;
+        let authorization = url;
+        let needsNewAuthorization = false;
         const isActive = () => !closed && !signal.aborted && !window.isDestroyed();
-        const finish = (error?: ProductHttpError) => {
-          if (closed) return; closed = true; signal.removeEventListener('abort', cancel);
+        const isLoginSender = (event: IpcMainInvokeEvent) => isActive()
+          && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame;
+        const finish = (error?: ProductHttpError, markAuthenticated?: () => void) => {
+          if (closed) return; closed = true; initialUsername = null; signal.removeEventListener('abort', cancel);
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU);
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT);
+          ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD);
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CANCEL);
           if (!window.isDestroyed()) window.destroy();
           if (error?.code === 'CANCELLED' && !signal.aborted) operation.abort();
           if (handedOff) return;
           handedOff = true;
-          if (error) reject(error); else resolve();
+          if (error) reject(error); else resolve(markAuthenticated);
         };
         const handoff = () => {
           if (handedOff) return;
@@ -115,50 +125,122 @@ export function createLoginWindow(
         window.webContents.on('will-navigate', guardNavigation);
         window.webContents.on('will-redirect', guardNavigation);
         window.on('closed', cancel);
+        const currentAuthorization = async () => {
+          if (needsNewAuthorization) {
+            if (!renewAuthorization) return null;
+            const next = await renewAuthorization();
+            if (!isActive() || !allowedLoginUrl(next, provider, api)) return null;
+            authorization = next;
+            needsNewAuthorization = false;
+          }
+          return authorization;
+        };
         ipcMain.handle(IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU, async (event) => {
-          if (event.sender !== window.webContents || window.isDestroyed()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
-          if (!allowedLoginUrl(url, provider, api)) return { ok: false, code: 'VALIDATION' } satisfies LoginWindowCommandResult;
+          if (!isLoginSender(event) || handedOff) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
+          if (accountPending) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
+          initialUsername = null;
+          accountPending = true;
           try {
-            await openExternal(url);
+            const target = await currentAuthorization();
+            if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
+            if (!target) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
+            await openExternal(target);
             if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
             handoff();
             return { ok: true } satisfies LoginWindowCommandResult;
           } catch {
             return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
+          } finally {
+            accountPending = false;
           }
         });
-        ipcMain.handle(IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT, async (event, payload: unknown) => {
-          if (event.sender !== window.webContents || window.isDestroyed()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
-          const credentials = readCredentials(payload);
-          if (!credentials) return { ok: false, code: 'INVALID' } satisfies LoginWindowCommandResult;
-          const code = await verifySyntheticPassword(provider, credentials.username, credentials.password, transport, signal);
-          if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
-          if (code === 'invalid') return { ok: false, code: 'INVALID' } satisfies LoginWindowCommandResult;
-          if (code === 'unavailable') return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
-          const callback = callbackUrl(url, api, code);
-          if (!callback || !allowedLoginUrl(callback, provider, api)) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
+        const finishAccountLogin = async (code: string, username: string): Promise<LoginWindowCommandResult> => {
+          const previous = recovery?.username === username ? recovery : null;
+          const failedCallback = (): LoginWindowCommandResult => {
+            if (previous) needsNewAuthorization = true;
+            else finish(new ProductHttpError('UNAVAILABLE'));
+            return { ok: false, code: 'UNAVAILABLE' };
+          };
           try {
+            const target = await currentAuthorization();
+            if (!isActive()) return { ok: false, code: 'CANCELLED' };
+            const callback = target && callbackUrl(target, api, code);
+            if (!callback || !allowedLoginUrl(callback, provider, api)) return failedCallback();
             const response = await transport(callback, {
               method: 'GET', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(LOGIN_IDENTITY_TIMEOUT_MS)]),
             });
-            if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
-            if (!response.ok) {
-              finish(new ProductHttpError('UNAVAILABLE'));
-              return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
-            }
-            finish();
-            return { ok: true } satisfies LoginWindowCommandResult;
+            if (!isActive()) return { ok: false, code: 'CANCELLED' };
+            if (!response.ok) return failedCallback();
+            finish(undefined, () => {
+              if (recovery === previous) recovery = null;
+            });
+            return { ok: true };
           } catch {
-            if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
-            finish(new ProductHttpError('UNAVAILABLE'));
-            return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
+            return isActive() ? failedCallback() : { ok: false, code: 'CANCELLED' };
+          }
+        };
+        ipcMain.handle(IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT, async (event, payload: unknown): Promise<AccountLoginResult> => {
+          if (!isLoginSender(event) || handedOff) return { ok: false, code: 'CANCELLED' };
+          if (accountPending) return { ok: false, code: 'UNAVAILABLE' };
+          initialUsername = null;
+          const credentials = readCredentials(payload);
+          if (!credentials) return { ok: false, code: 'INVALID' };
+          if (recovery?.outcome === 'pending' && recovery.username === credentials.username) {
+            return { ok: false, code: 'UNAVAILABLE' };
+          }
+          accountPending = true;
+          try {
+            const verification = await verifySyntheticPassword(provider, credentials.username, credentials.password, transport, signal);
+            if (!isActive()) return { ok: false, code: 'CANCELLED' };
+            switch (verification.kind) {
+              case 'invalid': return { ok: false, code: 'INVALID' };
+              case 'unavailable': return { ok: false, code: 'UNAVAILABLE' };
+              case 'change-required':
+                initialUsername = credentials.username;
+                return { ok: false, code: 'CHANGE_REQUIRED' };
+              case 'code': return await finishAccountLogin(verification.code, credentials.username);
+            }
+          } finally {
+            accountPending = false;
           }
         });
+        ipcMain.handle(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD,
+          async (event, payload: unknown): Promise<InitialPasswordChangeResult> => {
+            if (!isLoginSender(event) || handedOff) return { ok: false, code: 'CANCELLED' };
+            const username = initialUsername;
+            if (username === null || accountPending) return { ok: false, code: 'INVALID' };
+            const passwords = readInitialPasswords(payload);
+            if (!passwords) return { ok: false, code: 'INVALID_NEW' };
+            if (recovery?.outcome === 'pending') return { ok: false, code: 'NOT_WRITTEN' };
+            accountPending = true;
+            const attempt: NonNullable<typeof recovery> = { username, outcome: 'pending' };
+            recovery = attempt;
+            try {
+              const changed = await changeInitialPassword(provider, username, passwords, transport);
+              if (changed.ok) attempt.outcome = 'confirmed';
+              else if (changed.code === 'CHANGE_UNCERTAIN') attempt.outcome = 'unknown';
+              else if (recovery === attempt) recovery = null;
+              if (!isActive()) return { ok: false, code: 'CANCELLED' };
+              if (!changed.ok) {
+                if (changed.code === 'CHANGE_UNCERTAIN' || changed.code === 'INVALID') initialUsername = null;
+                return changed;
+              }
+              initialUsername = null;
+              const verification = await verifySyntheticPassword(provider, username, passwords.newPassword, transport, signal);
+              if (!isActive()) return { ok: false, code: 'CANCELLED' };
+              if (verification.kind !== 'code') return { ok: false, code: 'CHANGED_SIGN_IN_AGAIN' };
+              const login = await finishAccountLogin(verification.code, username);
+              return login.ok || login.code === 'CANCELLED' ? login : { ok: false, code: 'CHANGED_SIGN_IN_AGAIN' };
+            } finally {
+              accountPending = false;
+            }
+          });
         ipcMain.handle(IPC_CHANNELS.LOGIN_WINDOW_CANCEL, async (event) => {
-          if (event.sender !== window.webContents) return;
+          if (!isLoginSender(event)) return;
           cancel();
         });
-        void loadChooser(window, 'entry', devServerUrl?.()).then(() => {
+        const passwordChange = recovery && (recovery.outcome === 'confirmed' ? 'confirmed' : 'unknown');
+        void loadChooser(window, passwordChange, devServerUrl?.()).then(() => {
           if (!closed && !window.isDestroyed()) presentLoginWindow(window);
         }).catch(() => finish(new ProductHttpError('UNAVAILABLE')));
       });
@@ -206,27 +288,70 @@ function callbackUrl(authorizeUrl: string, api: string, code: string): string | 
   } catch { return undefined; }
 }
 
+type PasswordVerification = { kind: 'code'; code: string } | { kind: 'invalid' | 'unavailable' | 'change-required' };
+
+type InitialPasswords = Readonly<{ currentPassword: string; newPassword: string }>;
+
+function readInitialPasswords(payload: unknown): InitialPasswords | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).length !== 2) return null;
+  const currentPassword: unknown = Reflect.get(payload, 'currentPassword');
+  const newPassword: unknown = Reflect.get(payload, 'newPassword');
+  if (typeof currentPassword !== 'string' || currentPassword.length < 1 || currentPassword.length > 256
+    || typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 256
+    || currentPassword === newPassword) return null;
+  return { currentPassword, newPassword };
+}
+
+function identityError(value: unknown): unknown {
+  return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1
+    ? Reflect.get(value, 'error') : undefined;
+}
+
 async function verifySyntheticPassword(
   origin: string,
   username: string,
   password: string,
   transport: typeof fetch,
   signal: AbortSignal,
-): Promise<string | 'invalid' | 'unavailable'> {
+): Promise<PasswordVerification> {
   try {
     const response = await transport(new URL('/password', origin), {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(LOGIN_IDENTITY_TIMEOUT_MS)]),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ username, password }),
     });
-    if (response.status === 401 || response.status === 400) return 'invalid';
-    if (!response.ok) return 'unavailable';
+    if (response.status === 401 || response.status === 400) return { kind: 'invalid' };
+    if (response.status === 409 && identityError(await response.json()) === 'password_change_required') {
+      return { kind: 'change-required' };
+    }
+    if (!response.ok) return { kind: 'unavailable' };
     const value: unknown = await response.json();
-    if (!value || typeof value !== 'object' || typeof Reflect.get(value, 'code') !== 'string') return 'unavailable';
-    return Reflect.get(value, 'code') as string;
+    const code: unknown = value && typeof value === 'object' ? Reflect.get(value, 'code') : undefined;
+    return typeof code === 'string' ? { kind: 'code', code } : { kind: 'unavailable' };
   } catch {
-    return 'unavailable';
+    return { kind: 'unavailable' };
   }
+}
+
+async function changeInitialPassword(
+  origin: string, username: string, passwords: InitialPasswords, transport: typeof fetch,
+): Promise<InitialPasswordChangeResult> {
+  try {
+    const response = await transport(new URL('/password/first-change', origin), {
+      // Closing the chooser cannot retract an accepted write. Wait for its
+      // bounded response in Main so the next chooser can report the outcome.
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(LOGIN_IDENTITY_TIMEOUT_MS),
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, ...passwords }),
+    });
+    if (response.status === 204) return { ok: true };
+    const error = identityError(await response.json());
+    if (response.status === 401 && error === 'invalid') return { ok: false, code: 'INVALID' };
+    if (response.status === 400 && error === 'invalid_new_password') return { ok: false, code: 'INVALID_NEW' };
+    if ((response.status === 503 && error === 'not_written') || (response.status === 429 && error === 'busy')) {
+      return { ok: false, code: 'NOT_WRITTEN' };
+    }
+  } catch { /* Transport or decoding cannot confirm whether the write completed. */ }
+  return { ok: false, code: 'CHANGE_UNCERTAIN' };
 }
 
 /** Query is an always-on-top regular macOS window. The login window uses modal-panel level to stay above it. */
@@ -251,20 +376,14 @@ function restorePreviousFocus(previous: BrowserWindow | null, login: BrowserWind
   }
 }
 
-async function loadChooser(window: BrowserWindow, loginState: 'entry' | 'failed' | 'cancelled', devServerUrl?: string) {
+async function loadChooser(window: BrowserWindow, passwordChange: FirstPasswordRecovery | null, devServerUrl?: string) {
+  const query: Record<string, string> = { role: 'login', platform: process.platform };
+  if (passwordChange) query.passwordChange = passwordChange;
   if (devServerUrl) {
     const target = new URL(devServerUrl);
-    target.searchParams.set('role', 'login');
-    target.searchParams.set('platform', process.platform);
-    if (loginState !== 'entry') target.searchParams.set('loginState', loginState);
+    for (const [key, value] of Object.entries(query)) target.searchParams.set(key, value);
     await window.loadURL(target.href);
     return;
   }
-  await loadRenderer(window, 'login');
-  if (loginState !== 'entry' && !window.isDestroyed()) {
-    const current = window.webContents.getURL();
-    const next = new URL(current);
-    next.searchParams.set('loginState', loginState);
-    await window.loadURL(next.href);
-  }
+  await window.loadFile(join(__dirname, '../renderer/index.html'), { query });
 }

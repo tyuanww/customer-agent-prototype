@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { createSeatPasswordFile, seatBindingIdFor, seatPasswordFilePath, SeatPasswordWriteUncertain, type SeatCredentialStatus, type SeatPasswordFile } from './seat-password-file.js';
+import { createSeatPasswordFile, isValidNewSeatPassword, seatBindingIdFor, seatPasswordFilePath, SeatPasswordWriteUncertain, type SeatCredentialStatus, type SeatPasswordFile } from './seat-password-file.js';
+import { createSeatSelfPassword, type SeatSelfPassword } from './seat-self-password.js';
 import type { IntakePool, IntakeTransaction } from './transaction.js';
 
 /**
@@ -82,9 +83,7 @@ function seatIdentity(value: unknown): { username: string; bindingId: string } {
 }
 
 function passwordOf(value: unknown): string {
-  if (typeof value !== 'string' || value.length < 8 || value.length > 256) {
-    throw new SeatRefusal('SEAT_PASSWORD_INVALID');
-  }
+  if (!isValidNewSeatPassword(value)) throw new SeatRefusal('SEAT_PASSWORD_INVALID');
   return value;
 }
 
@@ -93,6 +92,7 @@ function resetReceiptFor(actorId: string, operationId: string): string {
 }
 
 export type SeatService = Readonly<{
+  selfPassword?: SeatSelfPassword;
   capabilities: (actorId: string) => Promise<{ readonly canManage: boolean }>;
   list: (actorId: string) => Promise<readonly SeatView[]>;
   listStatuses: (actorId: string) => Promise<readonly SeatStatusView[]>;
@@ -182,7 +182,7 @@ export function createSeatService(
       // log in, which the list shows and a reset repairs; the reverse order would leave a working
       // password for a binding that was rolled back.
       try {
-        await passwordFile.upsert(username, bindingId, password);
+        await passwordFile.upsert(username, bindingId, password, { requireInitialChangeIfMissing: true });
       } catch (error) {
         throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN', { cause: error });
       }
@@ -200,7 +200,7 @@ export function createSeatService(
       if (!(await list()).some((seat) => seat.username === username)) throw new SeatRefusal('SEAT_NOT_FOUND');
       try {
         const receipt = operationId === undefined ? undefined : resetReceiptFor(actorId, operationId);
-        await passwordFile.upsert(username, bindingId, password, receipt);
+        await passwordFile.upsert(username, bindingId, password, { resetReceipt: receipt, requireInitialChangeIfMissing: true });
       } catch (error) {
         if (operationId === undefined) throw new SeatRefusal('SEAT_PASSWORD_NOT_WRITTEN', { cause: error });
         throw new SeatRefusal(error instanceof SeatPasswordWriteUncertain
@@ -242,5 +242,7 @@ export function createSeatServiceFromEnv(
   stackRoot: string,
   env: Readonly<Record<string, string | undefined>>,
 ): SeatService {
-  return createSeatService(pool, createSeatPasswordFile(seatPasswordFilePath(stackRoot)), seatHome(env));
+  const home = seatHome(env);
+  const passwords = createSeatPasswordFile(seatPasswordFilePath(stackRoot));
+  return Object.freeze({ ...createSeatService(pool, passwords, home), selfPassword: createSeatSelfPassword(pool, passwords, home) });
 }

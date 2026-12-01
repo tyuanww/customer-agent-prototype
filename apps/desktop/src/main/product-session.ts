@@ -24,7 +24,9 @@ import { readOperatorDisplayName } from './operator-display-names';
 
 type StoredSession = { access_token: string; expires_at: string };
 export type SessionStore = { read(): unknown; write(value: StoredSession): void; clear(): void };
-export type LoginWindow = { open(url: string, operation: AbortController): Promise<void> };
+export type LoginWindow = {
+  open(url: string, operation: AbortController, renewAuthorization?: () => Promise<string>): Promise<void | (() => void)>;
+};
 function validSession(v: unknown): v is StoredSession {
   return exactKeys(v, ['access_token', 'expires_at']) && typeof v.access_token === 'string'
     && /^[A-Za-z0-9_-]{43}$/.test(v.access_token) && typeof v.expires_at === 'string' && Number.isFinite(Date.parse(v.expires_at));
@@ -218,21 +220,33 @@ export class ProductSession {
     const deadline = setTimeout(() => operation.abort(), 120_000);
     let exchangedToken: string | undefined;
     try {
-      const verifier = randomBytes(32).toString('base64url');
-      const challenge = createHash('sha256').update(verifier).digest('base64url');
-      const { value: created } = await this.http.request('/v1/auth/login-requests', { body: { client_challenge: challenge, challenge_method: 'S256' }, signal: operation.signal, timeoutMs: 20_000 });
-      if (!exactKeys(created, ['login_id', 'authorize_url', 'expires_at']) || typeof created.login_id !== 'string'
-        || !/^login_[A-Za-z0-9_-]{43}$/.test(created.login_id) || typeof created.authorize_url !== 'string') throw new ProductHttpError('VALIDATION');
-      await this.window.open(created.authorize_url, operation);
+      const createAuthorization = async () => {
+        const verifier = randomBytes(32).toString('base64url');
+        const challenge = createHash('sha256').update(verifier).digest('base64url');
+        const { value: created } = await this.http.request('/v1/auth/login-requests', {
+          body: { client_challenge: challenge, challenge_method: 'S256' }, signal: operation.signal, timeoutMs: 20_000,
+        });
+        if (!exactKeys(created, ['login_id', 'authorize_url', 'expires_at']) || typeof created.login_id !== 'string'
+          || !/^login_[A-Za-z0-9_-]{43}$/.test(created.login_id) || typeof created.authorize_url !== 'string') throw new ProductHttpError('VALIDATION');
+        return { loginId: created.login_id, authorizeUrl: created.authorize_url, verifier };
+      };
+      let authorization = await createAuthorization();
+      const markAuthenticated = await this.window.open(authorization.authorizeUrl, operation, async () => {
+        authorization = await createAuthorization();
+        return authorization.authorizeUrl;
+      });
+      const { loginId, verifier } = authorization;
       for (;;) {
-        const result = await this.http.request(`/v1/auth/login-requests/${created.login_id}/exchange`, { body: { client_verifier: verifier }, signal: operation.signal, timeoutMs: 20_000 });
+        const result = await this.http.request(`/v1/auth/login-requests/${loginId}/exchange`, { body: { client_verifier: verifier }, signal: operation.signal, timeoutMs: 20_000 });
         if (result.status === 202) { await delay(2_000, undefined, { signal: operation.signal }); continue; }
         const v = result.value;
         if (!exactKeys(v, ['access_token', 'token_type', 'expires_at']) || v.token_type !== 'Bearer') throw new ProductHttpError('VALIDATION');
         const token = { access_token: v.access_token, expires_at: v.expires_at };
         if (!validSession(token)) throw new ProductHttpError('VALIDATION');
         exchangedToken = token.access_token;
-        return await this.install(token, await this.identify(token, operation.signal), epoch, operation.signal);
+        const installed = await this.install(token, await this.identify(token, operation.signal), epoch, operation.signal);
+        markAuthenticated?.();
+        return installed;
       }
     } catch (error) {
       if (epoch !== this.epoch || this.operation !== operation) return productFailure('STALE', epoch);

@@ -27,9 +27,14 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 // Private auth provenance never becomes a property of /auth/me or a loggable DTO.
 // A cloned/client-provided actor has no session provenance. Consumers must still
 // lock and recheck the live DB session within their own transaction.
-const sessionReferences = new WeakMap<AuthenticatedUser, string>();
+type ProductSessionReference = Readonly<{ tokenHash: string; subjectHash: string }>;
+const sessionReferences = new WeakMap<AuthenticatedUser, ProductSessionReference>();
+
+export function authenticatedProductSubject(actor: AuthenticatedUser): string | null {
+  return sessionReferences.get(actor)?.subjectHash ?? null;
+}
 export function authenticatedProductSession(actor: AuthenticatedUser): string | null {
-  return sessionReferences.get(actor) ?? null;
+  return sessionReferences.get(actor)?.tokenHash ?? null;
 }
 
 function identityFailure(error: unknown): IdentityFailure {
@@ -237,7 +242,7 @@ export async function createProductAuthService(
         // auth_mode is the deployment identity source, not permission to
         // accept mock headers. Product-session routing is a separate boundary.
         const user = parseContractSchema('CurrentUserResponse', { user_id: actor.user_id, role: actor.role, auth_mode: authMode });
-        sessionReferences.set(user, digest(token));
+        sessionReferences.set(user, { tokenHash: digest(token), subjectHash: actor.subject_hash });
         bindSessionSubject(token, actor.subject_hash);
         return user;
       } catch (error) {

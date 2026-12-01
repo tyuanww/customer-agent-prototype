@@ -7,6 +7,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { seedReferenceData } from './bootstrap.ts';
 import { createIdentityProvider } from './identity-provider.ts';
+import { createSeatPasswordFile } from '../../apps/api/src/content-intake/seat-password-file.ts';
 import { createPasswordIdentityServer } from './password-identity-server.ts';
 import { buildAccount, identityProcessEnvironment, isAdmittedHost, loadPasswordAccounts } from './identity-admission.ts';
 import { SYNTHETIC_CONTENT_CSV, SYNTHETIC_SCRIPT_IDS, SYNTHETIC_SOURCES, scriptScope } from './content.ts';
@@ -525,6 +526,17 @@ async function freeLoopbackPort(): Promise<number> {
   });
 }
 
+async function issuedPasswordCode(response: Response): Promise<string> {
+  assert.equal(response.status, 200);
+  const issued: unknown = await response.json();
+  assert.ok(issued && typeof issued === 'object');
+  const code: unknown = Reflect.get(issued, 'code');
+  assert.equal(typeof code, 'string');
+  assert.match(code, /^[0-9a-f]{64}$/);
+  assert.deepEqual(issued, { code });
+  return code;
+}
+
 describe('synthetic identity password', () => {
   it('grants a seeded binding and rejects unknown credentials without enumerating', async () => {
     const port = await freeLoopbackPort();
@@ -547,15 +559,27 @@ describe('synthetic identity password', () => {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ username: 'synthetic_agent', password }),
         });
-        assert.equal(ok.status, 200);
-        assert.deepEqual(await ok.json(), { code: 'synthetic_agent' });
+        const agentCode = await issuedPasswordCode(ok);
         const ownerResponse = await fetch(`${origin}/password`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ username: 'synthetic_owner', password }),
         });
-        assert.equal(ownerResponse.status, 200);
-        assert.deepEqual(await ownerResponse.json(), { code: 'synthetic_owner' });
+        const ownerCode = await issuedPasswordCode(ownerResponse);
+        const exchange = (code: string) => fetch(`${origin}/exchange`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }),
+        });
+        assert.deepEqual(await (await exchange(agentCode)).json(), { provider: 'synthetic', binding_id: 'synthetic_agent' });
+        assert.deepEqual(await (await exchange(ownerCode)).json(), { provider: 'synthetic', binding_id: 'synthetic_owner' });
+        const authorize = new URL('/authorize', origin);
+        authorize.searchParams.set('state', 'synthetic-state');
+        authorize.searchParams.set('redirect_uri', `${origin}/v1/auth/callback`);
+        const browser = await fetch(authorize, { redirect: 'manual' });
+        assert.equal(browser.status, 302);
+        const target = new URL(browser.headers.get('location') ?? '');
+        assert.equal(target.searchParams.get('state'), 'synthetic-state');
+        assert.equal(target.searchParams.get('code'), 'synthetic_agent');
+        assert.deepEqual(await (await exchange('synthetic_agent')).json(), { provider: 'synthetic', binding_id: 'synthetic_agent' });
         const bad = await fetch(`${origin}/password`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -674,26 +698,24 @@ describe('synthetic identity password', () => {
     });
     try {
       const seated = await post('alice');
-      assert.equal(seated.status, 200);
-      assert.deepEqual(await seated.json(), { code: 'synthetic_seat_alice' });
+      const code = await issuedPasswordCode(seated);
       const exchanged = await fetch(`${origin}/exchange`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: 'synthetic_seat_alice' }),
+        body: JSON.stringify({ code }),
       });
       assert.equal(exchanged.status, 200);
       assert.deepEqual(await exchanged.json(), { provider: 'synthetic', binding_id: 'synthetic_seat_alice' });
-      const seeded = await post('synthetic_agent');
-      assert.equal(seeded.status, 200);
-      assert.deepEqual(await seeded.json(), { code: 'synthetic_agent' });
+      await issuedPasswordCode(await post('synthetic_agent'));
       // A file row whose binding is not the seat id derived from the username.
       assert.equal((await post('bob')).status, 401);
+      const codeBeforeDisable = await issuedPasswordCode(await post('alice'));
       enabled.delete('synthetic_seat_alice');
       assert.equal((await post('alice')).status, 401);
       const afterDisable = await fetch(`${origin}/exchange`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: 'synthetic_seat_alice' }),
+        body: JSON.stringify({ code: codeBeforeDisable }),
       });
       assert.equal(afterDisable.status, 401);
     } finally {
@@ -800,6 +822,105 @@ describe('password identity server reload', () => {
   });
 });
 
+for (const [name, createIdentity] of [
+  ['default synthetic identity', createIdentityProvider],
+  ['dedicated password identity', createPasswordIdentityServer],
+] as const) {
+  describe(name, () => {
+    it('holds codes until first change and binds them to the active credential revision', async () => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'password-initial-change-'));
+      const accountsFile = path.join(dir, 'password-accounts.json');
+      const oldPassword = 'old';
+      const temporary = ' synthetic-temporary ';
+      const reset = ' synthetic-temporary-reset ';
+      const replacement = ' synthetic-replacement ';
+      writeFileSync(accountsFile, JSON.stringify([
+        buildAccount('legacy', 'synthetic_seat_legacy', oldPassword),
+        buildAccount('seeded-alias', 'synthetic_owner', temporary),
+      ]));
+      const file = createSeatPasswordFile(accountsFile);
+      const enrolled = { requireInitialChangeIfMissing: true } as const;
+      const enabled = new Set(['synthetic_seat_legacy', 'synthetic_seat_alice', 'synthetic_seat_limited']);
+      const bindingAllowed = async (binding: string) => enabled.has(binding);
+      const server = createIdentity({ port: await freeLoopbackPort(), accountsFile, bindingAllowed });
+      try {
+        const origin = await server.listen();
+        const post = (route: string, body: object) => fetch(`${origin}${route}`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        });
+        const login = (username: string, password: string) => post('/password', { username, password });
+        const firstChange = (username: string, currentPassword: string, newPassword: string) =>
+          post('/password/first-change', { username, currentPassword, newPassword });
+        const invalid = (response: Response) => assert.equal(response.status, 401);
+        const exchange = async (reply: Response, binding: string) => {
+          const code = await issuedPasswordCode(reply);
+          const session = await post('/exchange', { code });
+          assert.equal(session.status, 200);
+          assert.deepEqual(await session.json(), { provider: 'synthetic', binding_id: binding });
+          invalid(await post('/exchange', { code }));
+        };
+        invalid(await login('legacy', ''));
+        await exchange(await login('legacy', oldPassword), 'synthetic_seat_legacy');
+        invalid(await firstChange('legacy', oldPassword, replacement));
+        invalid(await login('unconfigured', temporary));
+        invalid(await login('seeded-alias', temporary));
+        await file.upsert('alice', 'synthetic_seat_alice', temporary, enrolled);
+        await file.upsert('alice', 'synthetic_seat_alice', reset, enrolled);
+        invalid(await login('alice', temporary));
+        const firstLogin = await login('alice', reset);
+        assert.equal(firstLogin.status, 409);
+        assert.deepEqual(await firstLogin.json(), { error: 'password_change_required' });
+        await file.upsert('synthetic_agent', 'synthetic_seat_synthetic_agent', temporary, enrolled);
+        enabled.add('synthetic_seat_synthetic_agent');
+        assert.equal((await login('synthetic_agent', temporary)).status, 409);
+        assert.equal((await firstChange('synthetic_agent', temporary, replacement)).status, 204);
+        await exchange(await login('synthetic_agent', replacement), 'synthetic_seat_synthetic_agent');
+        enabled.delete('synthetic_seat_alice');
+        invalid(await login('alice', reset));
+        const beforeDeniedChange = readFileSync(accountsFile, 'utf8');
+        invalid(await firstChange('alice', reset, replacement));
+        assert.equal(readFileSync(accountsFile, 'utf8'), beforeDeniedChange);
+        enabled.add('synthetic_seat_alice');
+        invalid(await firstChange('alice', temporary, replacement));
+        const invalidNew = await firstChange('alice', reset, 'invalid-new\npassword');
+        assert.equal(invalidNew.status, 400);
+        assert.deepEqual(await invalidNew.json(), { error: 'invalid_new_password' });
+        const changed = await firstChange('alice', reset, replacement);
+        assert.equal(changed.status, 204);
+        assert.equal(await changed.text(), '');
+        invalid(await login('alice', reset));
+        await exchange(await login('alice', replacement), 'synthetic_seat_alice');
+        const oldRevisionCode = await issuedPasswordCode(await login('alice', replacement));
+        // A reset to the same plaintext still creates a new credential revision.
+        await file.upsert('alice', 'synthetic_seat_alice', replacement, enrolled);
+        invalid(await post('/exchange', { code: oldRevisionCode }));
+        await exchange(await login('alice', replacement), 'synthetic_seat_alice');
+        const codeBeforeSelfChange = await issuedPasswordCode(await login('alice', replacement));
+        const selfReplacement = 'synthetic-updated-password';
+        assert.equal(await file.change({
+          kind: 'signed-in', username: 'alice', currentPassword: replacement,
+          newPassword: selfReplacement, receipt: 'a'.repeat(64), authorizeReplace: replace => replace(),
+        }), 'changed');
+        invalid(await post('/exchange', { code: codeBeforeSelfChange }));
+        await exchange(await login('alice', selfReplacement), 'synthetic_seat_alice');
+        await file.upsert('alice', 'synthetic_seat_alice', reset, enrolled);
+        await exchange(await login('alice', reset), 'synthetic_seat_alice');
+        assert.equal(readFileSync(accountsFile, 'utf8').includes(reset), false);
+
+        await file.upsert('limited', 'synthetic_seat_limited', temporary, enrolled);
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          invalid(await firstChange('limited', 'wrong-password', replacement));
+        }
+        invalid(await firstChange('limited', temporary, replacement));
+        invalid(await login('limited', temporary));
+      } finally {
+        await server.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+}
+
 describe('identity admission', () => {
   it('admits loopback Host headers and rejects a public one', () => {
     for (const host of ['127.0.0.1', '127.0.0.1:43101', 'localhost:43101', '[::1]:43101']) {
@@ -879,7 +1000,7 @@ describe('identity admission', () => {
       assert.equal((await post(legacyOrigin, 'a')).status, 200);
       const issued = await post(`http://127.0.0.1:${String(productPort)}`, 'master');
       assert.equal(issued.status, 200);
-      const code = (await issued.json() as { code: string }).code;
+      const code = await issuedPasswordCode(issued);
       const exchanged = await fetch(`http://127.0.0.1:${String(productPort)}/exchange`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

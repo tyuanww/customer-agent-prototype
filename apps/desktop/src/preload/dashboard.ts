@@ -1,5 +1,6 @@
 import type { IntakeCatalogApi, IntakeCatalogCommand } from '../shared/content-intake-catalog';
 import type { IntakePermissionApi, IntakePermissionCommand } from '../shared/content-intake-permissions';
+import type { SeatSelfPasswordApi, SeatSelfPasswordIntent } from '../shared/seat-self-password';
 import type { SeatAccountApi, SeatAccountIntent } from '../shared/seat-account-intent';
 import type { IntakeManagementApi, IntakeManagementCommand } from '../shared/content-intake-management';
 import { contextBridge, ipcRenderer } from 'electron';
@@ -192,7 +193,12 @@ function isContentSession(value: unknown): boolean {
   if (isContentFailure(value)) return true;
   if (!value || typeof value !== 'object') return false;
   const record = value as Record<string, unknown>;
-  if (record.ok !== true || !exactKeys(record, ['ok', 'enabled', 'signedIn', 'role', 'displayName', 'job'])) return false;
+  const fields = ['ok', 'enabled', 'signedIn', 'role', 'displayName', 'job'];
+  if ('sessionEpoch' in record) {
+    if (!isSessionEpoch(record.sessionEpoch)) return false;
+    fields.push('sessionEpoch');
+  }
+  if (record.ok !== true || !exactKeys(record, fields)) return false;
   if (typeof record.enabled !== 'boolean' || typeof record.signedIn !== 'boolean' || !isContentJob(record.job)) return false;
   if (record.displayName !== null && (typeof record.displayName !== 'string'
     || record.displayName.length < 1 || record.displayName.length > 64)) return false;
@@ -482,7 +488,7 @@ contextBridge.exposeInMainWorld('dashboardContent', {
       return unavailable;
     }
   },
-  onSessionChanged(listener: () => void) {
+  onSessionChanged(listener: (sessionEpoch?: number) => void) {
     sessionChangedListeners.add(listener);
     return () => { sessionChangedListeners.delete(listener); };
   },
@@ -528,9 +534,14 @@ contextBridge.exposeInMainWorld('dashboardOps', {
   },
 });
 
-const sessionChangedListeners = new Set<() => void>();
-ipcRenderer.on(PRODUCT_SESSION_CHANGED, () => {
-  for (const listener of sessionChangedListeners) listener();
+function isSessionEpoch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+const sessionChangedListeners = new Set<(sessionEpoch?: number) => void>();
+ipcRenderer.on(PRODUCT_SESSION_CHANGED, (_event, value: unknown) => {
+  const epoch = isRecord(value) && isSessionEpoch(value.sessionEpoch) ? value.sessionEpoch : undefined;
+  for (const listener of sessionChangedListeners) listener(epoch);
 });
 
 const SOP_WORKBOOK_OPEN = 'dashboard:sop-workbook-open';
@@ -732,6 +743,10 @@ contextBridge.exposeInMainWorld('dashboardPermissions', {
     return () => { ipcRenderer.removeListener('dashboard:permissions-invalidated', handler); };
   },
 } satisfies IntakePermissionApi);
+
+contextBridge.exposeInMainWorld('dashboardSeatSelfPassword', {
+  command: (intent: SeatSelfPasswordIntent) => ipcRenderer.invoke('dashboard:seat-self-password', intent),
+} satisfies SeatSelfPasswordApi);
 
 contextBridge.exposeInMainWorld('dashboardSeats', {
   command: (intent: SeatAccountIntent) => ipcRenderer.invoke('dashboard:seats-command', intent),

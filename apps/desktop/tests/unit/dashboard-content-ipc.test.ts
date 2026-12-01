@@ -87,7 +87,7 @@ it('projects session without credentials and fail-closes unsigned dashboard send
   expect(await status(event(query))).toMatchObject({ ok: false, code: 'FORBIDDEN' });
   expect(await status(event(dashboard), { extra: true })).toMatchObject({ ok: false, code: 'VALIDATION' });
   const view = await status(event(dashboard));
-  expect(view).toEqual({ ok: true, enabled: true, signedIn: true, role: 'owner', displayName: 'synthetic', job: directorJob });
+  expect(view).toEqual({ ok: true, enabled: true, signedIn: true, sessionEpoch: 1, role: 'owner', displayName: 'synthetic', job: directorJob });
   expect(JSON.stringify(view)).not.toContain('usr_synthetic');
   expect(JSON.stringify(view)).not.toContain('access_token');
 });

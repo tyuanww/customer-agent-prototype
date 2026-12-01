@@ -67,6 +67,26 @@
 .intake-permissions-preview dd { margin: 4px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .intake-permissions-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; }
 
+.seat-batch-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(106px, 0.8fr) auto;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+}
+
+.seat-batch-row legend { margin-block-end: 4px; font-weight: 500; }
+.seat-batch-row label { display: grid; min-width: 0; gap: 4px; }
+.seat-batch-row .ant-select { width: 100%; }
+.seat-batch-results { padding-inline-start: 20px; overflow-wrap: anywhere; }
+.seat-batch-results li + li { margin-block-start: 8px; }
+.seat-batch-results p { margin: 4px 0 0; }
+
 @media (max-width: 600px) {
   .intake-permissions-form .two { grid-template-columns: 1fr; }
+  .seat-batch-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .seat-batch-row > button { justify-self: start; }
 }

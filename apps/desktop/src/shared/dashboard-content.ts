@@ -100,6 +100,8 @@ export type DashboardContentSessionView = Readonly<{
   ok: true;
   enabled: boolean;
   signedIn: boolean;
+  /** Changes when the current product session is replaced, and stays stable across job updates. */
+  sessionEpoch?: number;
   role: DashboardContentRole | null;
   displayName: string | null;
   job: SessionJobView | null;
@@ -169,7 +171,7 @@ export type DashboardContentApi = {
   publishDraft(request: DashboardContentPublishRequest): Promise<DashboardContentPublishResult>;
   rollbackPrevious(): Promise<DashboardContentRollbackResult>;
   cancelInFlight(): Promise<DashboardContentFailure | { ok: true }>;
-  onSessionChanged?(listener: () => void): () => void;
+  onSessionChanged?(listener: (sessionEpoch?: number) => void): () => void;
 };
 
 export type ContentPublishGateInput = Readonly<{
@@ -261,7 +263,12 @@ export function isDashboardContentSessionResult(value: unknown): value is Dashbo
   if (isDashboardContentFailure(value)) return true;
   if (!value || typeof value !== 'object') return false;
   const record = value as Record<string, unknown>;
-  if (record.ok !== true || !exactKeys(record, ['ok', 'enabled', 'signedIn', 'role', 'displayName', 'job'])) return false;
+  const fields = ['ok', 'enabled', 'signedIn', 'role', 'displayName', 'job'];
+  if ('sessionEpoch' in record) {
+    if (typeof record.sessionEpoch !== 'number' || !Number.isSafeInteger(record.sessionEpoch) || record.sessionEpoch < 0) return false;
+    fields.push('sessionEpoch');
+  }
+  if (record.ok !== true || !exactKeys(record, fields)) return false;
   if (typeof record.enabled !== 'boolean' || typeof record.signedIn !== 'boolean') return false;
   if (!isContentJob(record.job)) return false;
   if (record.displayName !== null && (typeof record.displayName !== 'string'
