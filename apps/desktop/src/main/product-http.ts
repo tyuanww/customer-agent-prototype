@@ -39,7 +39,8 @@ export function productOrigin(value: string): string {
   return url.origin;
 }
 export const SEAT_RESET_OPERATION_HEADER = 'x-seat-reset-operation';
-const EXTRA_HEADERS = ['x-client-id', 'x-snapshot-lease', 'if-none-match', 'x-intake-contract-set', 'x-sop-continuation', 'idempotency-key', SOURCE_CONFIRMATION_HEADER, SEAT_RESET_OPERATION_HEADER] as const;
+export const SEAT_SELF_PASSWORD_OPERATION_HEADER = 'x-seat-self-password-operation';
+const EXTRA_HEADERS = ['x-client-id', 'x-snapshot-lease', 'if-none-match', 'x-intake-contract-set', 'x-sop-continuation', 'idempotency-key', SOURCE_CONFIRMATION_HEADER, SEAT_RESET_OPERATION_HEADER, SEAT_SELF_PASSWORD_OPERATION_HEADER] as const;
 export type ProductRequestHeaders = Partial<Record<(typeof EXTRA_HEADERS)[number], string>>;
 export type ProductHttpResult = {
   status: number; value: unknown;

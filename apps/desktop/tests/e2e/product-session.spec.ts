@@ -169,6 +169,7 @@ test('product session account login exchanges a synthetic password for the same 
     await expect.poll(() => app!.windows().some((window) => window.url().includes('role=login'))).toBe(true);
     const login = app.windows().find((window) => window.url().includes('role=login'))!;
     await login.getByText('账号', { exact: true }).click();
+    await expect(login.getByText('忘记密码？请联系管理员，提供登录名。管理员核验身份后会重置密码。')).toBeVisible();
     await login.getByRole('textbox', { name: '登录名' }).fill('synthetic_agent');
     await login.locator('input[name="password"]').fill('synthetic-password');
     await login.getByRole('button', { name: '登录' }).click();

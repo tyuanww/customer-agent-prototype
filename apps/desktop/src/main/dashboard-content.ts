@@ -230,6 +230,7 @@ export function dashboardContentSession(
     ok: true,
     enabled: view.enabled,
     signedIn: view.signedIn,
+    sessionEpoch: view.sessionEpoch,
     role: view.signedIn ? view.role : null,
     displayName: view.signedIn ? view.displayName : null,
     job: view.signedIn ? view.job ?? null : null,

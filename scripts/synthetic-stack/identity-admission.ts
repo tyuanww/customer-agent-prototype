@@ -18,8 +18,8 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { parsePasswordAccount, seatBindingIdFor, type PasswordAccount } from '../../apps/api/src/content-intake/seat-password-file.ts';
-export { seatBindingIdFor, type PasswordAccount };
+import { passwordAccountsForLogin, type PasswordAccount } from '../../apps/api/src/content-intake/seat-password-file.ts';
+export { isSeatBindingId, seatBindingIdFor, type PasswordAccount } from '../../apps/api/src/content-intake/seat-password-file.ts';
 
 /** Loopback hostnames a request may legitimately carry. */
 const LOOPBACK_HOSTNAMES = Object.freeze(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -106,14 +106,7 @@ export function loadPasswordAccounts(file: string): Map<string, PasswordAccount>
   } catch (error) {
     throw new Error(`identity accounts file is not valid JSON: ${file} (${String(error)})`);
   }
-  if (!Array.isArray(raw)) {
-    throw new Error(`identity accounts file must be a JSON array: ${file}`);
-  }
-  const accounts = new Map<string, PasswordAccount>();
-  for (const entry of raw) {
-    const row = parsePasswordAccount(entry);
-    if (row) accounts.set(row.username, Object.freeze(row));
-  }
+  const accounts = passwordAccountsForLogin(raw);
   if (accounts.size === 0) {
     throw new Error(`identity accounts file contains no usable account: ${file}`);
   }
@@ -142,11 +135,6 @@ export function passwordMatches(account: PasswordAccount, password: string): boo
 /** Database decision for a non-built-in password binding. A throw is treated as no. */
 export type PasswordBindingAllowed = (bindingId: string) => Promise<boolean>;
 export type SeatBindingEnabled = PasswordBindingAllowed;
-
-export function isSeatBindingId(bindingId: string): boolean {
-  if (!bindingId.startsWith('synthetic_seat_')) return false;
-  return seatBindingIdFor(bindingId.slice('synthetic_seat_'.length)) === bindingId;
-}
 
 /** Builds one account row for a given password. Used by the setup command and tests. */
 export function buildAccount(username: string, bindingId: string, password: string): PasswordAccount {

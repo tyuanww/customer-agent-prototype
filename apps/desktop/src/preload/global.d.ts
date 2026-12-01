@@ -1,6 +1,7 @@
 import type { IntakeCatalogApi } from '../shared/content-intake-catalog';
 import type { IntakePermissionApi } from '../shared/content-intake-permissions';
 import type { PageUseApi } from '../shared/page-use';
+import type { SeatSelfPasswordApi } from '../shared/seat-self-password';
 import type { SeatAccountApi } from '../shared/seat-account-intent';
 import type { IntakeManagementApi } from '../shared/content-intake-management';
 import type { CustomerAgentApi } from '../shared/contracts';
@@ -20,6 +21,7 @@ declare global {
     dashboardIntakeCatalog?: IntakeCatalogApi;
     dashboardPageUse?: PageUseApi;
     dashboardPermissions?: IntakePermissionApi;
+    dashboardSeatSelfPassword?: SeatSelfPasswordApi;
     dashboardSeats?: SeatAccountApi;
     dashboardIntake?: IntakeManagementApi;
     customerAgent?: CustomerAgentApi;

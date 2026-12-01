@@ -9,6 +9,7 @@ import type { ProductAuthService } from '../auth-service.js';
 import { CONTENT_UPLOAD_MAX_BYTES, type ContentObjectStore } from '../content-object-store.js';
 import { createContentIntakeService } from './service.js';
 import { contentIntakeGrantRoutes } from './grants-http.js';
+import { seatSelfPasswordRoutes } from './seat-self-password-http.js';
 import { contentIntakeSeatRoutes } from './seats-http.js';
 import { createSeatServiceFromEnv, seatHome, type SeatService } from './seats.js';
 import type { IntakePool } from './transaction.js';
@@ -113,6 +114,9 @@ const managementRoutes: FastifyPluginAsync<Pick<ManagementDependencies, 'auth' |
     ?? (seatStackRoot && path.isAbsolute(seatStackRoot) && seatHomeConfigured()
       ? createSeatServiceFromEnv(pool, seatStackRoot, process.env) : null);
   if (seats) await app.register(contentIntakeSeatRoutes, { auth, seats, ...(report ? { report } : {}) });
+  if (seats?.selfPassword) await app.register(seatSelfPasswordRoutes, {
+    auth, service: seats.selfPassword, ...(report ? { report } : {}),
+  });
   app.get('/v1/intake/sources/:sourceId/management-context', { exposeHeadRoute: false }, async (request, reply) => {
     if (!noQuery(request)) {
       return intakeFailure(reply, 'VALIDATION', 'FILE_INVALID');

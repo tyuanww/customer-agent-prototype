@@ -10,6 +10,7 @@ import { WORKBENCH_EMPTY } from '@shared/workbench-empty';
 import type { SeatAccountIntent, SeatAccountReply, SeatAccountStatusRecord, SeatCredentialStatus } from '@shared/seat-account-intent';
 import { formatIntakeTime, formatSeatClock, timeoutUntil } from './intake-time';
 import { IntakeAntdTheme } from './intake-antd';
+import { SeatBatchCreate } from './SeatBatchCreate';
 import { SeatDateTime } from './seat-date-time';
 import { useAsyncResource } from './use-async-resource';
 import { WorkbenchEmpty, WorkbenchFailed, WorkbenchLoading, WorkbenchNoAccess, WorkbenchUncertain } from './WorkbenchState';
@@ -32,7 +33,12 @@ const PASSWORD_STATUS: Record<SeatCredentialStatus, string> = {
   unavailable: '暂无法确认',
 };
 
-function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boolean; createOpen: boolean; setCreateOpen: (open: boolean) => void }) {
+function SeatAccounts({ disabled, createOpen, setCreateOpen, batch }: {
+  disabled: boolean;
+  createOpen: boolean;
+  setCreateOpen: (open: boolean) => void;
+  batch: { open: boolean; close: () => void } | null;
+}) {
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -141,6 +147,12 @@ function SeatAccounts({ disabled, createOpen, setCreateOpen }: { disabled: boole
         </div> : null },
       ]}
     />}
+    {batch && <SeatBatchCreate open={batch.open} onClose={batch.close} onSettled={refreshSeats} onReset={login => {
+      batch.close();
+      setProblem('');
+      setResetting(login);
+      setNextPassword('');
+    }} />}
     <Modal open={createOpen || resetting !== ''} title={resetting ? '重置密码' : '新建账号'} width={440}
       footer={null} destroyOnHidden transitionName="" maskTransitionName="" onCancel={closeAll}>
       {problem && <p role="alert">{problem}</p>}
@@ -226,6 +238,8 @@ export function IntakePermissions({
   const [,refreshClock]=useState(0);
   const [job,setJob]=useState<'grants'|'seats'>(canViewGrantSettings ? 'grants' : 'seats');
   const [grantOpen,setGrantOpen]=useState(false),[seatCreateOpen,setSeatCreateOpen]=useState(false);
+  const [seatBatchOpen, setSeatBatchOpen] = useState(false);
+  const batchAvailable = active && canManageAccounts && job === 'seats';
   const [eligibilityEnded,setEligibilityEnded]=useState(false);
   const mounted=useRef(true),generation=useRef(0),pending=useRef(false);
   const allowReadRef=useRef(active && canViewGrantSettings);
@@ -300,6 +314,9 @@ export function IntakePermissions({
     if (job === 'grants' && !canViewGrantSettings && canManageAccounts) setJob('seats');
     if (job === 'seats' && !canManageAccounts && canViewGrantSettings) setJob('grants');
   },[job, canViewGrantSettings, canManageAccounts]);
+  useEffect(() => {
+    if (!batchAvailable) setSeatBatchOpen(false);
+  }, [batchAvailable]);
   useEffect(()=>{
     if (!canViewGrantSettings) return;
     const api=window.dashboardPermissions;if(!api)return;
@@ -422,6 +439,7 @@ export function IntakePermissions({
         {canManageAccounts && job==='seats'
           ? <DeskButton type="primary" style={{marginBottom:0}} onClick={()=>setSeatCreateOpen(true)}>新建账号</DeskButton>
           : null}
+        {batchAvailable && <DeskButton onClick={() => setSeatBatchOpen(true)}>批量建号</DeskButton>}
       </span>
     </div>
     {canViewGrantSettings && job==='grants' && view && <>
@@ -495,6 +513,7 @@ export function IntakePermissions({
           </section>}
       </Modal>
     </>}
-    {canManageAccounts ? <div hidden={job!=='seats'}><SeatAccounts disabled={false} createOpen={seatCreateOpen} setCreateOpen={setSeatCreateOpen} /></div> : null}
+    {canManageAccounts ? <div hidden={job!=='seats'}><SeatAccounts disabled={false} createOpen={seatCreateOpen} setCreateOpen={setSeatCreateOpen}
+      batch={batchAvailable ? { open: seatBatchOpen, close: () => setSeatBatchOpen(false) } : null} /></div> : null}
   </section></div></IntakeAntdTheme>;
 }

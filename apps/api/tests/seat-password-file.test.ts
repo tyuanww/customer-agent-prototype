@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,10 +7,8 @@ import { createSeatPasswordFile, seatPasswordFilePath } from '../src/content-int
 import { buildAccount, loadPasswordAccounts, passwordMatches, reloadPasswordAccounts } from '../../../scripts/synthetic-stack/identity-admission.js';
 
 /**
- * The password file is read by the identity server, which owns its format. This module is a second
- * writer, and a second writer is only safe if its output is verified by the real reader. Every
- * assertion goes through `identity-admission.ts` rather than reading the JSON back directly.
- *
+ * Round-trip writes through the real reader in `identity-admission.ts`. Inspect the serialized
+ * rows where the contract also needs to hold across reader and writer versions.
  * The file always carries one baseline account, because the reader refuses a file with no usable
  * account at all: an empty file makes the identity server refuse every login.
  */
@@ -92,6 +90,7 @@ describe('seat password file', () => {
         ['aliased', 'unavailable'],
         ['malformed', 'unavailable'],
       ]));
+    expect([...loadPasswordAccounts(file).keys()]).toEqual(['configured', 'unrequested']);
   });
 
   it('cannot confirm absence when the file is missing, unreadable, corrupt or has no usable account', async () => {
@@ -105,6 +104,7 @@ describe('seat password file', () => {
     for (const fileContents of ['{', '[]', JSON.stringify([{ username: 'seat-not-yet-configured' }])]) {
       writeFileSync(file, fileContents);
       expect(await store.statuses([...expected.keys()])).toEqual(expected);
+      expect(reloadPasswordAccounts(file)).toBeNull();
     }
   });
   afterEach(() => { rmSync(root, { recursive: true, force: true }); });
@@ -132,11 +132,108 @@ describe('seat password file', () => {
     expect([...loadPasswordAccounts(file).keys()].sort()).toEqual(['alice', 'synthetic_owner']);
   });
 
+  it('uses the same valid credential for login, configuration, receipts and rotation', async () => {
+    const store = createSeatPasswordFile(file);
+    const username = 'alice';
+    const bindingId = 'synthetic_seat_alice';
+    const currentPassword = 'original synthetic password';
+    const newPassword = 'rotated synthetic password';
+    const receipt = 'a'.repeat(64);
+    const malformed = {
+      username, bindingId, salt: 'invalid', hash: 'invalid', initialPasswordRequired: false, metadata: { retained: true },
+    };
+    await store.upsert(username, bindingId, currentPassword, { resetReceipt: receipt });
+    const saved: unknown[] = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify([...saved, malformed]));
+
+    expect(passwordMatches(loadPasswordAccounts(file).get(username)!, currentPassword)).toBe(true);
+    expect(await store.statuses([username])).toEqual(new Map([[username, 'configured']]));
+    expect(await store.canChange(username)).toBe(true);
+    expect(await store.hasResetReceipt(username, receipt)).toBe(true);
+    await expect(store.change({
+      kind: 'signed-in', username, currentPassword, newPassword, receipt: 'b'.repeat(64),
+      authorizeReplace: replace => replace(),
+    })).resolves.toBe('changed');
+    expect(passwordMatches(loadPasswordAccounts(file).get(username)!, newPassword)).toBe(true);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toContainEqual(malformed);
+
+    const rotated: unknown[] = JSON.parse(readFileSync(file, 'utf8'));
+    const duplicate = buildAccount(username, bindingId, 'separate synthetic password');
+    const ambiguous = JSON.stringify([...rotated, duplicate]);
+    writeFileSync(file, ambiguous);
+    expect(loadPasswordAccounts(file).has(username)).toBe(false);
+    expect(await store.statuses([username])).toEqual(new Map([[username, 'unavailable']]));
+    expect(await store.canChange(username)).toBe(false);
+    expect(await store.hasResetReceipt(username, 'b'.repeat(64))).toBe(false);
+    await expect(store.change({
+      kind: 'signed-in', username, currentPassword: newPassword, newPassword: currentPassword, receipt,
+      authorizeReplace: () => { throw new Error('ambiguous credential reached replacement'); },
+    })).resolves.toBe('unavailable');
+    await expect(store.upsert(username, bindingId, currentPassword)).rejects.toThrow(/conflicting credentials/);
+    expect(readFileSync(file, 'utf8')).toBe(ambiguous);
+  });
+
+  it('stores temporary verifiers in the hash field and clears them on first change', async () => {
+    const store = createSeatPasswordFile(file);
+    const username = 'alice';
+    const bindingId = 'synthetic_seat_alice';
+    const currentPassword = 'temporary synthetic password';
+    const newPassword = ' 新的口令🔑 ';
+    const receipt = 'a'.repeat(64);
+    const baseline: unknown[] = JSON.parse(readFileSync(file, 'utf8'));
+    const compatibility = { ...buildAccount(username, bindingId, currentPassword), initialPasswordRequired: true, resetReceipt: receipt };
+    writeFileSync(file, JSON.stringify([...baseline, compatibility]));
+    expect(loadPasswordAccounts(file).get(username)?.initialPasswordRequired).toBe(true);
+    expect(await store.statuses([username])).toEqual(new Map([[username, 'configured']]));
+    expect(await store.canChange(username)).toBe(false);
+
+    await store.upsert('bob', 'synthetic_seat_bob', 'other temporary password', { requireInitialChangeIfMissing: true });
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as typeof compatibility[];
+    for (const name of ['alice', 'bob']) {
+      const row = stored.find(account => account.username === name);
+      expect(row?.hash).toMatch(/^initial-v1:[0-9a-f]{128}$/);
+      expect(row).not.toHaveProperty('initialPasswordRequired');
+      expect(loadPasswordAccounts(file).get(name)?.hash).toMatch(/^[0-9a-f]{128}$/);
+      expect(loadPasswordAccounts(file).get(name)?.initialPasswordRequired).toBe(true);
+    }
+    expect(await store.hasResetReceipt(username, receipt)).toBe(true);
+    await expect(store.change({ kind: 'initial', username, currentPassword, newPassword,
+      authorizeReplace: replace => replace() })).resolves.toBe('changed');
+    expect(await store.canChange(username)).toBe(true);
+    expect(await store.hasResetReceipt(username, receipt)).toBe(false);
+    const account = loadPasswordAccounts(file).get(username)!;
+    expect(account).not.toHaveProperty('initialPasswordRequired');
+    expect(passwordMatches(account, newPassword)).toBe(true);
+    expect(passwordMatches(account, newPassword.trim())).toBe(false);
+    expect(loadPasswordAccounts(file).get('bob')?.initialPasswordRequired).toBe(true);
+  });
+
+  it('validates replacement text without changing how a legacy current password is verified', async () => {
+    const store = createSeatPasswordFile(file);
+    const username = 'alice';
+    const currentPassword = 'legacy synthetic password \uD800';
+    const baseline: unknown[] = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify([...baseline, buildAccount(username, 'synthetic_seat_alice', currentPassword)]));
+    const before = readFileSync(file, 'utf8');
+    const command = { kind: 'signed-in' as const, username, currentPassword, receipt: 'a'.repeat(64) };
+    for (const newPassword of [
+      'short', '🔑'.repeat(129), 'line\nbreak', 'line\rbreak', 'malformed password \uD800', 'legacy synthetic password \uFFFD',
+    ]) {
+      await expect(store.change({ ...command, newPassword,
+        authorizeReplace: () => { throw new Error('invalid text reached replacement'); } })).resolves.toBe('invalid-new');
+    }
+    expect(readFileSync(file, 'utf8')).toBe(before);
+    const newPassword = '🔑'.repeat(128);
+    await expect(store.change({ ...command, newPassword,
+      authorizeReplace: replace => replace() })).resolves.toBe('changed');
+    expect(passwordMatches(loadPasswordAccounts(file).get(username)!, newPassword)).toBe(true);
+  });
+
   it('retains only the current receipt through other account writes and validates the usable login row', async () => {
     const store = createSeatPasswordFile(file);
     const firstReceipt = 'a'.repeat(64);
     const secondReceipt = 'b'.repeat(64);
-    await store.upsert('alice', 'synthetic_seat_alice', 'first synthetic password', firstReceipt);
+    await store.upsert('alice', 'synthetic_seat_alice', 'first synthetic password', { resetReceipt: firstReceipt });
     expect(await store.hasResetReceipt('alice', firstReceipt)).toBe(true);
     expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(false);
     await store.upsert('bob', 'synthetic_seat_bob', 'other synthetic password');
@@ -144,7 +241,7 @@ describe('seat password file', () => {
     expect(await store.hasResetReceipt('bob', firstReceipt)).toBe(false);
     expect(loadPasswordAccounts(file).get('alice')).not.toHaveProperty('resetReceipt');
 
-    await store.upsert('alice', 'synthetic_seat_alice', 'second synthetic password', secondReceipt);
+    await store.upsert('alice', 'synthetic_seat_alice', 'second synthetic password', { resetReceipt: secondReceipt });
     expect(await store.hasResetReceipt('alice', firstReceipt)).toBe(false);
     expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(true);
     expect(passwordMatches(loadPasswordAccounts(file).get('alice')!, 'second synthetic password')).toBe(true);
@@ -159,6 +256,74 @@ describe('seat password file', () => {
     expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(false);
     rmSync(file);
     expect(await store.hasResetReceipt('alice', secondReceipt)).toBe(false);
+  });
+
+  it.each(['initial', 'signed-in'] as const)('refuses a stale %s password change after a reset', async kind => {
+    const store = createSeatPasswordFile(file);
+    const currentPassword = 'original synthetic password';
+    const newPassword = 'self-service synthetic password';
+    const adminPassword = 'admin-reset synthetic password';
+    const receipt = 'c'.repeat(64);
+    const username = 'alice';
+    const bindingId = 'synthetic_seat_alice';
+    const enrollment = kind === 'initial' ? { requireInitialChangeIfMissing: true as const } : undefined;
+    await store.upsert(username, bindingId, currentPassword, enrollment);
+    const lock = `${file}.lock`;
+    holdLock(process.pid);
+    const intent = kind === 'initial' ? { kind } : { kind, receipt };
+    const change = store.change({ ...intent, username, currentPassword, newPassword,
+      authorizeReplace: () => { throw new Error('stale password proof reached replacement'); } });
+    try {
+      await expect.poll(() => readdirSync(root).some(entry => entry.startsWith('password-accounts.json.lock-owner-'))).toBe(true);
+      const rows = [...loadPasswordAccounts(file).values()];
+      const replacement = buildAccount(username, bindingId, adminPassword);
+      writeFileSync(file, JSON.stringify(rows.map(row => row.username === username ? { ...row, ...replacement } : row)));
+    } finally {
+      rmSync(lock, { recursive: true });
+    }
+    await expect(change).resolves.toBe('superseded');
+    expect(await store.hasResetReceipt('alice', receipt)).toBe(false);
+    const saved = loadPasswordAccounts(file).get(username)!;
+    expect(passwordMatches(saved, adminPassword)).toBe(true);
+    expect(Boolean(saved.initialPasswordRequired)).toBe(kind === 'initial');
+  });
+
+  it('separates refused replacement from uncertain replacement and preserves only the current receipt', async () => {
+    const store = createSeatPasswordFile(file);
+    const currentPassword = 'original synthetic password';
+    const newPassword = 'new synthetic password';
+    const receipt = 'c'.repeat(64);
+    const command = { kind: 'signed-in' as const, username: 'alice', currentPassword, newPassword, receipt };
+    await store.upsert('alice', 'synthetic_seat_alice', currentPassword);
+    await expect(store.change({ ...command, authorizeReplace: () => { throw new Error('session moved'); } }))
+      .rejects.toThrow('session moved');
+    expect(await store.hasResetReceipt('alice', receipt)).toBe(false);
+    expect(passwordMatches(loadPasswordAccounts(file).get('alice')!, currentPassword)).toBe(true);
+    await expect(store.change({ ...command, authorizeReplace: async replace => {
+      await replace();
+      throw new Error('transaction release failed');
+    } })).rejects.toThrow('replaced before write completion failed');
+    expect(await store.hasResetReceipt('alice', receipt)).toBe(true);
+    expect(passwordMatches(loadPasswordAccounts(file).get('alice')!, newPassword)).toBe(true);
+    expect(passwordMatches(loadPasswordAccounts(file).get('alice')!, currentPassword)).toBe(false);
+    await expect(store.change({ ...command, authorizeReplace: () => { throw new Error('retry attempted a write'); } }))
+      .resolves.toBe('already-written');
+    await store.upsert('alice', 'synthetic_seat_alice', 'admin reset synthetic password');
+    expect(await store.hasResetReceipt('alice', receipt)).toBe(false);
+  });
+
+  it('serializes contenders that discover the same dead owner', async () => {
+    const lock = `${file}.lock`;
+    mkdirSync(lock);
+    writeFileSync(path.join(lock, `owner-2147483647-${'a'.repeat(32)}`), '');
+    const names = ['first', 'second', 'third', 'fourth'];
+    const writers = names.map(startWriter);
+    try {
+      await Promise.all(writers.map(writer => writer.done));
+      expect([...loadPasswordAccounts(file).keys()].sort()).toEqual([...names, 'synthetic_owner'].sort());
+    } finally {
+      for (const { child } of writers) if (child.exitCode === null) child.kill('SIGKILL');
+    }
   });
 
   it('refuses to rewrite a file holding a row it cannot read', async () => {
@@ -189,8 +354,8 @@ describe('seat password file', () => {
     expect(reloadPasswordAccounts(file)?.size).toBe(2);
   });
 
-  it('rejects a password outside the length bound before writing', async () => {
-    for (const bad of ['short', 'x'.repeat(257)]) {
+  it('rejects invalid new password text before writing', async () => {
+    for (const bad of ['short', 'x'.repeat(257), 'line\nbreak', 'line\rbreak', 'malformed password \uD800']) {
       await expect(createSeatPasswordFile(file).upsert('alice', 'synthetic_seat_alice', bad))
         .rejects.toThrow(/not valid/);
     }

@@ -117,6 +117,25 @@ html[data-role='login'] #root {
   margin-bottom: 12px;
 }
 
+@media (max-height: 400px) {
+  .login-window:has(.login-form) {
+    gap: 8px;
+    padding-block: 10px;
+  }
+
+  .login-form .ant-form-item {
+    margin-bottom: 6px;
+  }
+
+  .login-form .ant-form-item .ant-form-item-label {
+    padding-bottom: 4px;
+  }
+
+  .login-form .login-actions {
+    margin-block: 0 6px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .login-window .login-segmented.ant-segmented,
   .login-window .login-segmented.ant-segmented .ant-segmented-item,

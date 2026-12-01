@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProductSession, type SessionStore } from '../../src/main/product-session';
+import { createHash } from 'node:crypto';
+import { ProductSession, type LoginWindow, type SessionStore } from '../../src/main/product-session';
 import { ProductHttp, ProductHttpError } from '../../src/main/product-http';
 import { isProductSessionResult, type JobSnapshot } from '../../src/shared/product-session';
 
@@ -30,7 +31,7 @@ function fixture(options: {
     if (path.endsWith('/logout')) return new Response(null, { status: 204 });
     return Response.json(options.identity ?? user);
   }) as unknown as typeof fetch;
-  const window = { open: vi.fn(async (_url?: string, _operation?: AbortController) => {}) };
+  const window = { open: vi.fn<LoginWindow['open']>(async () => undefined) };
   const session = new ProductSession(new ProductHttp('http://127.0.0.1:4100', transport), store, window, undefined, options.jobSnapshotFor);
   return { session, store, requests, stored, window };
 }
@@ -52,6 +53,38 @@ describe('product session lifetime', () => {
     expect(await f.session.logout()).toMatchObject({ signedIn: false });
     expect(f.requests.filter(r => r.path.endsWith('/logout'))).toHaveLength(1);
   });
+  it('exchanges the fresh PKCE authorization after the chooser renews it', async () => {
+    let authorizations = 0;
+    const latestLoginId = `login_${'b'.repeat(43)}`;
+    const f = fixture({ respond(path) {
+      if (path === '/v1/auth/login-requests') {
+        const renewed = ++authorizations > 1;
+        return Response.json({
+          login_id: renewed ? latestLoginId : `login_${'a'.repeat(43)}`,
+          authorize_url: `http://127.0.0.1:4101/authorize?state=${renewed ? 'renewed' : 'original'}`,
+          expires_at: new Date(Date.now() + 300_000).toISOString(),
+        }, { status: 201 });
+      }
+      if (path.endsWith('/exchange')) return Response.json({ ...f.stored, token_type: 'Bearer' });
+      return Response.json(user);
+    } });
+    const markAuthenticated = vi.fn();
+    f.window.open.mockImplementation(async (_url, _operation, renew) => {
+      await expect(renew?.()).resolves.toContain('state=renewed');
+      return markAuthenticated;
+    });
+    await expect(f.session.login()).resolves.toMatchObject({ ok: true, signedIn: true });
+    const [original, fresh, exchange] = f.requests;
+    expect(original?.path).toBe('/v1/auth/login-requests');
+    expect(fresh?.path).toBe('/v1/auth/login-requests');
+    expect(exchange?.path).toBe(`/v1/auth/login-requests/${latestLoginId}/exchange`);
+    const nonce = JSON.parse(String(exchange?.init.body)).client_verifier;
+    const expectedChallenge = createHash('sha256').update(nonce).digest('base64url');
+    expect(JSON.parse(String(fresh?.init.body)).client_challenge).toBe(expectedChallenge);
+    expect(JSON.parse(String(original?.init.body)).client_challenge).not.toBe(expectedChallenge);
+    expect(markAuthenticated).toHaveBeenCalledOnce();
+  });
+
   it('distinguishes natural expiry from explicit logout before credentials are cleared', async () => {
     vi.useFakeTimers(); const f = fixture(); const observed: boolean[] = [];
     f.session.onExplicitLogout(() => observed.push(f.session.view().signedIn));
