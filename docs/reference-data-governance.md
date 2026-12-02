@@ -2,37 +2,28 @@
 
 给看数的人用。表和列以 [数据库字典](database/dictionary/index.md) 为准。本文记录每个 schema 由谁写入、按列名扫到哪些个人相关列，以及一次查询怎么接到发布。
 
-## 字典规模
-
-`docs/database/dictionary/index.md` 写着 9 个 schema、116 张表。这里的「表」是基表。视图另计。
-
-计数范围是该目录里除 `index.md` 以外的 9 个 schema 文件。基表是没有 `类型：VIEW` 的关系。视图是有这行的关系。列定义只取每个关系标题下的列定义表，表头为列、类型、可空、默认、备注。约束表和索引表不计入。
-
-计数结果与 `index.md` 一致。基表 116。视图 7。列定义 1140。非基表关系都标着 `类型：VIEW`。
-
-1140 行里有 3 行备注非空。这 3 行是 `content_intake.candidate_versions.digest` 的 `STORED GENERATED`，以及 `public.candidate_impressions.client_snapshot_release_id` 和 `public.staging_scripts.script_version` 的业务注释。没有一行是敏感级别。其余 1137 行备注为空。因此下面的个人相关列只按列名匹配。
-
 ## 每个 schema 管什么
 
-下表的表数、视图数和列数来自同一次计数。
+表数、视图数和列定义见 [数据库字典](database/dictionary/index.md)。在 DBeaver 验收的话术、资料与统计入口见 [查看客服数据](how-to-query-collection-data.md)。
 
-| schema | 表 | 视图 | 列 | 管什么 | 谁写 |
-| --- | --- | --- | --- | --- | --- |
-| `analytics` | 0 | 0 | 0 | 窗口内的查询与不准反馈比率 | 没有表。`question_v1` 由 `cs_ai_definer` 执行。`app_owner_read` 和 `app_runtime` 有 EXECUTE。`app_runtime` 本来就能 SELECT `query_events`。不准反馈表仍不对 `app_runtime` 开放 |
-| `backend_identity` | 5 | 0 | 31 | 登录绑定、坐席、飞书 open id | 写入走 `SECURITY DEFINER` 函数，包括 `create_seat` 和 `establish_feishu_login`。迁移对 PUBLIC 收回表权限，另有 SELECT 和列级 UPDATE |
-| `backend_review` | 3 | 0 | 28 | 审核回执与等待 | 迁移 `0033_intake_runtime_v1_23.sql` 把 `receipts` 的 INSERT 授给 `intake_business` |
-| `content_intake` | 57 | 1 | 451 | 授权、发布、角色上限、坐席岗位 | 授权和发布事务。撤销填写 `grants.revoked_at` |
-| `customer_agent_meta` | 1 | 0 | 8 | 迁移账本 `schema_migrations` | 跑迁移的连接 |
-| `intake_organization` | 3 | 0 | 23 | 组织 open id | `bindings` 与 `observations` 的删除和更新会抛出 `ORGANIZATION_HISTORY_IMMUTABLE`。字典没有写 INSERT 授给哪个角色 |
-| `intake_runtime` | 0 | 0 | 0 | 运行函数 | 5 个函数，没有表 |
-| `ops_loop` | 4 | 0 | 38 | SOP 与不准反馈 | `record_inaccuracy_report` 插入 `inaccuracy_reports`。SOP 在 `sop_nodes` |
-| `public` | 43 | 6 | 561 | 查询事件与业主视图 | 查询插入 `query_events`。迁移 `0018_owner_read_views.sql` 把四个 `vw_owner_*` 的 SELECT 授给 `app_owner_read` |
+| schema | 管什么 | 谁写 |
+| --- | --- | --- |
+| `analytics` | 验收视图和查询反馈统计 | 读取现有业务数据 |
+| `backend_identity` | 登录绑定、坐席、飞书 open id | `create_seat`、`establish_feishu_login` 等数据库函数 |
+| `backend_review` | 审核回执与等待 | 审核业务事务 |
+| `content_intake` | 授权、资料、话术与发布 | 资料导入、授权和发布事务 |
+| `customer_agent_meta` | 迁移账本 | 迁移执行器 |
+| `intake_faq_ai` | FAQ AI 受控处理任务 | FAQ AI 任务流程 |
+| `intake_organization` | 组织关联与历史观察 | 组织身份流程 |
+| `intake_runtime` | 核对资格和读取发布内容的函数 | 由部署维护函数 |
+| `ops_loop` | SOP 与不准反馈 | SOP 及坐席反馈业务流程 |
+| `public` | 原版发布、查询事件与坐席统计 | 旧发布链路与运行时事件采集 |
 
-9 个 schema 的表数相加是 116。视图数相加是 7。列数相加是 1140。
+迁移 `0065_legacy_orphan_fk_not_valid` 保留历史记录并继续校验新写入。备份和隔离还原入口见 [备份与恢复演练](reference-backup-and-restore.md)。
 
-`content_intake.grant_history.grant_id` 的外键在字典里标了 `NOT VALID`，指向 `grants`。2026-10-24 的还原经过记在 [备份与恢复演练](reference-backup-and-restore.md)。这次没有重跑演练。
+## 116 张基表时的个人相关列盘点
 
-## 按列名匹配的个人相关列
+以下盘点来自旧版字典。新增表和列需要单独复核用途与授权。
 
 匹配规则是列名等于 `user_id`、`display_name`、`binding_id`、`open_id`、`query_text_redacted`、`query_text_hash`，或以 `_user_id`、`_display_name`、`_binding_id`、`_open_id` 结尾。`actor_user_id` 因结尾 `_user_id` 命中。`feishu_open_id` 因结尾 `_open_id` 命中。
 

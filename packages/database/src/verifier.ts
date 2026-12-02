@@ -311,7 +311,8 @@ async function verifyCatalogueState(
       ('stack_content_admin','app_content_admin',true),
       ('stack_backend_auth','app_backend_auth',false),
       ('stack_backend_review','app_backend_review',false),
-      ('stack_backend_worker','app_backend_worker',false)
+      ('stack_backend_worker','app_backend_worker',false),
+      ('owner_read','app_owner_read',true)
     )
     SELECT count(*)::int AS total,
       count(*) FILTER (WHERE NOT role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolcreatedb
@@ -323,7 +324,7 @@ async function verifyCatalogueState(
        JOIN pg_catalog.pg_roles granted_role ON granted_role.oid=membership.roleid
        LEFT JOIN required_roles member_required ON member_required.name=member_role.rolname
        LEFT JOIN required_roles granted_required ON granted_required.name=granted_role.rolname
-       WHERE (member_required.name IS NOT NULL OR granted_required.name IS NOT NULL)
+       WHERE (member_required.name IS NOT NULL OR granted_required.name IS NOT NULL OR granted_role.rolname='owner_read')
          AND NOT (member_required.name IS NULL AND COALESCE(granted_required.permits_environment_member,false)
            AND member_role.rolcanlogin AND NOT member_role.rolinherit AND NOT member_role.rolsuper
            AND NOT member_role.rolcreatedb AND NOT member_role.rolcreaterole
@@ -474,7 +475,7 @@ async function verifyCatalogueState(
       count(*)::int AS entries
     FROM acl_entries
   `);
-  const objectResult = await verifyQuery<ManifestRow>(client, `
+  const objectResult = await verifyQuery<ManifestRow & { area: string }>(client, `
     WITH user_namespaces AS (
       SELECT namespace.oid, namespace.nspname, namespace.nspowner
       FROM pg_catalog.pg_namespace namespace
@@ -793,11 +794,20 @@ async function verifyCatalogueState(
       FROM pg_catalog.pg_language language_object
       JOIN pg_catalog.pg_roles owner_role ON owner_role.oid=language_object.lanowner
       WHERE language_object.lanname NOT IN ('internal','c','sql','plpgsql')
+    ), object_areas AS (
+      SELECT entry, CASE
+        WHEN split_part(entry,'|',2) ~ '^dbeaver_sandbox([.]|$)' AND current_database()='customer_agent_intake_test'
+          THEN 'test-samples'
+        WHEN split_part(entry,'|',1) IN ('relation','column','type')
+          AND split_part(entry,'|',2) ~ '^analytics[.]_?owner_(current_release|published_wording|material_batches)([.]|$)'
+          THEN 'owner-views'
+        ELSE 'product'
+      END AS area FROM object_entries
     )
-    SELECT
-      COALESCE(string_agg(entry, E'\\n' ORDER BY entry), '') AS manifest,
+    SELECT area,
+      string_agg(entry, E'\\n' ORDER BY entry) AS manifest,
       count(*)::int AS entries
-    FROM object_entries
+    FROM object_areas GROUP BY area
   `);
   const functionSecurityResult = await verifyQuery<ManifestRow>(client, `
     WITH function_entries(entry) AS (
@@ -923,13 +933,62 @@ async function verifyCatalogueState(
   const inventory = inventoryResult.rows[0];
   const roles = roleResult.rows[0];
   const acl = aclResult.rows[0];
-  const objects = objectResult.rows[0];
+  const objects = objectResult.rows.find(row => row.area === 'product');
+  const ownerViews = objectResult.rows.find(row => row.area === 'owner-views');
+  const testSamples = objectResult.rows.find(row => row.area === 'test-samples');
   const functionSecurity = functionSecurityResult.rows[0];
   const trigger = triggerResult.rows[0];
   const schemaComment = commentResult.rows[0]?.schema_comment ?? '';
   const shape = shapeResult.rows[0];
   const seed = seedResult.rows[0];
   const failures: string[] = [];
+  if (ownerViews) {
+    const hash = sha256(ownerViews.manifest);
+    if (ownerViews.entries !== 31 || hash !== '4798513de8ebb5a970109abe68aa209c81cca22836043da636337a787f56bc0a') {
+      failures.push(`exact owner view manifest [${ownerViews.entries}:${hash}]`);
+    }
+    const access = await verifyQuery<{ safe: boolean }>(client, `
+      SELECT count(*)=3 AND has_schema_privilege('app_owner_read','analytics','USAGE')
+        AND NOT has_schema_privilege('app_owner_read','analytics','CREATE') AND bool_and(
+        c.relkind='v' AND coalesce(c.reloptions = ARRAY['security_barrier=true'],false)
+        AND EXISTS (
+          SELECT FROM pg_catalog.aclexplode(c.relacl) acl
+          WHERE acl.grantee='app_owner_read'::regrole AND acl.privilege_type='SELECT' AND NOT acl.is_grantable
+        )
+        AND NOT EXISTS (
+          SELECT FROM pg_catalog.aclexplode(c.relacl) acl
+          WHERE acl.grantee<>c.relowner
+            AND (acl.grantee<>'app_owner_read'::regrole OR acl.privilege_type<>'SELECT' OR acl.is_grantable)
+        )
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attacl IS NOT NULL)
+      ) AS safe
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='analytics' AND c.relname IN
+        ('owner_current_release','owner_published_wording','owner_material_batches')
+    `);
+    if (!access.rows[0]?.safe) failures.push('owner view access boundary');
+  }
+  if (testSamples) {
+    const hash = sha256(testSamples.manifest);
+    if (testSamples.entries !== 10 || hash !== '474e44781ee65ab2a6391471e7e1ec0ed29a126ef7f279a00699e641d783cb36') {
+      failures.push(`exact test samples manifest [${testSamples.entries}:${hash}]`);
+    }
+    const access = await verifyQuery<{ safe: boolean }>(client, `
+      SELECT EXISTS (
+        SELECT FROM pg_catalog.pg_namespace n
+        JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid
+        JOIN pg_catalog.pg_roles r ON r.oid=n.nspowner AND r.oid=c.relowner
+        WHERE n.nspname='dbeaver_sandbox' AND c.relname='samples' AND r.rolname='shinemage_test'
+          AND n.nspacl IS NULL AND c.relacl IS NULL
+          AND r.rolcanlogin AND NOT r.rolinherit AND NOT r.rolsuper AND NOT r.rolcreatedb
+          AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
+          AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE r.oid IN (m.member,m.roleid))
+          AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attacl IS NOT NULL)
+      ) AS safe
+    `);
+    if (!access.rows[0]?.safe) failures.push('test samples access boundary');
+  }
   let triggerFingerprint: DatabaseVerificationReport['triggerFingerprint'];
   if (!inventory || inventory.tables !== expectedInventory.tables || inventory.views !== 7 || inventory.functions !== expectedInventory.functions || !inventory.pgcrypto || !inventory.pg_trgm) {
     failures.push(`object or extension inventory [${inventory?.tables ?? 'missing'}/${inventory?.views ?? 'missing'}/${inventory?.functions ?? 'missing'}]`);
