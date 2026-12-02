@@ -378,6 +378,7 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
       database: databaseName,
     });
     const fixture = await seedSyntheticDatabase(databaseClient, migrationCount);
+    await databaseClient.query(`GRANT CONNECT ON DATABASE ${databaseName} TO app_owner_read`);
     const sourceVerification = await verifyReadinessSuccessor(databaseClient, {
       ...generatedMigrationCatalogue,
       migrations: generatedMigrationCatalogue.migrations.slice(0, migrationCount),
