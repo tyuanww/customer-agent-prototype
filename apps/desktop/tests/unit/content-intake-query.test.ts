@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest';
 import * as retrieval from '@customer-agent/retrieval-core';
+import { parseContractSchema } from '@customer-agent/contracts';
 import { ContentIntakeQuery } from '../../src/main/content-intake-query';
 import type { IntakeUsageSession } from '../../src/main/content-intake-usage';
 import { intakeQueryData } from '../fixtures/intake-query-data';
@@ -44,6 +45,137 @@ it('uses authorized shops, deterministic Top 3 and only Main-owned original text
     expect(await f.query.search('zzzz')).toEqual([]);
     await expect(f.query.copy(rows[0].key)).rejects.toMatchObject({ code: 'STALE' });
   } finally { f.query.dispose(); }
+});
+it('reuses FAQ ranking work but gets a fresh qualification, original text and copy keys for each search', async () => {
+  const f = setup(), build = vi.spyOn(retrieval, 'buildBm25Index');
+  try {
+    await f.query.access('shop-a');
+    const cold = await f.query.search('洁面');
+    f.state.ttl += 60_000;
+    f.entries[0].riskNote = '本次资格的合成风险说明';
+    const warm = await f.query.search('洁面');
+    for (const rows of [cold, warm]) {
+      expect(rows.map(row => row.title)).toEqual(['洁面用法 0', '洁面用法 1', '洁面用法 2']);
+      expect(rows.map(row => row.rank)).toEqual([1, 2, 3]);
+      expect(rows.map(row => row.answerText)).toEqual(f.entries.slice(0, 3).map(entry => `shop-a ${entry.answerText}`));
+    }
+    expect(warm[0].riskNote).toBe('本次资格的合成风险说明');
+    expect(Date.parse(warm[0].validUntil)).toBeGreaterThan(Date.parse(cold[0].validUntil));
+    expect(warm.map(row => row.key)).not.toEqual(cold.map(row => row.key));
+    await expect(f.query.copy(cold[0].key)).rejects.toMatchObject({ code: 'STALE' });
+    expect(await f.query.copy(warm[0].key)).toEqual({ copied: true });
+    expect(f.copy).toHaveBeenCalledExactlyOnceWith(`shop-a ${f.entries[0].answerText}`);
+    expect(await f.query.search('zzzz')).toEqual([]);
+    expect(build).toHaveBeenCalledTimes(1);
+    const requests = vi.mocked(f.session.request).mock.calls.map(([, path]) => path);
+    expect(requests.filter(path => path === '/v1/intake/entitlements')).toHaveLength(3);
+    const snapshots = requests.filter(path => path.startsWith('/v1/intake/snapshot?'));
+    expect(snapshots).toHaveLength(4);
+    expect(new Set(snapshots)).toHaveProperty('size', 3);
+  } finally { build.mockRestore(); f.query.dispose(); }
+});
+it('ranks the current ordered rows and active text even when the release ID stays the same', async () => {
+  const f = setup();
+  const first = f.entries[0];
+  first.questions[0].text = '蓝桉';
+  try {
+    await f.query.access('shop-a');
+    const firstResult = await f.query.search('蓝桉');
+    expect(firstResult.map(row => row.title)).toEqual(['洁面用法 0']);
+    f.entries.reverse();
+    const reordered = await f.query.search('蓝桉');
+    expect(reordered.map(row => row.title)).toEqual(['洁面用法 0']);
+    expect(await f.query.copy(reordered[0].key)).toEqual({ copied: true });
+    expect(f.copy).toHaveBeenCalledExactlyOnceWith(`shop-a ${first.answerText}`);
+
+    first.questions[0].active = false;
+    expect(await f.query.search('蓝桉')).toEqual([]);
+    f.entries[0].answerText = '合成木槿说明\n保留换行';
+    const edited = await f.query.search('木槿');
+    expect(edited).toMatchObject([{ title: '洁面用法 3', releaseId: f.state.release, answerText: 'shop-a 合成木槿说明\n保留换行' }]);
+    f.entries.shift();
+    expect(await f.query.search('木槿')).toEqual([]);
+    await expect(f.query.copy(edited[0].key)).rejects.toMatchObject({ code: 'STALE' });
+  } finally { f.query.dispose(); }
+});
+it('requires a matching scope and fetched release to reuse a FAQ index even when the search rows match', async () => {
+  const f = setup(), build = vi.spyOn(retrieval, 'buildBm25Index'), request = f.session.request;
+  try {
+    await f.query.access('shop-a');
+    await f.query.search('洁面');
+    f.session.request = async (...args) => {
+      const response = await request(...args);
+      if (!args[1].endsWith('/entitlements')) return response;
+      const entitlement = parseContractSchema('IntakeEntitlement', response.value);
+      return { value: { ...entitlement, scopes: [...entitlement.scopes, { ...entitlement.scopes[0], sourceId: 'source-secondary' }] } };
+    };
+    expect((await f.query.search('洁面'))[0].releaseId).toBe('release-synthetic-1');
+    expect(build).toHaveBeenCalledTimes(2);
+    f.state.release = 'release-synthetic-2';
+    expect((await f.query.search('洁面'))[0].releaseId).toBe('release-synthetic-2');
+    expect(build).toHaveBeenCalledTimes(3);
+  } finally { build.mockRestore(); f.query.dispose(); }
+});
+it('uses each consecutive published corpus and resolves a rollback from the latest qualified snapshot', async () => {
+  const f = setup(), first = f.entries[0], original = first.answerText;
+  try {
+    await f.query.access('shop-a');
+    const initial = await f.query.search('洁面');
+    for (const [releaseId, answerText] of [
+      ['release-synthetic-2', '合成修订一'],
+      ['release-synthetic-3', '合成修订二'],
+      ['release-synthetic-4-rollback', original],
+    ]) {
+      f.state.release = releaseId;
+      first.answerText = answerText;
+      const rows = await f.query.search('洁面');
+      expect(rows[0]).toMatchObject({ releaseId, answerText: `shop-a ${answerText}` });
+      expect(await f.query.copy(rows[0].key)).toEqual({ copied: true });
+      expect(f.copy).toHaveBeenLastCalledWith(`shop-a ${answerText}`);
+    }
+    await expect(f.query.copy(initial[0].key)).rejects.toMatchObject({ code: 'STALE' });
+  } finally { f.query.dispose(); }
+});
+it('does not publish a late ranked result over the replacement search', async () => {
+  const f = setup(), originalRank = retrieval.rankBm25;
+  const rank = vi.spyOn(retrieval, 'rankBm25'), build = vi.spyOn(retrieval, 'buildBm25Index');
+  try {
+    await f.query.access('shop-a');
+    const replacement = new Promise<Awaited<ReturnType<typeof f.query.search>>>(resolve => {
+      rank.mockImplementationOnce((...args) => {
+        const hits = originalRank(...args);
+        queueMicrotask(() => {
+          f.state.release = 'release-synthetic-2';
+          f.entries[0].answerText = '较新合成原文';
+          resolve(f.query.search('洁面'));
+        });
+        return hits;
+      });
+    });
+    await expect(f.query.search('洁面')).rejects.toMatchObject({ code: 'STALE' });
+    const current = await replacement;
+    expect(current[0]).toMatchObject({ releaseId: 'release-synthetic-2', answerText: 'shop-a 较新合成原文' });
+    expect(await f.query.copy(current[0].key)).toEqual({ copied: true });
+    expect((await f.query.search('洁面'))[0].answerText).toBe('shop-a 较新合成原文');
+    expect(build).toHaveBeenCalledTimes(2);
+  } finally { rank.mockRestore(); build.mockRestore(); f.query.dispose(); }
+});
+it('drops the previous index and copy keys after a failed rebuild and recovers on a new search', async () => {
+  const f = setup(), build = vi.spyOn(retrieval, 'buildBm25Index');
+  try {
+    await f.query.access('shop-a');
+    const previous = await f.query.search('洁面');
+    f.state.release = 'release-synthetic-2';
+    build.mockImplementationOnce(() => { throw new Error('synthetic index build failed'); });
+    await expect(f.query.search('洁面')).rejects.toThrow('synthetic index build failed');
+    await expect(f.query.copy(previous[0].key)).rejects.toMatchObject({ code: 'STALE' });
+    expect(f.copy).not.toHaveBeenCalled();
+    f.state.release = 'release-synthetic-1';
+    const recovered = await f.query.search('洁面');
+    expect(build).toHaveBeenCalledTimes(3);
+    expect(await f.query.copy(recovered[0].key)).toEqual({ copied: true });
+    expect(f.copy).toHaveBeenCalledExactlyOnceWith(`shop-a ${f.entries[0].answerText}`);
+  } finally { build.mockRestore(); f.query.dispose(); }
 });
 it.each(['cancel', 'switch', 'conditions', 'logout', 'destroy'])('isolates late snapshot after %s', async action => {
   const f = setup();
