@@ -158,16 +158,17 @@
 | `subject_bindings_provider_tenant_subject_key` | CREATE UNIQUE INDEX subject_bindings_provider_tenant_subject_key ON backend_identity.subject_bindings USING btree (provider, tenant, subject) |
 | `subject_bindings_user_id_key` | CREATE UNIQUE INDEX subject_bindings_user_id_key ON backend_identity.subject_bindings USING btree (user_id) |
 
-## 函数（14）
+## 函数（16）
 
 | 函数 | 参数 | 返回 | 语言 | SECURITY DEFINER | 配置 | 来源 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `actor` | `p_token text` | TABLE(user_id text, role text, subject_hash text) | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
-| `admit_feishu_agent` | `p_open_id text` | void | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
+| `admit_feishu_agent` | `p_open_id text` | void | plpgsql | 是 | `search_path=pg_catalog, pg_temp` | 本仓 |
 | `attach_feishu_login` | `p_open_id text, p_principal_id text` | text | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `begin_callback` | `p_state text` | text | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `bind_feishu_subject` | `p_open_id text, p_binding_id text` | text | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `complete_callback` | `p_id text, p_binding text` | void | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
+| `configure_production_admin_post` | `p_principal_id text, p_department_id text, p_assigned_by text` | text | plpgsql | 是 | `search_path=pg_catalog, pg_temp` | 本仓 |
 | `create_login` | `p_id text, p_state_hash text, p_challenge text` | void | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `create_seat` | `p_username text, p_display_name text, p_post text, p_tenant_id text, p_app_id text, p_department_id text, p_assigned_by text` | TABLE(out_principal_id text, out_binding_id text, out_user_id text, out_job_id text, out_role text) | plpgsql | 是 | `search_path=pg_catalog, pg_temp` | 本仓 |
 | `disable_seat` | `p_username text, p_tenant_id text, p_app_id text` | void | plpgsql | 是 | `search_path=pg_catalog, pg_temp` | 本仓 |
@@ -176,9 +177,11 @@
 | `list_seats` | `p_tenant_id text, p_app_id text` | TABLE(out_username text, out_display_name text, out_post text, out_enabled boolean) | sql | 是 | `search_path=pg_catalog, pg_temp` | 本仓 |
 | `logout` | `p_token text` | void | sql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `sessions_guard` | `` | trigger | plpgsql | 否 | `search_path=pg_catalog` | 本仓 |
+| `set_operator_display_name` | `p_binding_id text, p_display_name text` | text | plpgsql | 是 | `search_path=pg_catalog, pg_temp` | 本仓 |
 
-## 触发器（1）
+## 触发器（2）
 
 | 触发器 | 表 | 定义 | 状态 |
 | --- | --- | --- | --- |
 | `sessions_guard` | `sessions` | CREATE TRIGGER sessions_guard BEFORE INSERT ON backend_identity.sessions FOR EACH ROW EXECUTE FUNCTION backend_identity.sessions_guard() | 启用 |
+| `sop_active_logout` | `sessions` | CREATE TRIGGER sop_active_logout AFTER UPDATE OF revoked_at ON backend_identity.sessions FOR EACH ROW WHEN (((old.revoked_at IS NULL) AND (new.revoked_at IS NOT NULL))) EXECUTE FUNCTION content_intake.sop_active_session_revoked() | 启用 |

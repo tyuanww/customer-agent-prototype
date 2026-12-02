@@ -272,6 +272,7 @@
 | `content_current_current_release_id_fkey` | F | FOREIGN KEY (current_release_id) REFERENCES content_releases(release_id) |
 | `content_current_id_check` | C | CHECK ((id = 1)) |
 | `content_current_pkey` | P | PRIMARY KEY (id) |
+| `sop_graph_current_complete` | t | TRIGGER DEFERRABLE INITIALLY DEFERRED |
 
 索引：
 
@@ -411,6 +412,7 @@
 | `content_releases_pkey` | CREATE UNIQUE INDEX content_releases_pkey ON public.content_releases USING btree (release_id) |
 | `content_releases_release_seq_key` | CREATE UNIQUE INDEX content_releases_release_seq_key ON public.content_releases USING btree (release_seq) |
 | `idx_release_seq` | CREATE INDEX idx_release_seq ON public.content_releases USING btree (release_seq) |
+| `sop_resource_disable_release_sequence_parent` | CREATE UNIQUE INDEX sop_resource_disable_release_sequence_parent ON public.content_releases USING btree (release_id, release_seq) |
 | `uq_release_id_seq` | CREATE UNIQUE INDEX uq_release_id_seq ON public.content_releases USING btree (release_id, release_seq) |
 | `uq_release_source_binding_hash` | CREATE UNIQUE INDEX uq_release_source_binding_hash ON public.content_releases USING btree (release_id, source_binding_hash) |
 
@@ -1683,7 +1685,7 @@
 | `work_order_record_source_unique` | CREATE UNIQUE INDEX work_order_record_source_unique ON public.work_order_records USING btree (import_batch_id, source_record_hash) |
 | `work_order_records_pkey` | CREATE UNIQUE INDEX work_order_records_pkey ON public.work_order_records USING btree (record_id) |
 
-## 函数（168）
+## 函数（169）
 
 | 函数 | 参数 | 返回 | 语言 | SECURITY DEFINER | 配置 | 来源 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1694,6 +1696,7 @@
 | `assert_no_in_flight_content_import` | `p_actor_user_id text` | void | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `assert_owner_acceptance` | `p_tenant text, p_sha256 text, p_owner_hash text, p_purpose text, p_observed_scope jsonb` | void | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `assert_owner_acceptance_content` | `p_tenant text, p_record_sha256 text, p_expected_owner_hash text, p_source_version_ids text[], p_content jsonb` | void | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
+| `bind_import_batch_tenant` | `` | trigger | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `cancel_actor_in_flight_imports` | `p_actor_user_id text, p_actor_role text` | integer | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `cancel_content_import` | `p_import_batch_id text, p_reason text, p_actor_user_id text, p_actor_role text` | void | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `claim_content_import_validation` | `p_lease_owner text, p_lease_seconds integer` | TABLE(claimed_job_id text, claimed_job_type text, job_payload jsonb, claimed_lease_version bigint) | plpgsql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
@@ -1856,7 +1859,7 @@
 | `word_similarity_op` | `text, text` | boolean | c | 否 |  | 扩展 `pg_trgm` |
 | `work_order_issue_codes_are_public` | `p_codes jsonb` | boolean | sql | 否 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
 
-## 触发器（33）
+## 触发器（35）
 
 | 触发器 | 表 | 定义 | 状态 |
 | --- | --- | --- | --- |
@@ -1865,14 +1868,16 @@
 | `authoritative_source_versions_immutable` | `authoritative_source_versions` | CREATE TRIGGER authoritative_source_versions_immutable BEFORE DELETE OR UPDATE ON public.authoritative_source_versions FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
 | `impression_source_gate_telemetry_guard` | `candidate_impressions` | CREATE TRIGGER impression_source_gate_telemetry_guard BEFORE INSERT ON public.candidate_impressions FOR EACH ROW EXECUTE FUNCTION trg_source_gate_search_telemetry_guard() | 启用 |
 | `change_audits_immutable` | `change_audits` | CREATE TRIGGER change_audits_immutable BEFORE DELETE OR UPDATE ON public.change_audits FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
+| `sop_graph_current_complete` | `content_current` | CREATE CONSTRAINT TRIGGER sop_graph_current_complete AFTER INSERT OR UPDATE ON public.content_current DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION content_intake.sop_graph_current_guard() | 启用 |
 | `content_quality_review_evidence_immutable` | `content_quality_review_evidence` | CREATE TRIGGER content_quality_review_evidence_immutable BEFORE DELETE OR UPDATE ON public.content_quality_review_evidence FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
 | `content_quality_review_plans_immutable` | `content_quality_review_plans` | CREATE TRIGGER content_quality_review_plans_immutable BEFORE DELETE OR UPDATE ON public.content_quality_review_plans FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
 | `release_source_set_complete` | `content_releases` | CREATE CONSTRAINT TRIGGER release_source_set_complete AFTER INSERT ON public.content_releases DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trg_release_source_set_complete() | 启用 |
 | `content_review_decisions_immutable` | `content_review_decisions` | CREATE TRIGGER content_review_decisions_immutable BEFORE DELETE OR UPDATE ON public.content_review_decisions FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
 | `import_batch_source_bindings_immutable` | `import_batch_source_bindings` | CREATE TRIGGER import_batch_source_bindings_immutable BEFORE DELETE OR UPDATE ON public.import_batch_source_bindings FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
 | `import_source_binding_insert_guard` | `import_batch_source_bindings` | CREATE TRIGGER import_source_binding_insert_guard BEFORE INSERT ON public.import_batch_source_bindings FOR EACH ROW EXECUTE FUNCTION trg_import_source_binding_insert_guard() | 启用 |
-| `backend_review_sync_wait_on_batch_failed` | `import_batches` | CREATE TRIGGER backend_review_sync_wait_on_batch_failed AFTER UPDATE ON public.import_batches FOR EACH ROW EXECUTE FUNCTION backend_review.sync_wait_on_batch_failed() | 启用 |
-| `import_batches_restore_snapshots` | `import_batches` | CREATE TRIGGER import_batches_restore_snapshots AFTER UPDATE OF status ON public.import_batches FOR EACH ROW EXECUTE FUNCTION trg_restore_snapshots_on_import_failed() | 启用 |
+| `backend_review_sync_wait_on_batch_failed` | `import_batches` | CREATE TRIGGER backend_review_sync_wait_on_batch_failed AFTER UPDATE ON public.import_batches FOR EACH ROW EXECUTE FUNCTION backend_review.sync_wait_on_batch_failed() | 停用 |
+| `bind_import_batch_tenant` | `import_batches` | CREATE TRIGGER bind_import_batch_tenant BEFORE INSERT ON public.import_batches FOR EACH ROW EXECUTE FUNCTION bind_import_batch_tenant() | 启用 |
+| `import_batches_restore_snapshots` | `import_batches` | CREATE TRIGGER import_batches_restore_snapshots AFTER UPDATE OF status ON public.import_batches FOR EACH ROW EXECUTE FUNCTION trg_restore_snapshots_on_import_failed() | 停用 |
 | `intent_taxonomy_entries_immutable` | `intent_taxonomy_entries` | CREATE TRIGGER intent_taxonomy_entries_immutable BEFORE DELETE OR UPDATE ON public.intent_taxonomy_entries FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
 | `intent_taxonomy_mappings_immutable` | `intent_taxonomy_mappings` | CREATE TRIGGER intent_taxonomy_mappings_immutable BEFORE DELETE OR UPDATE ON public.intent_taxonomy_mappings FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
 | `intent_taxonomy_versions_immutable` | `intent_taxonomy_versions` | CREATE TRIGGER intent_taxonomy_versions_immutable BEFORE DELETE OR UPDATE ON public.intent_taxonomy_versions FOR EACH ROW EXECUTE FUNCTION trg_source_history_immutable() | 启用 |
