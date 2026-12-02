@@ -191,6 +191,12 @@ const READINESS_FORMAT_FUNCTIONS = Object.freeze([
 ]);
 const READINESS_PREDICATE_ROLES = Object.freeze(['intake_business', 'intake_worker', 'intake_runtime_fn_owner']);
 
+// PostgreSQL 15 flattens the wording view's AND conditions when pg_dump output is replayed.
+const OWNER_VIEW_MANIFEST_HASHES = new Set([
+  '4798513de8ebb5a970109abe68aa209c81cca22836043da636337a787f56bc0a',
+  'fc3e1f4e47c8252dfd50106b26d97cbfebbd7ef592b9cf0151601f294525d94e',
+]);
+
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -944,7 +950,7 @@ async function verifyCatalogueState(
   const failures: string[] = [];
   if (ownerViews) {
     const hash = sha256(ownerViews.manifest);
-    if (ownerViews.entries !== 31 || hash !== '4798513de8ebb5a970109abe68aa209c81cca22836043da636337a787f56bc0a') {
+    if (ownerViews.entries !== 31 || !OWNER_VIEW_MANIFEST_HASHES.has(hash)) {
       failures.push(`exact owner view manifest [${ownerViews.entries}:${hash}]`);
     }
     const access = await verifyQuery<{ safe: boolean }>(client, `

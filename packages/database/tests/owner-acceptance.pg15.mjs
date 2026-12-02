@@ -97,6 +97,21 @@ test('owner views preserve migration verification and limit results to published
     install();
     install();
     await verifyDatabaseMigrations(owner);
+
+    const connection = ['-h', pg.socket, '-p', String(pg.port), '-U', pg.owner, '-d', database.name];
+    const viewDump = execFileSync(path.join(pg.bin, 'pg_dump'), [
+      ...connection, '--schema-only', '--clean', '--if-exists', '--table=analytics.owner_published_wording',
+    ], { env: pg.environment, encoding: 'utf8', timeout: 20_000 });
+    execFileSync(path.join(pg.bin, 'psql'), [
+      ...connection, '-X', '-w', '-v', 'ON_ERROR_STOP=1', '-f', '-',
+    ], { env: pg.environment, input: viewDump, encoding: 'utf8', timeout: 20_000 });
+    await verifyDatabaseMigrations(owner);
+
+    await owner.query('BEGIN');
+    await owner.query('ALTER VIEW analytics.owner_published_wording RENAME COLUMN title TO changed_title');
+    await assert.rejects(verifyDatabaseMigrations(owner), /exact owner view manifest/);
+    await owner.query('ROLLBACK');
+
     await owner.query('BEGIN');
     await owner.query('GRANT SELECT ON analytics.owner_published_wording TO app_runtime');
     await assert.rejects(verifyDatabaseMigrations(owner), /owner view access boundary/);
