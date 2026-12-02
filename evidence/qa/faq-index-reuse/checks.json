@@ -1,0 +1,507 @@
+{
+  "baselineCommit": "90ab04bd17b766ca822a959db2866d79e91e9c91",
+  "mainSha256": {
+    "baseline": "8dd7291d02131ec5c21a7539e49b87907ba101e2409eb4044f75888505e2af71",
+    "candidate": "ead200a527a731c19ada372cefd9989a770e3bd305429868b07d7ec981188f32"
+  },
+  "benchmarkScriptSha256": "3c3c74bb261687940b582ac098152dd19968c427c1e4e98cfd76bdf2f7d3085b",
+  "evidence": {
+    "macOS": {
+      "benchmarkSha256": "4b739922339bce7399d63a378004baa36af5a18841f16948304e369ced450758",
+      "lifecycleSha256": "a08bd8824a01aeba279e939fe1867e2fadf790cfd33fcf7971d5331d90ee8d4f",
+      "cpu": "Apple M5",
+      "fixtureSha256": "b4228fe2cad3464929ea78630085a3706710e900b22adde4c91ac3a7576b22a9"
+    },
+    "Windows": {
+      "benchmarkSha256": "26f115e7bad0da529aa0868dd11f3c6bbc7359e65076aa8854ec86ba0e51b155",
+      "lifecycleSha256": "124194d1c3bb23ef9861257ec3849fece5db874033d363da523f1e23f0dac8e6",
+      "cpu": "13th Gen Intel(R) Core(TM) i7-13700",
+      "fixtureSha256": "b4228fe2cad3464929ea78630085a3706710e900b22adde4c91ac3a7576b22a9"
+    }
+  },
+  "latencyMs": {
+    "macOS": {
+      "baseline": {
+        "feedback": {
+          "n": 125,
+          "median": 14.6,
+          "p95": 20.8,
+          "p99": 28.1,
+          "max": 29
+        },
+        "coldHit": {
+          "n": 5,
+          "median": 144.2,
+          "p95": 147.9,
+          "p99": 147.9,
+          "max": 147.9
+        },
+        "warmHit": {
+          "n": 60,
+          "median": 72.65,
+          "p95": 83.3,
+          "p99": 91,
+          "max": 91
+        },
+        "warmEmpty": {
+          "n": 60,
+          "median": 64.4,
+          "p95": 66.1,
+          "p99": 75.6,
+          "max": 75.6
+        },
+        "warmHitRoundMedians": [
+          74.1,
+          71.4,
+          74.5,
+          66.1,
+          80.5
+        ]
+      },
+      "candidate": {
+        "feedback": {
+          "n": 125,
+          "median": 14.6,
+          "p95": 23.4,
+          "p99": 27.9,
+          "max": 28.8
+        },
+        "coldHit": {
+          "n": 5,
+          "median": 147.8,
+          "p95": 148.1,
+          "p99": 148.1,
+          "max": 148.1
+        },
+        "warmHit": {
+          "n": 60,
+          "median": 63.7,
+          "p95": 70,
+          "p99": 74.9,
+          "max": 74.9
+        },
+        "warmEmpty": {
+          "n": 60,
+          "median": 47.95,
+          "p95": 59.3,
+          "p99": 106.8,
+          "max": 106.8
+        },
+        "warmHitRoundMedians": [
+          64.4,
+          57.7,
+          63.55,
+          64.45,
+          62.400000000000006
+        ]
+      }
+    },
+    "Windows": {
+      "baseline": {
+        "feedback": {
+          "n": 125,
+          "median": 13,
+          "p95": 13.6,
+          "p99": 13.8,
+          "max": 14
+        },
+        "coldHit": {
+          "n": 5,
+          "median": 279.6,
+          "p95": 296.5,
+          "p99": 296.5,
+          "max": 296.5
+        },
+        "warmHit": {
+          "n": 60,
+          "median": 162.55,
+          "p95": 196.2,
+          "p99": 197,
+          "max": 197
+        },
+        "warmEmpty": {
+          "n": 60,
+          "median": 147.0,
+          "p95": 180.4,
+          "p99": 197.3,
+          "max": 197.3
+        },
+        "warmHitRoundMedians": [
+          163.15,
+          163.45,
+          154.55,
+          162.5,
+          154.39999999999998
+        ]
+      },
+      "candidate": {
+        "feedback": {
+          "n": 125,
+          "median": 13.1,
+          "p95": 13.6,
+          "p99": 13.9,
+          "max": 14
+        },
+        "coldHit": {
+          "n": 5,
+          "median": 279.9,
+          "p95": 296.3,
+          "p99": 296.3,
+          "max": 296.3
+        },
+        "warmHit": {
+          "n": 60,
+          "median": 145.95,
+          "p95": 164.2,
+          "p99": 179.8,
+          "max": 179.8
+        },
+        "warmEmpty": {
+          "n": 60,
+          "median": 130.45,
+          "p95": 163.2,
+          "p99": 165.3,
+          "max": 165.3
+        },
+        "warmHitRoundMedians": [
+          146.10000000000002,
+          146.95,
+          129.55,
+          121.2,
+          146.0
+        ]
+      }
+    }
+  },
+  "lifecycleSingleSampleMs": {
+    "macOS": {
+      "baseline": {
+        "shop-a-first": {
+          "feedbackMs": 13.8,
+          "outcomeMs": 113.7
+        },
+        "shop-b-first": {
+          "feedbackMs": 14.1,
+          "outcomeMs": 48.3
+        },
+        "published-first": {
+          "feedbackMs": 14.9,
+          "outcomeMs": 48.1
+        },
+        "withdrawn-first": {
+          "feedbackMs": 14,
+          "outcomeMs": 47.5
+        },
+        "rollback-first": {
+          "feedbackMs": 14.3,
+          "outcomeMs": 47.7
+        },
+        "reauthorized-first": {
+          "feedbackMs": 17.5,
+          "outcomeMs": 49
+        }
+      },
+      "candidate": {
+        "shop-a-first": {
+          "feedbackMs": 9.8,
+          "outcomeMs": 126.1
+        },
+        "shop-b-first": {
+          "feedbackMs": 13.7,
+          "outcomeMs": 60.2
+        },
+        "published-first": {
+          "feedbackMs": 4.8,
+          "outcomeMs": 37.2
+        },
+        "withdrawn-first": {
+          "feedbackMs": 14.5,
+          "outcomeMs": 48
+        },
+        "rollback-first": {
+          "feedbackMs": 14.4,
+          "outcomeMs": 47.9
+        },
+        "reauthorized-first": {
+          "feedbackMs": 14.1,
+          "outcomeMs": 60.7
+        }
+      }
+    },
+    "Windows": {
+      "baseline": {
+        "shop-a-first": {
+          "feedbackMs": 13.1,
+          "outcomeMs": 180
+        },
+        "shop-b-first": {
+          "feedbackMs": 13.2,
+          "outcomeMs": 62.9
+        },
+        "published-first": {
+          "feedbackMs": 12.7,
+          "outcomeMs": 47.1
+        },
+        "withdrawn-first": {
+          "feedbackMs": 13.3,
+          "outcomeMs": 46.9
+        },
+        "rollback-first": {
+          "feedbackMs": 13.2,
+          "outcomeMs": 64.1
+        },
+        "reauthorized-first": {
+          "feedbackMs": 13.3,
+          "outcomeMs": 63.8
+        }
+      },
+      "candidate": {
+        "shop-a-first": {
+          "feedbackMs": 13.3,
+          "outcomeMs": 179.7
+        },
+        "shop-b-first": {
+          "feedbackMs": 13.2,
+          "outcomeMs": 47
+        },
+        "published-first": {
+          "feedbackMs": 13.3,
+          "outcomeMs": 63.1
+        },
+        "withdrawn-first": {
+          "feedbackMs": 11.6,
+          "outcomeMs": 62
+        },
+        "rollback-first": {
+          "feedbackMs": 13.1,
+          "outcomeMs": 46.6
+        },
+        "reauthorized-first": {
+          "feedbackMs": 12.8,
+          "outcomeMs": 62.6
+        }
+      }
+    }
+  },
+  "parity": {
+    "queries": 73,
+    "noHit": 4,
+    "distinctFirst": 49,
+    "release": "release-synthetic-1",
+    "corpus": 52,
+    "qualificationsPerBuild": 73
+  },
+  "postgresql15": {
+    "baseline": {
+      "status": "PASS",
+      "database": "isolated PostgreSQL 15",
+      "role": "agent",
+      "searchCount": 8,
+      "initial": [
+        {
+          "rank": 1,
+          "title": "合成洁面使用",
+          "answerText": "先取适量合成洁面产品。\n再用清水洗净。"
+        },
+        {
+          "rank": 2,
+          "title": "合成洁面保存",
+          "answerText": "合成洁面示例：置于阴凉处。\n使用后盖好瓶盖。"
+        },
+        {
+          "rank": 3,
+          "title": "合成洁面频次",
+          "answerText": "合成洁面示例：每日一次。\n以示例适用说明为准。"
+        }
+      ],
+      "afterWithdrawal": [
+        {
+          "rank": 1,
+          "title": "合成洁面保存",
+          "answerText": "合成洁面示例：置于阴凉处。\n使用后盖好瓶盖。"
+        },
+        {
+          "rank": 2,
+          "title": "合成洁面频次",
+          "answerText": "合成洁面示例：每日一次。\n以示例适用说明为准。"
+        }
+      ],
+      "added": [
+        {
+          "rank": 1,
+          "title": "锆钇铪",
+          "answerText": "合成新增原文\n仅用于验收"
+        }
+      ],
+      "restored": [
+        {
+          "rank": 1,
+          "title": "合成洁面使用",
+          "answerText": "先取适量合成洁面产品。\n再用清水洗净。"
+        },
+        {
+          "rank": 2,
+          "title": "合成洁面保存",
+          "answerText": "合成洁面示例：置于阴凉处。\n使用后盖好瓶盖。"
+        },
+        {
+          "rank": 3,
+          "title": "合成洁面频次",
+          "answerText": "合成洁面示例：每日一次。\n以示例适用说明为准。"
+        }
+      ],
+      "firstRelease": "rel_2",
+      "changeRelease": "rel_3",
+      "rollbackRelease": "rel_4",
+      "revokedSearch": "FORBIDDEN",
+      "revokedCopy": "FORBIDDEN",
+      "successfulClipboardWrites": 1,
+      "routeCounts": {
+        "/v1/intake/authorization": 2,
+        "/v1/intake/sources": 1,
+        "/v1/intake/shop-directory": 1,
+        "/v1/intake/sources/source-a/vocabulary": 1,
+        "/v1/intake/entitlements": 8,
+        "/v1/intake/snapshot": 9
+      }
+    },
+    "candidate": {
+      "status": "PASS",
+      "database": "isolated PostgreSQL 15",
+      "role": "agent",
+      "searchCount": 8,
+      "initial": [
+        {
+          "rank": 1,
+          "title": "合成洁面使用",
+          "answerText": "先取适量合成洁面产品。\n再用清水洗净。"
+        },
+        {
+          "rank": 2,
+          "title": "合成洁面保存",
+          "answerText": "合成洁面示例：置于阴凉处。\n使用后盖好瓶盖。"
+        },
+        {
+          "rank": 3,
+          "title": "合成洁面频次",
+          "answerText": "合成洁面示例：每日一次。\n以示例适用说明为准。"
+        }
+      ],
+      "afterWithdrawal": [
+        {
+          "rank": 1,
+          "title": "合成洁面保存",
+          "answerText": "合成洁面示例：置于阴凉处。\n使用后盖好瓶盖。"
+        },
+        {
+          "rank": 2,
+          "title": "合成洁面频次",
+          "answerText": "合成洁面示例：每日一次。\n以示例适用说明为准。"
+        }
+      ],
+      "added": [
+        {
+          "rank": 1,
+          "title": "锆钇铪",
+          "answerText": "合成新增原文\n仅用于验收"
+        }
+      ],
+      "restored": [
+        {
+          "rank": 1,
+          "title": "合成洁面使用",
+          "answerText": "先取适量合成洁面产品。\n再用清水洗净。"
+        },
+        {
+          "rank": 2,
+          "title": "合成洁面保存",
+          "answerText": "合成洁面示例：置于阴凉处。\n使用后盖好瓶盖。"
+        },
+        {
+          "rank": 3,
+          "title": "合成洁面频次",
+          "answerText": "合成洁面示例：每日一次。\n以示例适用说明为准。"
+        }
+      ],
+      "firstRelease": "rel_2",
+      "changeRelease": "rel_3",
+      "rollbackRelease": "rel_4",
+      "revokedSearch": "FORBIDDEN",
+      "revokedCopy": "FORBIDDEN",
+      "successfulClipboardWrites": 1,
+      "routeCounts": {
+        "/v1/intake/authorization": 2,
+        "/v1/intake/sources": 1,
+        "/v1/intake/shop-directory": 1,
+        "/v1/intake/sources/source-a/vocabulary": 1,
+        "/v1/intake/entitlements": 8,
+        "/v1/intake/snapshot": 9
+      }
+    }
+  },
+  "macWarmEmptyReplication": {
+    "rawSha256": "f705a4f140a5f2b3d2cb74f8b596618691d05ffb4de7d1ed934e94732c94a69b",
+    "rounds": 5,
+    "queriesPerBuild": 205,
+    "outcomeMs": {
+      "baseline": {
+        "clickToOutcomeFrame": {
+          "n": 100,
+          "missing": 0,
+          "min": 47.8,
+          "median": 64.8,
+          "p95": 69.1,
+          "p99": 78.4,
+          "max": 120.1
+        },
+        "clickToLastSnapshot": {
+          "n": 100,
+          "missing": 0,
+          "min": 19.446,
+          "median": 23.142,
+          "p95": 33.709,
+          "p99": 43.835,
+          "max": 80.425
+        },
+        "lastSnapshotToOutcomeFrame": {
+          "n": 100,
+          "missing": 0,
+          "min": 25.422,
+          "median": 41.322,
+          "p95": 44.156,
+          "p99": 47.414,
+          "max": 53.764
+        }
+      },
+      "candidate": {
+        "clickToOutcomeFrame": {
+          "n": 100,
+          "missing": 0,
+          "min": 39.7,
+          "median": 48.2,
+          "p95": 64.2,
+          "p99": 64.9,
+          "max": 65.5
+        },
+        "clickToLastSnapshot": {
+          "n": 100,
+          "missing": 0,
+          "min": 20.442,
+          "median": 22.999,
+          "p95": 34.743,
+          "p99": 36.614,
+          "max": 39.511
+        },
+        "lastSnapshotToOutcomeFrame": {
+          "n": 100,
+          "missing": 0,
+          "min": 12.897,
+          "median": 25.307,
+          "p95": 28.086,
+          "p99": 30.625,
+          "max": 30.737
+        }
+      }
+    }
+  }
+}
