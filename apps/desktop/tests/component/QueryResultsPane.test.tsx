@@ -1,5 +1,6 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { COPY_SUCCESS_MESSAGE } from '../../src/shared/contracts';
 import { QueryResultsPane } from '../../src/renderer/features/search/QueryResultsPane';
@@ -9,7 +10,7 @@ import {
   SCRIPT_INACCURACY_RECORDED_STATUS,
 } from '../../src/renderer/features/search/query-view';
 import type { QueryResult, RankedScript } from '../../src/renderer/features/search/types';
-import type { IntakeSopCandidatesEvent } from '../../src/shared/content-intake-query';
+import type { IntakeQueryRow, IntakeSopCandidatesEvent } from '../../src/shared/content-intake-query';
 
 function rankedScript(overrides: Partial<RankedScript> = {}): RankedScript {
   return {
@@ -54,33 +55,83 @@ function renderResults(input: {
 }
 
 describe('FAQ manual Feishu contact guidance', () => {
-  const message = '仍需帮助时，请到客服飞书群联系值班人员。';
+  const message = '打开飞书，进入客服飞书群，联系值班话术师。';
+  const emptyContactLabel = '联系话术师';
+  const resultsContactLabel = '以上话术都不适用？联系话术师';
+  const result: IntakeQueryRow = {
+    kind: 'intake', key: 'faq-key', rank: 1, title: '合成问句', answerText: '合成话术正文',
+    applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z',
+  };
 
-  it('shows a manual next step and preserves the edit action when there is no match', async () => {
+  function intakeProps(event: IntakeSopCandidatesEvent | null = null) {
+    return {
+      phase: 'EMPTY', resultPaneRef: null, statusBannerRef: null, resultContentRef: null,
+      intake: {
+        contextId: 'fixture', event, manualEntry: <button type="button">手动打开流程</button>,
+        onEditQuestion: vi.fn(), onLayoutChange: vi.fn(),
+      },
+      errorMessage: '', results: [], copying: false, copiedRank: null, onCopy: vi.fn(), onOpenHelp: vi.fn(),
+    } satisfies ComponentProps<typeof QueryResultsPane>;
+  }
+
+  it('reveals the manual next step on demand and keeps editing and manual SOP available', async () => {
     const user = userEvent.setup();
-    const onEditQuestion = vi.fn();
-    const onOpenHelp = vi.fn();
-    render(<QueryResultsPane phase="EMPTY" resultPaneRef={null} statusBannerRef={null} resultContentRef={null}
-      intakeSop={{ event: null, manualEntry: null, onEditQuestion, onLayoutChange: vi.fn() }}
-      errorMessage="" results={[]} copying={false} copiedRank={null} onCopy={vi.fn()} onOpenHelp={onOpenHelp} />);
+    const props = intakeProps();
+    render(<QueryResultsPane {...props} />);
 
+    expect(screen.getByText(message)).not.toBeVisible();
+    expect(screen.getByRole('button', { name: '手动打开流程' })).toBeVisible();
+    const contact = screen.getByText(emptyContactLabel, { exact: true });
+    await user.click(contact);
     expect(screen.getByText(message)).toBeVisible();
+    expect(contact).toHaveFocus();
+    await waitFor(() => expect(props.intake.onLayoutChange).toHaveBeenCalled());
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
-    expect(onOpenHelp).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '修改问句' }));
-    expect(onEditQuestion).toHaveBeenCalledOnce();
-    expect(onOpenHelp).not.toHaveBeenCalled();
+    expect(props.intake.onEditQuestion).toHaveBeenCalledOnce();
+    expect(props.onOpenHelp).not.toHaveBeenCalled();
   });
 
   it.each<IntakeSopCandidatesEvent>([
     { contextId: 'fixture', status: 'searching' },
     { contextId: 'fixture', candidates: [{ key: 'fixture-sop', label: '合成办理流程' }] },
-  ])('withholds the manual guidance while SOP is searching or a candidate is available', event => {
-    render(<QueryResultsPane phase="EMPTY" resultPaneRef={null} statusBannerRef={null} resultContentRef={null}
-      intakeSop={{ event, manualEntry: null, onEditQuestion: vi.fn(), onLayoutChange: vi.fn() }}
-      errorMessage="" results={[]} copying={false} copiedRank={null} onCopy={vi.fn()} />);
+  ])('keeps the FAQ contact action available while SOP discovery runs or finds a process', event => {
+    render(<QueryResultsPane {...intakeProps(event)} />);
 
+    expect(screen.getByText(emptyContactLabel, { exact: true })).toBeVisible();
+    expect(screen.getByRole('button', { name: '手动打开流程' })).toBeVisible();
+  });
+
+  it('lets agents decline all candidates without affecting copy and resets for the next query', async () => {
+    const user = userEvent.setup();
+    const props = intakeProps();
+    const { rerender } = render(<QueryResultsPane {...props} phase="RESULTS" results={[result]} />);
+
+    expect(screen.getByText(message)).not.toBeVisible();
+    await user.click(screen.getByText(resultsContactLabel, { exact: true }));
+    expect(screen.getByText(message)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '复制话术' }));
+    expect(props.onCopy).toHaveBeenCalledExactlyOnceWith(result, expect.any(HTMLButtonElement));
+    expect(props.onOpenHelp).not.toHaveBeenCalled();
+
+    rerender(<QueryResultsPane {...props} intake={{ ...props.intake, contextId: 'next' }} phase="RESULTS" results={[result]} />);
+    expect(screen.getByText(message)).not.toBeVisible();
+  });
+
+  it.each(['SEARCH_INPUT', 'RESULTS', 'ERROR', 'COPIED'] as const)('withholds the new contact action in %s without a current successful result', phase => {
+    render(<QueryResultsPane {...intakeProps()} phase={phase}
+      results={phase === 'COPIED' || phase === 'ERROR' ? [result] : []} />);
+
+    expect(screen.queryByText(emptyContactLabel, { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByText(resultsContactLabel, { exact: true })).not.toBeInTheDocument();
     expect(screen.queryByText(message)).not.toBeInTheDocument();
+  });
+
+  it('keeps the old help entry in the legacy no-hit state', () => {
+    render(<QueryResultsPane {...intakeProps()} intake={undefined} />);
+
+    expect(screen.getByRole('button', { name: '打开求助入口' })).toBeVisible();
+    expect(screen.queryByText(emptyContactLabel, { exact: true })).not.toBeInTheDocument();
   });
 });
 

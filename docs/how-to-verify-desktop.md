@@ -459,6 +459,18 @@ pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/content-int
 前者验证 Main 资格、取消、超限与 renderer 告知/迟到结果；后者使用真实 Electron Main/preload、登录窗口和系统剪贴板，HTTP 为自有合成 wire。新 profile 的 Windows GUI、安装包和真实飞书未因此获得证据。
 
 
+**核对 FAQ 的拆封条件。** 常规回归覆盖未拆封退款和已拆封退款。要单独复测这组用例，在仓库根目录运行以下命令。
+
+```sh
+pnpm --filter @customer-agent/desktop exec vitest run tests/unit/content-intake-query.test.ts -t 'FAQ applicability'
+```
+
+上述 Electron 用例在同一店铺分别提交「未拆封商品退款」和「已拆封，用后不适已就医，要求退款」。合成快照起初只有一条退款话术，适用条件是商品未拆封。核对未拆封问句能查到原文，已拆封问句显示空结果且可展开「联系话术师」。再加入一条仅适用于已拆封商品的登记话术，重新查询同一问句。每种状态都应只返回对应话术，复制所得文字应与发布原文一致。
+
+问句未说明拆封状态，或者补充说明状态不确定时，核对界面保留适用说明与联系入口。提交「商品已拆封，想退货」，核对候选不会因为共用一个「货」字而显示发货话术。加入适用的「退货」话术后，核对相同问句能返回该话术。
+
+在同一店铺有「怎么更换收货地址」的合成话术时，提交「会议室投影仪的灯泡怎么更换？」。界面应显示零条结果、没有复制按钮，并能展开「联系话术师」。随后提交「收货地址怎么更换？」，核对合成话术仍能命中。
+
 ### W5 候选与安装包联验
 
 在 Node.js 24、项目锁定的 pnpm 和 PostgreSQL 15 环境运行。以下用例通过真实 Electron、loopback API 和临时 PG15 发布 FAQ 及两个名称相同的 SOP，核对发现前后回执数量、组名、点击首开和原请求恢复。

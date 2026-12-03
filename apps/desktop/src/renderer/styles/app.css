@@ -2708,13 +2708,33 @@ html[data-role='fox'] #root {
 }
 
 .intake-faq-empty strong,
-.intake-faq-empty .retry-btn {
+.intake-faq-empty .retry-btn,
+.intake-faq-contact > summary {
   margin: 0;
 }
 
-.intake-faq-empty-contact {
+.intake-faq-contact {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.card-list > .intake-faq-contact {
+  padding: var(--query-space-tight) var(--query-space-loose);
+}
+
+.intake-faq-empty .intake-faq-contact {
   flex-basis: 100%;
-  margin: 0;
+}
+
+.intake-faq-contact > summary {
+  width: fit-content;
+  padding-block: var(--query-space-tight);
+  list-style-position: inside;
+  cursor: pointer;
+}
+
+.intake-faq-contact > p {
+  margin: var(--query-space-tight) 0 0;
 }
 
 .intake-term-options input[type="checkbox"] { accent-color: var(--fox); }
