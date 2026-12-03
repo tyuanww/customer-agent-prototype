@@ -13,7 +13,8 @@ import { hasResultCopyShortcut } from './query-view';
 
 type QueryResultsPaneProps = {
   contextControls?: ReactNode;
-  intakeSop?: {
+  intake?: {
+    contextId: string | null;
     event: IntakeSopCandidatesEvent | null;
     manualEntry: ReactNode;
     manualError?: string;
@@ -47,7 +48,7 @@ type QueryResultsPaneProps = {
 
 export function QueryResultsPane({
   contextControls,
-  intakeSop,
+  intake,
   phase,
   resultPaneRef,
   statusBannerRef,
@@ -72,12 +73,21 @@ export function QueryResultsPane({
   onOpenHelp,
   onLeaveNoHit,
 }: QueryResultsPaneProps) {
-  const sopEvent = intakeSop?.event;
+  const sopEvent = intake?.event;
   const candidates = sopEvent && 'candidates' in sopEvent ? sopEvent.candidates : [];
   const candidateStatus = sopEvent && 'status' in sopEvent ? sopEvent.status : null;
   const hasCandidates = candidates.length > 0;
   const shortcutsActive = phase === 'RESULTS' && !copying;
   const faqShortcutKeys = shortcutsActive ? results.filter(hasResultCopyShortcut).map(row => row.rank).join(' / ') : '';
+  const contactWording = intake?.contextId && (phase === 'EMPTY' || (phase === 'RESULTS' && results.length > 0)) ? (
+    <details key={intake.contextId} className="intake-faq-contact" onToggle={event => {
+      intake.onLayoutChange();
+      if (event.currentTarget.open) event.currentTarget.scrollIntoView?.({ block: 'nearest' });
+    }}>
+      <summary className="retry-btn">{phase === 'EMPTY' ? '联系话术师' : '以上话术都不适用？联系话术师'}</summary>
+      <p>打开飞书，进入客服飞书群，联系值班话术师。</p>
+    </details>
+  ) : null;
 
   return (
           <section
@@ -87,30 +97,28 @@ export function QueryResultsPane({
             aria-label="候选话术"
             tabIndex={-1}
           >
-            {intakeSop && (hasCandidates || candidateStatus || intakeSop.manualEntry) ? (
+            {intake && (hasCandidates || candidateStatus || intake.manualEntry) ? (
               <section className="intake-sop-entry" aria-label="办理流程" data-sop-entry>
                 {hasCandidates ? <div className="intake-sop-candidates" data-sop-candidates>
-                  <SopCandidateList key={sopEvent?.contextId} candidates={candidates} onFeedbackLayoutChange={intakeSop.onLayoutChange} />
+                  <SopCandidateList key={sopEvent?.contextId} candidates={candidates} onFeedbackLayoutChange={intake.onLayoutChange} />
                 </div> : null}
-                {intakeSop.manualEntry}
+                {intake.manualEntry}
                 {candidateStatus ? <SopCandidateStatus status={candidateStatus} /> : null}
-                {intakeSop.manualError ? <p className="validation-error" role="status">{intakeSop.manualError}</p> : null}
+                {intake.manualError ? <p className="validation-error" role="status">{intake.manualError}</p> : null}
               </section>
             ) : null}
             {contextControls ? <div data-query-context>{contextControls}</div> : null}
-            {phase === 'EMPTY' && intakeSop ? (
+            {phase === 'EMPTY' && intake ? (
               <div ref={statusBannerRef} className="status-banner intake-faq-empty" data-testid={hasCandidates || candidateStatus ? undefined : 'no-hit'}>
                 <strong role="status">
                   {hasCandidates ? '没有匹配的 FAQ 话术，可从上方选择流程办理。'
                     : candidateStatus ? '没有匹配的 FAQ 话术。' : '没找到可用话术'}
                 </strong>
-                <Button className="retry-btn" onClick={intakeSop.onEditQuestion}>修改问句</Button>
-                {!hasCandidates && candidateStatus !== 'searching' ? (
-                  <p className="intake-faq-empty-contact">仍需帮助时，请到客服飞书群联系值班人员。</p>
-                ) : null}
+                <Button className="retry-btn" onClick={intake.onEditQuestion}>修改问句</Button>
+                {contactWording}
               </div>
             ) : null}
-            {phase === 'EMPTY' && !intakeSop ? (
+            {phase === 'EMPTY' && !intake ? (
               <div ref={statusBannerRef} className="status-banner no-hit" data-testid="no-hit" role="status" aria-live="polite">
                 <span className="no-hit-mark" aria-hidden="true">?</span>
                 <strong>没找到可用话术</strong>
@@ -147,7 +155,7 @@ export function QueryResultsPane({
                         {COPY_SUCCESS_MESSAGE}{errorMessage ? `；${errorMessage}` : ''}
                       </span>
                     ) : (
-                      <span>{results.length} 条{intakeSop ? (faqShortcutKeys && ` · 按 ${faqShortcutKeys} 复制`) : ' · 按 1 / 2 / 3 复制'}</span>
+                      <span>{results.length} 条{intake ? (faqShortcutKeys && ` · 按 ${faqShortcutKeys} 复制`) : ' · 按 1 / 2 / 3 复制'}</span>
                     )}
                   </div>
                   {reportError ? <div className="validation-error" role="status">{reportError}</div> : null}
@@ -184,6 +192,7 @@ export function QueryResultsPane({
                       }}
                     />
                   ))}
+                  {contactWording}
                 </div> : null}
               </div>
             ) : null}

@@ -5,12 +5,44 @@ import { emptyIntakeQueryContext, isIntakeQueryConditionRequest, type IntakeQuer
 import { SopCandidateSearch, type OpenSopCandidate } from './sop-candidate-search';
 import { loadIntakeAccess, loadIntakeVocabulary } from './content-intake-access';
 import { ContentIntakeUsage, IntakeUsageError, type IntakeCatalog, type IntakeUsageSession } from './content-intake-usage';
+import { conflictsWithPackaging, questionPackagingState } from './faq-packaging-applicability';
 
 type FaqSnapshot = NonNullable<ReturnType<IntakeCatalog['read']>>;
 type FaqIndex = Pick<FaqSnapshot, 'releaseId' | 'contextGeneration' | 'scopes'> & {
   digest: string;
   index: Bm25Index;
 };
+const faqQuestionPhrases = /我想(?:要|问(?:一下)?)?|请问|您好|你好|怎么(?:样|办(?:理)?)?|怎样|如何|是否|能不能|能否|可不可以|可以|更换|替换|更改|修改|办理|商品|产品|问题|的|了|吗|呢|么/gu;
+const faqQuestionWords = new Set([
+  'a', 'an', 'and', 'are', 'at', 'be', 'can', 'change', 'could', 'do', 'does', 'for', 'from', 'how',
+  'i', 'in', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'please', 'replace', 'should', 'the', 'this',
+  'to', 'what', 'when', 'where', 'with', 'would', 'you', 'your',
+]);
+const faqWords = /\p{Script=Han}+|[\p{Script=Latin}\p{Nd}]+(?:[._-][\p{Script=Latin}\p{Nd}]+)*/gu;
+
+function* faqMatchTerms(text: string): Generator<string> {
+  // BM25 compacts boundaries for scoring. Evidence must keep them, including
+  // where a general phrase such as 怎么更换 was removed.
+  const normalized = text.normalize('NFKC').toLowerCase().replace(faqQuestionPhrases, ' ');
+  for (const [word] of normalized.matchAll(faqWords)) {
+    if (/^\p{Script=Han}/u.test(word)) {
+      let previous = '';
+      for (const character of word) {
+        if (previous) yield previous + character;
+        previous = character;
+      }
+    } else if (!/^.$/u.test(word) && !faqQuestionWords.has(word)) {
+      yield word;
+    }
+  }
+}
+
+function hasFaqMatch(text: string, evidence: ReadonlySet<string>): boolean {
+  for (const term of faqMatchTerms(text)) {
+    if (evidence.has(term)) return true;
+  }
+  return false;
+}
 
 function faqIndexFor(snapshot: FaqSnapshot, cached: FaqIndex | null): FaqIndex {
   // Keep the synchronous work budget independent of the transport budget.
@@ -220,14 +252,22 @@ export class ContentIntakeQuery {
       const cached = this.faqIndex;
       this.faqIndex = null;
       const candidate = faqIndexFor(snapshot, cached);
-      const hits = rankBm25(characterUnigramBigramTerms(queryText), candidate.index,
-        { k1: 1.2, b: 0.75, fieldWeights: [{ field: 'question', weight: 3 }, { field: 'answer', weight: 1 }] }).slice(0, 3);
-      const rows: IntakeQueryRow[] = hits.map((hit, i) => {
+      const evidence = new Set(faqMatchTerms(queryText));
+      const hits = evidence.size === 0 ? [] : rankBm25(characterUnigramBigramTerms(queryText), candidate.index,
+        { k1: 1.2, b: 0.75, fieldWeights: [{ field: 'question', weight: 3 }, { field: 'answer', weight: 1 }] });
+      const packaging = questionPackagingState(queryText);
+      const rows: IntakeQueryRow[] = [];
+      for (const hit of hits) {
         const { entry, key } = snapshot.faq[Number(hit.id)]!;
-        return { kind: 'intake', key, rank: (i + 1) as 1 | 2 | 3, title: entry.title,
+        if (!hasFaqMatch(entry.title, evidence)
+          && !entry.questions.some(q => q.active && hasFaqMatch(q.text, evidence))
+          && !hasFaqMatch(entry.answerText, evidence)) continue;
+        if (packaging !== 'unknown' && conflictsWithPackaging(packaging, entry)) continue;
+        rows.push({ kind: 'intake', key, rank: (rows.length + 1) as 1 | 2 | 3, title: entry.title,
           answerText: entry.answerText, applicabilityNote: entry.applicabilityNote, riskNote: entry.riskNote,
-          releaseId: snapshot.releaseId, validUntil: snapshot.validUntil };
-      });
+          releaseId: snapshot.releaseId, validUntil: snapshot.validUntil });
+        if (rows.length === 3) break;
+      }
       // Yield so already-queued cancellation/session/expiry signals take effect.
       await new Promise<void>(resolve => setImmediate(resolve));
       if (this.disposed || generation !== this.generation) throw new IntakeUsageError('STALE');
