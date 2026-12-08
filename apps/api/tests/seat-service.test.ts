@@ -34,11 +34,11 @@ function harness(
   const passwordFile: SeatPasswordFile = {
     async statuses() { return new Map(); },
     async hasResetReceipt(username, receipt) { return receipts.get(username) === receipt; },
-    async upsert(username, bindingId, password, receipt) {
+    async upsert(username, bindingId, password, options) {
       if (passwordFailure) throw passwordFailure;
       passwords.push({ username, bindingId, password });
-      if (receipt === undefined) receipts.delete(username);
-      else receipts.set(username, receipt);
+      if (options?.resetReceipt === undefined) receipts.delete(username);
+      else receipts.set(username, options.resetReceipt);
     },
     async remove() { return false; },
   };

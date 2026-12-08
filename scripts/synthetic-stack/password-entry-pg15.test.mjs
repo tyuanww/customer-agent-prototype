@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { Client } from 'pg';
 import { Pg15Harness } from '../../packages/database/dist/testkit/index.js';
 import { applyDatabaseMigrations } from '../../packages/database/dist/index.js';
 import { createSeatPasswordFile } from '../../apps/api/src/content-intake/seat-password-file.ts';
@@ -161,6 +162,19 @@ test('reader rejects invalid usernames and credentials while retaining a valid r
   assert.deepEqual([...loadPasswordAccounts(file).keys()], ['normal']);
 });
 
+test('reader rejects conflicting valid login or seat binding rows without affecting unrelated accounts', () => {
+  const file = path.join(root, 'conflicting-accounts.json');
+  const good = buildAccount('normal', 'synthetic_seat_normal', password);
+  writeFileSync(file, JSON.stringify([
+    good,
+    { ...good, username: 'repeated', bindingId: 'binding-first' },
+    { ...good, username: 'repeated', bindingId: 'binding-second' },
+    { ...good, username: 'aliased', bindingId: 'synthetic_seat_aliased' },
+    { ...good, username: 'other', bindingId: 'synthetic_seat_aliased' },
+  ]));
+  assert.deepEqual([...loadPasswordAccounts(file).keys()], ['normal']);
+});
+
 test('default lookup rejects unknown, disabled, role-mismatched and missing-post bindings', async () => {
   assert.equal(await lookup('not-registered'), false);
   const binding = seatBindingIdFor('_seat');
@@ -193,6 +207,27 @@ test('failed SET ROLE and unavailable profile/database fail closed without owner
     writeFileSync(profileFile, JSON.stringify({ ...profile, databaseName: 'missing_password_test_database' }));
     assert.equal(await lookup('binding-master'), false);
   } finally { writeFileSync(profileFile, saved); }
+});
+
+test('a late database reply denies password admission and a fresh lookup can succeed', async (t) => {
+  const binding = seatBindingIdFor('normal');
+  const query = Client.prototype.query;
+  let readError;
+  const lateRead = t.mock.method(Client.prototype, 'query', function (sql, ...args) {
+    if (args[0]?.[0] !== binding) return query.call(this, sql, ...args);
+    return (async () => {
+      // Let the private fixture's bounded read outlast the client deadline.
+      await query.call(this, 'SET statement_timeout = 6500');
+      try { await query.call(this, 'SELECT pg_sleep(4.6)'); }
+      catch (error) { readError = error.message; throw error; }
+      return query.call(this, sql, ...args);
+    })();
+  });
+  try {
+    assert.equal(await lookup(binding), false);
+    assert.equal(readError, 'Query read timeout');
+  } finally { lateRead.mock.restore(); }
+  assert.equal(await lookup(binding), true);
 });
 
 test('restarting an existing Menokin test stack preserves short, expired and revoked grants', async () => {

@@ -65,6 +65,7 @@ export const IPC_CHANNELS = {
   OVERLAY_COMMAND: 'overlay:command',
   LOGIN_WINDOW_CHOOSE_FEISHU: 'login-window:choose-feishu',
   LOGIN_WINDOW_SUBMIT_ACCOUNT: 'login-window:submit-account',
+  LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD: 'login-window:change-initial-password',
   LOGIN_WINDOW_CANCEL: 'login-window:cancel',
   SOP_WINDOW_UNIFIED_COMMAND: 'sop-window:unified-command',
   SOP_WINDOW_QUERY_COMMAND: 'sop-window:query-command',

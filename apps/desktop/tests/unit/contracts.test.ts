@@ -94,6 +94,7 @@ describe('IPC whitelist', () => {
       IPC_CHANNELS.OVERLAY_COMMAND,
       IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU,
       IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT,
+      IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD,
       IPC_CHANNELS.LOGIN_WINDOW_CANCEL,
       IPC_CHANNELS.SOP_WINDOW_UNIFIED_COMMAND,
       IPC_CHANNELS.SOP_WINDOW_QUERY_COMMAND,
@@ -120,6 +121,9 @@ describe('IPC whitelist', () => {
     expect(loginPreload).not.toContain("from '../shared/ipc-channels'");
     expect(loginPreload).toContain(`'${IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU}'`);
     expect(loginPreload).toContain(`'${IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT}'`);
+    expect(loginPreload).toContain(`'${IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD}'`);
+    expect(overlayPreload).not.toContain(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD);
+    expect(dashboardPreload).not.toContain(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD);
     expect(loginPreload).toContain(`'${IPC_CHANNELS.LOGIN_WINDOW_CANCEL}'`);
   });
 

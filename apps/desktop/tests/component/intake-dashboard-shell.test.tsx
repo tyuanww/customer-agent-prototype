@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DashboardApp } from '../../src/renderer/DashboardApp';
@@ -10,6 +10,7 @@ import { ContentIntakePermissions } from '../../src/main/content-intake-permissi
 import { intakePermissionsData } from '../fixtures/intake-permissions-data';
 import { DASHBOARD_WINDOW_TITLE } from '../../src/shared/dashboard-window';
 import { observeSessionJob } from '../../src/shared/product-session';
+import type { SeatSelfPasswordApi, SeatSelfPasswordReply } from '../../src/shared/seat-self-password';
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // The workbench surface is Radix mauve-1 in each theme (styles/radix-palette.css). jsdom does
@@ -66,6 +67,7 @@ function cleanupDashboardWithWindowBridges() {
   delete window.dashboardIntake;
   delete window.dashboardIntakeCatalog;
   delete window.dashboardContent;
+  delete window.dashboardSeatSelfPassword;
   delete window.dashboardPermissions;
   delete window.dashboardPageUse;
   vi.unstubAllGlobals();
@@ -387,4 +389,90 @@ it('shows the signed-in account at the bottom of the sidebar and logs out throug
   changed.notify?.();
   expect(await screen.findByText('未登录')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '账号信息' })).not.toBeInTheDocument();
+});
+
+
+function pendingPasswordReply() {
+  let resolve!: (reply: SeatSelfPasswordReply) => void;
+  const promise = new Promise<SeatSelfPasswordReply>(complete => { resolve = complete; });
+  return { promise, resolve };
+}
+
+it('rediscovers the password entry, preserves it on a job update, and discards a late result after session replacement', async () => {
+  const user = userEvent.setup();
+  allowGrant();
+  const base = window.dashboardContent!;
+  const events: { notify?: (epoch: number) => void } = {};
+  let epoch = 3;
+  let job = observeSessionJob(null);
+  window.dashboardContent = {
+    ...base,
+    session: async () => {
+      const state = await base.session();
+      return state.ok ? { ...state, sessionEpoch: epoch, job } : state;
+    },
+    onSessionChanged: listener => { events.notify = listener; return () => { delete events.notify; }; },
+  };
+  const status = pendingPasswordReply();
+  let response: Promise<SeatSelfPasswordReply> = Promise.resolve({ phase: 'unavailable' });
+  const command = vi.fn<SeatSelfPasswordApi['command']>(() => response);
+  window.dashboardSeatSelfPassword = { command };
+  render(<DashboardApp />);
+  const account = await screen.findByRole('button', { name: '账号信息' });
+  await waitFor(() => expect(command).toHaveBeenCalled());
+  expect(screen.queryByRole('menuitem', { name: /修改密码/ })).not.toBeInTheDocument();
+  response = Promise.resolve({ phase: 'ready' });
+  await user.click(account);
+  const password = await screen.findByRole('menuitem', { name: /修改密码/ });
+  response = status.promise;
+  await user.click(password);
+  const dialog = await screen.findByRole('dialog', { name: '修改密码' });
+  expect(within(dialog).getByRole('status')).toHaveTextContent('正在读取密码状态');
+  job = observeSessionJob({ title: '普通客服', directory: [{ name: '普通客服', enabled: true }] });
+  await act(async () => { events.notify?.(epoch); });
+  expect(account).toHaveTextContent('普通客服');
+  expect(dialog).toBeInTheDocument();
+
+  response = Promise.resolve({ phase: 'ineligible' });
+  epoch++;
+  await act(async () => { events.notify?.(epoch); });
+  expect(screen.queryByRole('dialog', { name: '修改密码' })).not.toBeInTheDocument();
+  await act(async () => { status.resolve({ phase: 'ready' }); });
+  expect(screen.queryByRole('dialog', { name: '修改密码' })).not.toBeInTheDocument();
+  await user.click(account);
+  expect(screen.queryByRole('menuitem', { name: /修改密码/ })).not.toBeInTheDocument();
+});
+
+it('keeps receipt controls through verification and shows its result after closing and reopening', async () => {
+  const user = userEvent.setup();
+  allowGrant();
+  const receipt = pendingPasswordReply();
+  let phase: 'unknown' | 'busy' = 'unknown';
+  const command = vi.fn<SeatSelfPasswordApi['command']>(async intent => {
+    if (intent.action === 'status') return { phase };
+    if (intent.action === 'recover') {
+      phase = 'busy';
+      return receipt.promise;
+    }
+    throw new Error('unexpected password write');
+  });
+  window.dashboardSeatSelfPassword = { command };
+  render(<DashboardApp />);
+  const account = await screen.findByRole('button', { name: '账号信息' });
+  const open = async () => {
+    await user.click(account);
+    await user.click(await screen.findByRole('menuitem', { name: /修改密码/ }));
+    return screen.findByRole('dialog', { name: '修改密码' });
+  };
+  const first = await open();
+  await user.click(await within(first).findByRole('button', { name: '核对上次修改' }));
+  expect(within(first).queryByRole('button', { name: '保存密码' })).not.toBeInTheDocument();
+  expect(within(first).getByRole('status')).toHaveTextContent('正在核对上次修改');
+  await user.click(within(first).getByText('关闭', { selector: 'button span' }));
+  expect(first).not.toBeInTheDocument();
+  const reopened = await open();
+  expect(await within(reopened).findByText(/正在确认修改结果/)).toBeInTheDocument();
+  await act(async () => { receipt.resolve({ phase: 'changed' }); });
+  expect(within(reopened).getByRole('status')).toHaveTextContent('密码已修改。下次登录请使用新密码。');
+  expect(within(reopened).queryByRole('button', { name: '保存密码' })).not.toBeInTheDocument();
 });

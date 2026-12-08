@@ -209,7 +209,7 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
   let app: FastifyInstance | undefined;
   let apiOrigin = '', identityOrigin = '', selectedIdentity: DesktopSyntheticIdentity = 'enabler';
   let seatPasswordIdentityOrigin: string | null = null;
-  let droppedReset: { path: string; dropped: boolean } | null = null;
+  let droppedSeatWrite: { path: string; dropped: boolean } | null = null;
   let faqAiRunnerCredentialFile: string | null = null;
   let portReservation: AdjacentLoopbackPortReservation | undefined;
   const loginCodes = new Map<string, { binding: DesktopSyntheticIdentity; expires: number }>();
@@ -219,8 +219,8 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
   const identity = createHttpServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (seatPasswordIdentityOrigin && request.headers.host === new URL(identityOrigin).host
-      && request.method === 'POST' && url.pathname === '/password') {
-      const upstream = rawHttpRequest(`${seatPasswordIdentityOrigin}/password`, {
+      && request.method === 'POST' && ['/password', '/password/first-change'].includes(url.pathname) && !url.search) {
+      const upstream = rawHttpRequest(`${seatPasswordIdentityOrigin}${url.pathname}`,  {
         method: 'POST', headers: { 'content-type': 'application/json' }, timeout: 3000,
       }, result => {
         response.writeHead(result.statusCode ?? 503, { 'content-type': 'application/json' });
@@ -545,14 +545,15 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
       poolMax: 2, connectionTimeoutMs: 2000, readinessTimeoutMs: 3000 }, {
       authorizeUrl: state => `${identityOrigin}/authorize?state=${state}`,
       exchange: async code => { const value = loginCodes.get(code); loginCodes.delete(code);
-        if (!value && seatPasswordIdentityOrigin && /^synthetic_seat_[A-Za-z0-9_-]{1,64}$/.test(code)) {
+        if (!value && seatPasswordIdentityOrigin && /^[0-9a-f]{64}$/.test(code)) {
           const response = await fetch(`${seatPasswordIdentityOrigin}/exchange`, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }),
             redirect: 'error', signal: AbortSignal.timeout(3000),
           });
           const identity: unknown = await response.json();
-          if (response.ok && identity && typeof identity === 'object'
-            && Reflect.get(identity, 'provider') === 'synthetic' && Reflect.get(identity, 'binding_id') === code) return code;
+          const binding = identity && typeof identity === 'object' ? Reflect.get(identity, 'binding_id') : null;
+          if (response.ok && identity && typeof identity === 'object' && Reflect.get(identity, 'provider') === 'synthetic'
+            && typeof binding === 'string' && /^synthetic_seat_[A-Za-z0-9_-]{1,64}$/.test(binding)) return binding;
           throw new IdentityFailure('LOGIN_INVALID');
         }
         if (!value || value.expires <= Date.now()) throw new IdentityFailure('LOGIN_INVALID'); return value.binding; }, close: () => undefined,
@@ -590,9 +591,9 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
         if (requests.length < 1000) requests.push(request.url.split('?')[0]!);
       });
       server.addHook('onSend', (request, reply, payload, done) => {
-        if (droppedReset && request.method === 'POST' && request.url === droppedReset.path && reply.statusCode === 200) {
-          droppedReset.dropped = true;
-          droppedReset = null;
+        if (droppedSeatWrite && request.method === 'POST' && request.url === droppedSeatWrite.path && reply.statusCode === 200) {
+          droppedSeatWrite.dropped = true;
+          droppedSeatWrite = null;
           reply.hijack();
           reply.raw.destroy();
           return;
@@ -701,9 +702,14 @@ async function startIntakeSyntheticHost(prepareCandidate: boolean, profile: Synt
     return {
       apiOrigin, identityOrigin, root: pg.root, seatPasswordAccountsFile: seatPasswordFilePath(seatRoot), expiresAt: facts.rows[0].expires.toISOString(),
       faqAiRunnerCredentialFile, candidate: prepared?.candidate ?? null, object: prepared?.object ?? null, requestAs,
+      dropNextSeatSelfPasswordReply() {
+        const next = { path: '/v1/intake/seat-self/password', dropped: false };
+        droppedSeatWrite = next;
+        return () => next.dropped;
+      },
       dropNextSeatResetReply(username: string) {
         const next = { path: `/v1/intake/seats/${encodeURIComponent(username)}/password`, dropped: false };
-        droppedReset = next;
+        droppedSeatWrite = next;
         return () => next.dropped;
       },
       useSeatPasswordIdentity(origin: string) {

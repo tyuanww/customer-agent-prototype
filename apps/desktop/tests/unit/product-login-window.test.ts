@@ -4,9 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const mocks = vi.hoisted(() => {
-  const handlers = new Map<string, (event: { sender: unknown }, payload?: unknown) => Promise<unknown>>();
-  const loadURL = vi.fn(async () => undefined);
+  const handlers = new Map<string, (event: { sender: unknown; senderFrame?: unknown }, payload?: unknown) => Promise<unknown>>();
+  const loadURL = vi.fn(async (_url: string) => undefined);
   const webContents = {
+    mainFrame: {},
     setWindowOpenHandler: vi.fn(),
     on: vi.fn(),
     focus: vi.fn(),
@@ -39,7 +40,7 @@ const mocks = vi.hoisted(() => {
     BrowserWindow,
     ipcMain: {
       removeHandler: vi.fn((channel: string) => { handlers.delete(channel); }),
-      handle: vi.fn((channel: string, fn: (event: { sender: unknown }, payload?: unknown) => Promise<unknown>) => {
+      handle: vi.fn((channel: string, fn: (event: { sender: unknown; senderFrame?: unknown }, payload?: unknown) => Promise<unknown>) => {
         handlers.set(channel, fn);
       }),
     },
@@ -137,9 +138,9 @@ it('does not keep an in-window identity-provider navigation phase', () => {
 
 describe('createLoginWindow', () => {
   const authorize = 'http://127.0.0.1:4201/authorize?state=s';
-  const event = { sender: mocks.webContents };
+  const event = { sender: mocks.webContents, senderFrame: mocks.webContents.mainFrame };
 
-  function openWindow(host?: Parameters<typeof createLoginWindow>[3]) {
+  function openWindow(host?: Parameters<typeof createLoginWindow>[3], renew?: () => Promise<string>) {
     const login = createLoginWindow(
       'http://127.0.0.1:4201',
       'http://127.0.0.1:4200',
@@ -147,12 +148,13 @@ describe('createLoginWindow', () => {
       host,
     );
     const operation = new AbortController();
-    const opened = login.open(authorize, operation);
+    const opened = login.open(authorize, operation, renew);
     return {
       operation,
       opened,
       choose: () => mocks.handlers.get('login-window:choose-feishu')!(event),
       submit: (payload: unknown) => mocks.handlers.get('login-window:submit-account')!(event, payload),
+      changeInitial: (payload: unknown, sender = event) => mocks.handlers.get('login-window:change-initial-password')!(sender, payload),
       cancel: () => mocks.handlers.get('login-window:cancel')!(event),
     };
   }
@@ -285,6 +287,132 @@ describe('createLoginWindow', () => {
     await rejection;
   });
 
+  it('withholds callback until first change is confirmed and requires the login main frame', async () => {
+    const calls: string[] = [];
+    const temporary = ' synthetic-temporary ';
+    const replacement = ' synthetic-new-pass ';
+    const transport: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      calls.push(url.pathname);
+      if (url.pathname === '/password') {
+        const credentials: unknown = JSON.parse(String(init?.body));
+        if (JSON.stringify(credentials) === JSON.stringify({ username: 'alice', password: temporary })) {
+          return Response.json({ error: 'password_change_required' }, { status: 409 });
+        }
+        expect(credentials).toEqual({ username: 'alice', password: replacement });
+        return Response.json({ code: 'permitted-login-code' });
+      }
+      if (url.pathname === '/password/first-change') {
+        expect(JSON.parse(String(init?.body))).toEqual({ username: 'alice', currentPassword: temporary, newPassword: replacement });
+        return new Response(null, { status: 204 });
+      }
+      expect(url.searchParams.get('code')).toBe('permitted-login-code');
+      return new Response('ok');
+    };
+    const { opened, submit, changeInitial } = openWindow({ fetch: transport });
+    const change = { currentPassword: temporary, newPassword: replacement };
+    expect(await changeInitial(change)).toEqual({ ok: false, code: 'INVALID' });
+    expect(await submit({ username: 'alice', password: temporary })).toEqual({ ok: false, code: 'CHANGE_REQUIRED' });
+    expect(await changeInitial(change, { sender: mocks.webContents, senderFrame: {} })).toEqual({ ok: false, code: 'CANCELLED' });
+    expect(await changeInitial({ ...change, username: 'bob' })).toEqual({ ok: false, code: 'INVALID_NEW' });
+    expect(calls).toEqual(['/password']);
+    expect(await changeInitial(change)).toEqual({ ok: true });
+    await opened;
+    expect(calls).toEqual(['/password', '/password/first-change', '/password', '/v1/auth/callback']);
+  });
+
+  it.each(['response', 'timeout'] as const)('keeps confirmed first-change recovery through callback %s failure', async failure => {
+    const calls: string[] = [];
+    let changed = false;
+    const transport: typeof fetch = async input => {
+      const url = new URL(String(input));
+      calls.push(url.pathname + url.search);
+      if (url.pathname === '/password/first-change') {
+        changed = true;
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === '/password') return changed ? Response.json({ code: 'fresh-code' })
+        : Response.json({ error: 'password_change_required' }, { status: 409 });
+      if (url.searchParams.get('state') === 's') {
+        if (failure === 'timeout') throw new Error('synthetic timeout');
+        return new Response(null, { status: 503 });
+      }
+      return new Response(null, { status: 200 });
+    };
+    const renew = vi.fn(async () => 'http://127.0.0.1:4201/authorize?state=fresh');
+    const { opened, submit, changeInitial } = openWindow({ fetch: transport }, renew);
+    const change = { currentPassword: 'temporary-password', newPassword: 'new-password' };
+    await expect(submit({ username: 'alice', password: change.currentPassword })).resolves.toEqual({ ok: false, code: 'CHANGE_REQUIRED' });
+    await expect(changeInitial(change)).resolves.toEqual({ ok: false, code: 'CHANGED_SIGN_IN_AGAIN' });
+    expect(mocks.windowInstance.destroy).not.toHaveBeenCalled();
+    await expect(submit({ username: 'alice', password: change.newPassword })).resolves.toEqual({ ok: true });
+    const authenticated = await opened;
+    expect(authenticated).toBeTypeOf('function');
+    authenticated?.();
+    expect(renew).toHaveBeenCalledOnce();
+    expect(calls).toEqual([
+      '/password', '/password/first-change', '/password', '/v1/auth/callback?state=s&code=fresh-code',
+      '/password', '/v1/auth/callback?state=fresh&code=fresh-code',
+    ]);
+  });
+
+  it('projects the result after the login deadline without cancelling or resending the submitted write', async () => {
+    let finishWrite!: (response: Response) => void;
+    const write = new Promise<Response>(resolve => { finishWrite = resolve; });
+    let writeSignal: AbortSignal | null | undefined;
+    const transport = vi.fn<typeof fetch>(async (input, init) => {
+      if (new URL(String(input)).pathname === '/password/first-change') {
+        writeSignal = init?.signal;
+        return write;
+      }
+      return Response.json({ error: 'password_change_required' }, { status: 409 });
+    });
+    const login = createLoginWindow(
+      'http://127.0.0.1:4201', 'http://127.0.0.1:4200', () => 'http://127.0.0.1:5173', { fetch: transport },
+    );
+    const operation = new AbortController();
+    const opened = login.open(authorize, operation);
+    const closed = expect(opened).rejects.toMatchObject({ code: 'CANCELLED' });
+    const change = { currentPassword: 'temporary-password', newPassword: 'new-password' };
+    await mocks.handlers.get('login-window:submit-account')!(event, { username: 'alice', password: change.currentPassword });
+    const changing = mocks.handlers.get('login-window:change-initial-password')!(event, change);
+    operation.abort();
+    expect(writeSignal?.aborted).toBe(false);
+    await closed;
+    finishWrite(new Response(null, { status: 204 }));
+    await expect(changing).resolves.toEqual({ ok: false, code: 'CANCELLED' });
+    expect(transport).toHaveBeenCalledTimes(2);
+
+    const reopenedOperation = new AbortController();
+    const reopened = login.open(authorize, reopenedOperation);
+    const reopenedClosed = expect(reopened).rejects.toMatchObject({ code: 'CANCELLED' });
+    const target = new URL(mocks.loadURL.mock.lastCall?.[0] ?? 'http://127.0.0.1');
+    expect(target.searchParams.get('passwordChange')).toBe('confirmed');
+    expect(target.href).not.toContain('alice');
+    expect(target.href).not.toContain(change.newPassword);
+    reopenedOperation.abort();
+    await reopenedClosed;
+  });
+
+  it('returns an unclear first-write outcome to ordinary login without another write', async () => {
+    const calls: string[] = [];
+    const transport: typeof fetch = async input => {
+      const { pathname } = new URL(String(input));
+      calls.push(pathname);
+      if (pathname === '/password') return Response.json({ error: 'password_change_required' }, { status: 409 });
+      throw new Error('connection closed');
+    };
+    const { opened, submit, changeInitial, cancel } = openWindow({ fetch: transport });
+    const cancelled = expect(opened).rejects.toMatchObject({ code: 'CANCELLED' });
+    const change = { currentPassword: 'temporary-password', newPassword: 'new-password' };
+    await submit({ username: 'alice', password: change.currentPassword });
+    expect(await changeInitial(change)).toEqual({ ok: false, code: 'CHANGE_UNCERTAIN' });
+    expect(await changeInitial(change)).toEqual({ ok: false, code: 'INVALID' });
+    expect(calls).toEqual(['/password', '/password/first-change']);
+    await cancel();
+    await cancelled;
+  });
+
   it('posts the account password to the HTTPS identity origin and callbacks the API origin', async () => {
     const identity = 'https://agent-id.jianghua.site';
     const api = 'https://agent-auth.jianghua.site';
@@ -300,7 +428,7 @@ describe('createLoginWindow', () => {
     });
     const opened = login.open(`${identity}/authorize?state=s`, new AbortController());
     const submit = mocks.handlers.get('login-window:submit-account')!;
-    expect(await submit({ sender: mocks.webContents }, { username: 'synthetic_agent', password: 'synthetic-password' }))
+    expect(await submit({ sender: mocks.webContents, senderFrame: mocks.webContents.mainFrame }, { username: 'synthetic_agent', password: 'synthetic-password' }))
       .toEqual({ ok: true });
     expect(openExternal).not.toHaveBeenCalled();
     const passwordCall = transport.mock.calls.find((call) => call[1]?.method === 'POST');

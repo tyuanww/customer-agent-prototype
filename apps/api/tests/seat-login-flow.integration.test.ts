@@ -101,13 +101,22 @@ describe.skipIf(!enabled)('a created seat can log in and keeps an agent ceiling'
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
-      const seated = await post('flow1');
-      expect(seated.status).toBe(200);
-      expect(await seated.json()).toEqual({ code: 'synthetic_seat_flow1' });
+      const issuedPasswordCode = async (username: string): Promise<string> => {
+        const response = await post(username);
+        expect(response.status).toBe(200);
+        const issued: unknown = await response.json();
+        if (!issued || typeof issued !== 'object' || !('code' in issued) || typeof issued.code !== 'string') {
+          throw new Error('password login did not issue a code');
+        }
+        expect(issued.code).toMatch(/^[0-9a-f]{64}$/);
+        expect(issued).toEqual({ code: issued.code });
+        return issued.code;
+      };
+      const code = await issuedPasswordCode('flow1');
       const exchanged = await fetch(`${origin}/exchange`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: 'synthetic_seat_flow1' }),
+        body: JSON.stringify({ code }),
       });
       expect(exchanged.status).toBe(200);
       expect(await exchanged.json()).toEqual({ provider: 'synthetic', binding_id: 'synthetic_seat_flow1' });
@@ -118,9 +127,7 @@ describe.skipIf(!enabled)('a created seat can log in and keeps an agent ceiling'
         expect((await seatGrants()).rows).toEqual([]);
         expect(await fixture.sources('seat_flow1', 'query')).toEqual([]);
       }
-      const seeded = await post('synthetic_agent');
-      expect(seeded.status).toBe(200);
-      expect(await seeded.json()).toEqual({ code: 'synthetic_agent' });
+      await issuedPasswordCode('synthetic_agent');
 
       await admin.query(`INSERT INTO content_intake.grants(
           grant_id, kind, issuer_id, recipient_id, tenant_id, app_id, scope_id, source_id, action,
@@ -156,13 +163,14 @@ describe.skipIf(!enabled)('a created seat can log in and keeps an agent ceiling'
       expect((await seatGrants()).rows).toEqual(revoked);
       expect(await fixture.sources('seat_flow1', 'query')).toEqual([]);
 
+      const codeBeforeDisable = await issuedPasswordCode('flow1');
       await asBusiness(fixture, 'SELECT backend_identity.disable_seat($1,$2,$3)',
         ['flow1', 'tenant-menokin', 'app-customer-agent']);
       expect((await post('flow1')).status).toBe(401);
       const exchangedAfter = await fetch(`${origin}/exchange`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: 'synthetic_seat_flow1' }),
+        body: JSON.stringify({ code: codeBeforeDisable }),
       });
       expect(exchangedAfter.status).toBe(401);
       expect((await post('synthetic_agent')).status).toBe(200);

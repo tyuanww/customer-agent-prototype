@@ -6,6 +6,7 @@ import { registerContentIntakePermissionsIpc } from './content-intake-permission
 import { ContentIntakePermissions } from './content-intake-permissions';
 import { PageUseReader, registerPageUseIpc } from './page-use';
 import { canManageAccounts } from '../shared/page-use';
+import { registerSeatSelfPasswordIpc } from './seat-self-password-ipc';
 import { registerSeatAccountIpc } from './seat-account-ipc';
 import { registerContentIntakeManagementIpc } from './content-intake-management-ipc';
 import { registerWorkbenchModeIpc } from './workbench-mode-ipc';
@@ -117,6 +118,7 @@ if (!gotLock) {
   let intakePermissions: ReturnType<typeof registerContentIntakePermissionsIpc> | null = null;
   let pageUseReader: PageUseReader | null = null;
   let disposePageUse: (() => void) | null = null;
+  let disposeSeatSelfPassword: (() => void) | null = null;
   let seatAccounts: ReturnType<typeof registerSeatAccountIpc> | null = null;
   let disposeIntakeCatalog: (() => void) | null = null;
   let intakeQuery: ReturnType<typeof registerContentIntakeQueryIpc> | null = null;
@@ -165,6 +167,7 @@ if (!gotLock) {
     pageUseReader?.dispose(); pageUseReader = null;
     intakePermissions?.dispose(); intakePermissions = null;
     seatAccounts?.dispose(); seatAccounts = null;
+    disposeSeatSelfPassword?.(); disposeSeatSelfPassword = null;
     disposeIntakeCatalog?.(); disposeIntakeCatalog = null;
     intakeQuery?.dispose(); intakeQuery = null;
     desktopComposition?.dispose(); desktopComposition = null;
@@ -348,6 +351,8 @@ if (!gotLock) {
       () => intakeWorkbench,
       () => pageUseReader ? canManageAccounts(pageUseReader.current()) : false,
       (epoch) => pageUseReader ? pageUseReader.listSeats(epoch) : Promise.resolve({ state: 'closed' as const }));
+    disposeSeatSelfPassword = registerSeatSelfPasswordIpc(workbenchSession,
+      () => controller?.dashboardWebContents() ?? null, () => controller?.rendererDevServerUrl);
     intakeManagement = registerContentIntakeManagementIpc(workbenchSession,
       () => controller?.dashboardWebContents() ?? null, () => controller?.rendererDevServerUrl, productProfile ?? null);
     registerWorkbenchModeIpc(productProfile ?? null,

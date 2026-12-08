@@ -1,5 +1,5 @@
 import { Avatar, Button, Dropdown } from 'antd';
-import { LogoutOutlined, UserOutlined } from '@ant-design/icons';
+import { LockOutlined, LogoutOutlined, UserOutlined } from '@ant-design/icons';
 import {
   intakeDestinationItem,
   intakeSidebarItems,
@@ -32,6 +32,7 @@ import {
 import { DashboardBrandFox } from './components/DashboardBrandFox';
 import { DashboardChromeIcon, DashboardNavIcon, type DashboardNavIconId } from './features/dashboard/DashboardIcons';
 import { DashboardThemeMenu } from './features/dashboard/DashboardThemeMenu';
+import { SeatSelfPasswordDialog } from './features/dashboard/SeatSelfPasswordDialog';
 import { DashboardOperationStatus } from './features/dashboard/DashboardOperationStatus';
 import { DASHBOARD_FONT_FAMILY, IntakeAntdTheme } from './features/dashboard/intake-antd';
 import {
@@ -162,6 +163,11 @@ function DashboardWorkspace() {
   const sopUpload = canUploadSop(snapshot);
   const [sessionJob, setSessionJob] = useState<SessionJobView | null>(null);
   const [sessionName, setSessionName] = useState<string | null>(null);
+  const [passwordAvailable, setPasswordAvailable] = useState(false);
+  const [passwordDialog, setPasswordDialog] = useState(false);
+  const passwordRead = useRef(0);
+  const productSessionEpoch = useRef<number | undefined>(undefined);
+  const passwordApi = window.dashboardSeatSelfPassword;
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [sessionPhase, setSessionPhase] = useState<'pending' | 'signed-out' | 'ready'>(
@@ -245,16 +251,38 @@ function DashboardWorkspace() {
     if (contentRef.current) contentRef.current.scrollTop = 0;
   }, [active]);
 
+  const refreshPasswordAvailability = useCallback(() => {
+    if (!passwordApi) return;
+    const read = ++passwordRead.current;
+    void passwordApi.command({ action: 'status' }).then(({ phase }) => {
+      if (read !== passwordRead.current || phase === 'unavailable') return;
+      setPasswordAvailable(phase !== 'ineligible');
+    }).catch(() => {
+      // Keep the last known capability during a transport failure. The next menu open checks again.
+    });
+  }, [passwordApi]);
+
   useEffect(() => {
     const api = window.dashboardContent;
     if (!api) return undefined;
     let live = true;
+    const clearPasswordView = () => {
+      passwordRead.current += 1;
+      setPasswordAvailable(false);
+      setPasswordDialog(false);
+    };
+    const updateProductEpoch = (epoch?: number) => {
+      if (epoch === undefined || epoch === productSessionEpoch.current) return;
+      productSessionEpoch.current = epoch;
+      clearPasswordView();
+    };
     const applySignedOut = () => {
       sessionConfirmed.current = false;
       setSessionJob(null);
       setSessionName(null);
       setContentSignedIn(false);
       setContentRole(null);
+      clearPasswordView();
       setSessionPhase('signed-out');
     };
     const load = () => {
@@ -266,6 +294,7 @@ function DashboardWorkspace() {
           applySignedOut();
           return;
         }
+        updateProductEpoch(result.sessionEpoch);
         if (!result.signedIn) {
           applySignedOut();
           return;
@@ -276,6 +305,7 @@ function DashboardWorkspace() {
         setContentSignedIn(true);
         setContentRole(result.role);
         setSessionPhase('ready');
+        refreshPasswordAvailability();
       }).catch(() => {
         if (!live || epoch !== sessionEpoch.current || sessionConfirmed.current) return;
         applySignedOut();
@@ -283,13 +313,20 @@ function DashboardWorkspace() {
     };
     load();
     window.addEventListener('focus', load);
-    const stopSession = api.onSessionChanged?.(load);
+    const stopSession = api.onSessionChanged?.((epoch) => {
+      if (epoch !== undefined && epoch !== productSessionEpoch.current) {
+        sessionConfirmed.current = false;
+        updateProductEpoch(epoch);
+      }
+      load();
+    });
     return () => {
       live = false;
+      passwordRead.current = passwordRead.current + 1;
       window.removeEventListener('focus', load);
       stopSession?.();
     };
-  }, []);
+  }, [refreshPasswordAvailability]);
 
   useEffect(() => {
     const previousTitle = document.title;
@@ -804,7 +841,15 @@ function DashboardWorkspace() {
         <div className="dashboard-account dashboard-no-drag">
           {contentSignedIn ? <Dropdown
             trigger={['click']}
-            menu={{ items: [{ key: 'logout', icon: <LogoutOutlined />, label: '退出登录', disabled: logoutBusy }], onClick: ({ key }) => {
+            onOpenChange={open => { if (open) refreshPasswordAvailability(); }}
+            menu={{ items: [
+              ...(passwordAvailable && passwordApi ? [{ key: 'password', icon: <LockOutlined />, label: '修改密码' }] : []),
+              { key: 'logout', icon: <LogoutOutlined />, label: '退出登录', disabled: logoutBusy },
+            ], onClick: ({ key }) => {
+              if (key === 'password' && passwordApi) {
+                setPasswordDialog(true);
+                return;
+              }
               if (key !== 'logout' || logoutBusy) return;
               setLogoutBusy(true);
               setLogoutError(null);
@@ -823,6 +868,8 @@ function DashboardWorkspace() {
             </Button>
           </Dropdown> : <div className="dashboard-account-signed-out"><Avatar size={32} icon={<UserOutlined />} /><span>未登录</span></div>}
           {logoutError ? <p role="alert">{logoutError}</p> : null}
+          {passwordApi && passwordDialog && <SeatSelfPasswordDialog
+            api={passwordApi} onClose={() => setPasswordDialog(false)} />}
         </div>
       </aside>
 
