@@ -688,7 +688,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     }).catch(() => undefined);
   }, [closing, opening, overlayReportIdentity, reportOverlayEvent]);
 
-  const handleSopLayoutChange = useCallback(() => {
+  const handleIntakeLayoutChange = useCallback(() => {
     if (layoutReady) requestQueryLayout(phaseRef.current, resultCountRef.current);
   }, [layoutReady, requestQueryLayout]);
 
@@ -2514,8 +2514,8 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
                 }}
               />
             ) : undefined}
-            intakeSop={intake ? { event: sopCandidates, manualEntry: manualSopControl, manualError: manualSopError,
-              onLayoutChange: handleSopLayoutChange,
+            intake={intake ? { contextId: intakeContextIdRef.current, event: sopCandidates, manualEntry: manualSopControl, manualError: manualSopError,
+              onLayoutChange: handleIntakeLayoutChange,
               onEditQuestion: () => {
                 cancelScheduledResultFocus();
                 focusQueryInput();

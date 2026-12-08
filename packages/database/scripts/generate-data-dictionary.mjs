@@ -69,12 +69,14 @@ const QUERIES = {
     FROM pg_namespace n
     WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
     ORDER BY n.nspname`,
-  // information_schema is the acceptance source, so the counts in the index come from here
-  // rather than from a pg_class query that might classify partitioned tables differently.
-  relations: `SELECT table_schema AS schema, table_name AS name, table_type AS kind
-    FROM information_schema.tables
-    WHERE table_schema NOT LIKE 'pg\\_%' AND table_schema <> 'information_schema'
-    ORDER BY table_schema, table_name`,
+  relations: `SELECT n.nspname AS schema, c.relname AS name,
+      CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+        WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'BASE TABLE' END AS kind
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r','p','v','m','f')
+      AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
+    ORDER BY n.nspname, c.relname`,
   columns: `SELECT n.nspname AS schema,
       c.relname AS relation,
       a.attname AS name,
@@ -222,7 +224,7 @@ function renderIndex(schemas, catalog) {
     return {
       schema,
       tables: relations.filter(row => row.kind === 'BASE TABLE').length,
-      views: relations.filter(row => row.kind !== 'BASE TABLE').length,
+      views: relations.filter(row => row.kind === 'VIEW' || row.kind === 'MATERIALIZED VIEW').length,
       functions: catalog.functions.filter(row => row.schema === schema).length,
       triggers: catalog.triggers.filter(row => row.schema === schema).length,
       columns: catalog.columns.filter(row => row.schema === schema).length,

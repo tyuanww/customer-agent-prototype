@@ -1,9 +1,74 @@
-import { randomUUID } from 'node:crypto';
-import { buildBm25Index, characterUnigramBigramTerms, rankBm25 } from '@customer-agent/retrieval-core';
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { buildBm25Index, characterUnigramBigramTerms, rankBm25, type Bm25Index } from '@customer-agent/retrieval-core';
 import { emptyIntakeQueryContext, isIntakeQueryConditionRequest, type IntakeQueryConditionRequest, type IntakeQueryView, type IntakeQueryRow, type IntakeQueryInvalidationEvent, type IntakeSopCandidatesEvent } from '../shared/content-intake-query';
 import { SopCandidateSearch, type OpenSopCandidate } from './sop-candidate-search';
 import { loadIntakeAccess, loadIntakeVocabulary } from './content-intake-access';
 import { ContentIntakeUsage, IntakeUsageError, type IntakeCatalog, type IntakeUsageSession } from './content-intake-usage';
+import { conflictsWithPackaging, questionPackagingState } from './faq-packaging-applicability';
+
+type FaqSnapshot = NonNullable<ReturnType<IntakeCatalog['read']>>;
+type FaqIndex = Pick<FaqSnapshot, 'releaseId' | 'contextGeneration' | 'scopes'> & {
+  digest: string;
+  index: Bm25Index;
+};
+const faqQuestionPhrases = /我想(?:要|问(?:一下)?)?|请问|您好|你好|怎么(?:样|办(?:理)?)?|怎样|如何|是否|能不能|能否|可不可以|可以|更换|替换|更改|修改|办理|商品|产品|问题|的|了|吗|呢|么/gu;
+const faqQuestionWords = new Set([
+  'a', 'an', 'and', 'are', 'at', 'be', 'can', 'change', 'could', 'do', 'does', 'for', 'from', 'how',
+  'i', 'in', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'please', 'replace', 'should', 'the', 'this',
+  'to', 'what', 'when', 'where', 'with', 'would', 'you', 'your',
+]);
+const faqWords = /\p{Script=Han}+|[\p{Script=Latin}\p{Nd}]+(?:[._-][\p{Script=Latin}\p{Nd}]+)*/gu;
+
+function* faqMatchTerms(text: string): Generator<string> {
+  // BM25 compacts boundaries for scoring. Evidence must keep them, including
+  // where a general phrase such as 怎么更换 was removed.
+  const normalized = text.normalize('NFKC').toLowerCase().replace(faqQuestionPhrases, ' ');
+  for (const [word] of normalized.matchAll(faqWords)) {
+    if (/^\p{Script=Han}/u.test(word)) {
+      let previous = '';
+      for (const character of word) {
+        if (previous) yield previous + character;
+        previous = character;
+      }
+    } else if (!/^.$/u.test(word) && !faqQuestionWords.has(word)) {
+      yield word;
+    }
+  }
+}
+
+function hasFaqMatch(text: string, evidence: ReadonlySet<string>): boolean {
+  for (const term of faqMatchTerms(text)) {
+    if (evidence.has(term)) return true;
+  }
+  return false;
+}
+
+function faqIndexFor(snapshot: FaqSnapshot, cached: FaqIndex | null): FaqIndex {
+  // Keep the synchronous work budget independent of the transport budget.
+  if (snapshot.faq.length > 5000) throw new IntakeUsageError('LIMIT');
+  let indexBytes = 0;
+  const inputs = snapshot.faq.map(({ sourceId, entry }) => {
+    const questions = entry.questions.filter(q => q.active).map(q => q.text);
+    indexBytes += Buffer.byteLength(entry.title + entry.answerText + questions.join('\n'));
+    return { sourceId, entryId: entry.businessEntryId,
+      question: [entry.title, ...questions].join('\n'), answer: entry.answerText };
+  });
+  if (indexBytes > 2 * 1024 * 1024) throw new IntakeUsageError('LIMIT');
+
+  // Row order breaks BM25 ties. Hash the ordered inputs with their entry identities
+  // so served rows can change within one release without reusing obsolete scores.
+  const digest = createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+  const { releaseId, contextGeneration, scopes } = snapshot;
+  if (cached?.releaseId === releaseId && cached.contextGeneration === contextGeneration
+    && cached.digest === digest && isDeepStrictEqual(cached.scopes, scopes)) return cached;
+
+  const index = buildBm25Index(inputs.map(({ question, answer }, i) => ({
+    id: String(i).padStart(8, '0'),
+    fields: [{ name: 'question', text: question }, { name: 'answer', text: answer }],
+  })), characterUnigramBigramTerms);
+  return { releaseId, contextGeneration, scopes, digest, index };
+}
 
 /** One Query window's context. Discovery is a menu, never a qualification.
  * Every search obtains a fresh complete qualified snapshot. Only the displayed
@@ -19,6 +84,7 @@ export class ContentIntakeQuery {
   private context: IntakeQueryView = emptyIntakeQueryContext();
   private faqMenuError: IntakeUsageError | null = null;
   private shown: { catalog: IntakeCatalog; keys: Set<string>; contextId: string } | null = null;
+  private faqIndex: FaqIndex | null = null;
   private menuDeadline = 0;
   private namesDeadline = 0;
   private epoch: number;
@@ -40,6 +106,7 @@ export class ContentIntakeQuery {
       const affected = this.shown;
       this.copyRequest?.abort(); this.copyRequest = null;
       this.shown = null;
+      this.faqIndex = null;
       // A refresh failure is returned to its caller; expiry of an older catalog
       // must not be attributed to a replacement search that has not completed.
       if (affected) for (const listener of this.listeners) listener({ reason: event, contextId: affected.contextId });
@@ -60,6 +127,7 @@ export class ContentIntakeQuery {
   }
   async access(shopId?: string): Promise<IntakeQueryView> {
     this.cancel();
+    this.faqIndex = null;
     const previous = this.context; this.context = emptyIntakeQueryContext();
     this.discovery?.abort();
     const controller = new AbortController(); this.discovery = controller;
@@ -170,39 +238,47 @@ export class ContentIntakeQuery {
   }
   async search(queryText: string, contextId: string = randomUUID()): Promise<IntakeQueryRow[]> {
     this.cancel();
-    this.assertMenu();
     const generation = this.generation;
-    if (!this.sopUsage || this.context.workflow?.filters) void this.sopCandidates?.discover(queryText, contextId);
-    if (this.faqMenuError) throw this.faqMenuError;
-    const catalog = await this.usage.refresh();
-    if (this.disposed || generation !== this.generation) throw new IntakeUsageError('STALE');
-    const snapshot = catalog.read();
-    if (!snapshot) throw new IntakeUsageError('EXPIRED');
-    // Bound Main's synchronous work independently of the transport budget.
-    // Refuse the whole query, never silently truncate the authorized catalog.
-    const indexBytes = snapshot.faq.reduce((sum, { entry }) => sum + Buffer.byteLength(
-      entry.title + entry.answerText + entry.questions.filter(q => q.active).map(q => q.text).join('\n')), 0);
-    if (snapshot.faq.length > 5000 || indexBytes > 2 * 1024 * 1024) throw new IntakeUsageError('LIMIT');
-    const indexedRows = snapshot.faq.map((row, i) => ({ id: String(i).padStart(8, '0'), row }));
-    const index = buildBm25Index(indexedRows.map(({ id, row }) => ({ id, fields: [
-      { name: 'question', text: [row.entry.title, ...row.entry.questions.filter(q => q.active).map(q => q.text)].join('\n') },
-      { name: 'answer', text: row.entry.answerText },
-    ] })), characterUnigramBigramTerms);
-    const hits = rankBm25(characterUnigramBigramTerms(queryText), index,
-      { k1: 1.2, b: 0.75, fieldWeights: [{ field: 'question', weight: 3 }, { field: 'answer', weight: 1 }] }).slice(0, 3);
-    const byKey = new Map(indexedRows.map(({ id, row }) => [id, row]));
-    const rows: IntakeQueryRow[] = hits.map((hit, i) => {
-      const { entry, key } = byKey.get(hit.id)!;
-      return { kind: 'intake', key, rank: (i + 1) as 1 | 2 | 3, title: entry.title,
-        answerText: entry.answerText, applicabilityNote: entry.applicabilityNote, riskNote: entry.riskNote,
-        releaseId: snapshot.releaseId, validUntil: snapshot.validUntil };
-    });
-    // Yield so already-queued cancellation/session/expiry signals take effect.
-    await new Promise<void>(resolve => setImmediate(resolve));
-    if (this.disposed || generation !== this.generation) throw new IntakeUsageError('STALE');
-    if (!catalog.read()) throw new IntakeUsageError('EXPIRED');
-    this.shown = { catalog, keys: new Set(rows.map(row => row.key)), contextId };
-    return rows;
+    try {
+      this.assertMenu();
+      if (!this.sopUsage || this.context.workflow?.filters) void this.sopCandidates?.discover(queryText, contextId);
+      if (this.faqMenuError) throw this.faqMenuError;
+      const catalog = await this.usage.refresh();
+      if (this.disposed || generation !== this.generation) throw new IntakeUsageError('STALE');
+      const snapshot = catalog.read();
+      if (!snapshot) throw new IntakeUsageError('EXPIRED');
+      // The new catalog now owns the expiry event. Drop the older index if this
+      // search is interrupted before publishing its replacement.
+      const cached = this.faqIndex;
+      this.faqIndex = null;
+      const candidate = faqIndexFor(snapshot, cached);
+      const evidence = new Set(faqMatchTerms(queryText));
+      const hits = evidence.size === 0 ? [] : rankBm25(characterUnigramBigramTerms(queryText), candidate.index,
+        { k1: 1.2, b: 0.75, fieldWeights: [{ field: 'question', weight: 3 }, { field: 'answer', weight: 1 }] });
+      const packaging = questionPackagingState(queryText);
+      const rows: IntakeQueryRow[] = [];
+      for (const hit of hits) {
+        const { entry, key } = snapshot.faq[Number(hit.id)]!;
+        if (!hasFaqMatch(entry.title, evidence)
+          && !entry.questions.some(q => q.active && hasFaqMatch(q.text, evidence))
+          && !hasFaqMatch(entry.answerText, evidence)) continue;
+        if (packaging !== 'unknown' && conflictsWithPackaging(packaging, entry)) continue;
+        rows.push({ kind: 'intake', key, rank: (rows.length + 1) as 1 | 2 | 3, title: entry.title,
+          answerText: entry.answerText, applicabilityNote: entry.applicabilityNote, riskNote: entry.riskNote,
+          releaseId: snapshot.releaseId, validUntil: snapshot.validUntil });
+        if (rows.length === 3) break;
+      }
+      // Yield so already-queued cancellation/session/expiry signals take effect.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (this.disposed || generation !== this.generation) throw new IntakeUsageError('STALE');
+      if (!catalog.read()) throw new IntakeUsageError('EXPIRED');
+      this.faqIndex = candidate;
+      this.shown = { catalog, keys: new Set(rows.map(row => row.key)), contextId };
+      return rows;
+    } catch (error) {
+      if (generation === this.generation) this.faqIndex = null;
+      throw error;
+    }
   }
   openSopCandidate(key: string) {
     if (!this.sopCandidates) throw new IntakeUsageError('UNAVAILABLE');

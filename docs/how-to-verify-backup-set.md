@@ -45,7 +45,7 @@ node scripts/ops/backup-set.mjs verify "$backup_set"
 CUSTOMER_AGENT_RESTORE_EVIDENCE_FILE=/controlled/path/restore-evidence.json   scripts/ops/customer-agent-restore-drill.sh "$backup_set"
 ```
 
-恢复默认停止并清理它自己创建的临时集群。只有诊断需要时才设置 `CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW=1`，随后按证据中的精确路径人工核查并清理，不能清理其他集群。
+恢复在临时集群的独立 Unix socket 上，以原库名重建数据库并恢复库级权限。恢复结束后默认停止并清理这个集群。只有诊断需要时才设置 `CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW=1`，随后按证据中的精确路径核查并清理。
 
 核对证据中的 `status`、`verifierStatus`、迁移数、对象数、receipt 数、RPO、恢复耗时和 `scratchCleaned`。必须读取实际证据，不只看 shell 退出码。角色口令与服务环境配置另行恢复，应用启动、登录、查询、权限撤销和对象消费应继续在隔离环境验收。
 

@@ -1339,10 +1339,15 @@ export async function verifyBackupSet(setDirectory, options = {}) {
     }
   }
   if (options.pgBin) {
-    run(path.join(options.pgBin, 'pg_restore'), ['--list', path.join(setRoot, DATABASE_DUMP_FILE)], {
+    const archive = run(path.join(options.pgBin, 'pg_restore'), ['--create', '--list', path.join(setRoot, DATABASE_DUMP_FILE)], {
       code: 'DATABASE_DUMP_INVALID',
       timeout: 60_000,
+      environment: { ...process.env, LC_ALL: 'C' },
     });
+    const database = /^\d+; \d+ \d+ DATABASE - (\S+) (\S+)$/mu.exec(archive);
+    if (database?.[1] !== manifest.databaseName || database?.[2] !== manifest.database.databaseOwner) {
+      fail('DATABASE_DUMP_INVALID', 'Archive database identity differs from manifest');
+    }
   }
   return Object.freeze({
     directory: setRoot,
@@ -2621,6 +2626,9 @@ export async function restoreDrill(options = {}) {
   }
   const requestedCandidateRelease = candidateRelease ? path.resolve(candidateRelease) : null;
   const verified = await verifyBackupSet(path.resolve(requested), { pgBin });
+  if (['postgres', 'template0', 'template1'].includes(verified.manifest.databaseName)) {
+    fail('DATABASE_DUMP_INVALID', 'Archive database name is reserved by the scratch cluster');
+  }
   const started = Date.now();
   const startedAt = utcNow();
   let scratch = null;
@@ -2702,20 +2710,14 @@ export async function restoreDrill(options = {}) {
       '--dbname', 'postgres',
       '--file', path.join(verified.directory, ROLES_FILE),
     ], { code: 'ROLE_RESTORE_FAILED', timeout: 5 * 60_000 });
-    restoredDatabase = `customer_agent_restore_${randomBytes(6).toString('hex')}`;
-    run(path.join(pgBin, 'createdb'), [
-      ...restoreClusterArguments(cluster),
-      '--owner', verified.manifest.database.databaseOwner,
-      '--encoding', 'UTF8',
-      '--template', 'template0',
-      restoredDatabase,
-    ], { code: 'DATABASE_CREATE_FAILED', timeout: 60_000 });
+    restoredDatabase = verified.manifest.databaseName;
     run(path.join(pgBin, 'pg_restore'), [
       '--exit-on-error',
+      '--create',
       '--host', cluster.socket,
       '--port', String(cluster.port),
       '--username', verified.manifest.database.databaseOwner,
-      '--dbname', restoredDatabase,
+      '--dbname', 'postgres',
       path.join(verified.directory, DATABASE_DUMP_FILE),
     ], { code: 'DATABASE_RESTORE_FAILED', timeout: 30 * 60_000 });
     sourceVerification = await verifyRestoredDatabase(

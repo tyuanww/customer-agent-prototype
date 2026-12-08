@@ -46,11 +46,13 @@
 | `request_key` | `text` | 否 |  |  |
 | `request_hash` | `text` | 否 |  |  |
 | `response` | `jsonb` | 否 |  |  |
+| `contract_view` | `text` | 否 | `'legacy'::text` |  |
 
 约束：
 
 | 名称 | 类型 | 定义 |
 | --- | --- | --- |
+| `receipts_contract_view_check` | C | CHECK ((contract_view = ANY (ARRAY['legacy'::text, 'graph'::text, 'resource-disable'::text]))) |
 | `receipts_pkey` | P | PRIMARY KEY (actor_user_id, operation, request_key) |
 | `receipts_request_key_check` | C | CHECK (((length(request_key) >= 1) AND (length(request_key) <= 128))) |
 
