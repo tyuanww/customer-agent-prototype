@@ -303,16 +303,6 @@ export function dashboardStructureBoundaryPx(input: {
   return input.expandedWidth;
 }
 
-export function renderedDashboardNavWidth(input: {
-  phase: DashboardNavPhase;
-  expandedWidth: number;
-  collapsedWidth: number;
-  previewWidth?: number | null;
-  resizing?: boolean;
-}): number {
-  return dashboardStructureBoundaryPx(input);
-}
-
 export function resolveDashboardSeparatorAria(input: {
   phase: DashboardNavPhase;
   visualWidth: number;

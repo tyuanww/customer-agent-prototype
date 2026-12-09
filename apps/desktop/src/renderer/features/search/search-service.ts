@@ -113,15 +113,11 @@ function isValidScriptFixture(value: unknown): value is ScriptFixture {
   return hasEntityAnchor;
 }
 
-function fixtureSignature(script: ScriptFixture): string {
-  return JSON.stringify(script);
-}
-
 function rejectConflictingScriptIds(scripts: readonly ScriptFixture[]): ScriptFixture[] {
   const firstSignature = new Map<string, string>();
   const conflicts = new Set<string>();
   for (const script of scripts) {
-    const signature = fixtureSignature(script);
+    const signature = JSON.stringify(script);
     const previous = firstSignature.get(script.scriptId);
     if (previous === undefined) {
       firstSignature.set(script.scriptId, signature);
@@ -134,9 +130,7 @@ function rejectConflictingScriptIds(scripts: readonly ScriptFixture[]): ScriptFi
 
 type QueryFeatures = {
   normalized: string;
-  coreOrNormalized: string;
   compact: string;
-  compactLen: number;
   tokens: string[];
   bigrams: string[];
   trigrams: string[];
@@ -249,9 +243,7 @@ function buildQueryFeatures(normalizedQuery: string): QueryFeatures {
   const coreOrNormalized = queryCore || normalizedQuery;
   return {
     normalized: normalizedQuery,
-    coreOrNormalized,
     compact: coreOrNormalized.replace(/\s+/g, ''),
-    compactLen: Math.max(coreOrNormalized.replace(/\s+/g, '').length, 1),
     tokens: tokensOf(queryCore),
     bigrams: unique(ngrams(coreOrNormalized, 2).filter((gram) => !STOP_TOKENS.has(gram))),
     trigrams: unique(ngrams(coreOrNormalized, 3)),
@@ -288,7 +280,7 @@ function scoreAgainstVariant(features: QueryFeatures, variant: string): number {
   const trigramRecall = recall(features.trigrams, variantTrigrams);
   const tokenScore = jaccard(features.tokens, tokensOf(variantCore)) * 20;
   const lcs = longestCommonSubstring(features.compact, variantCoreOrNormalized);
-  const lcsScore = Math.min(lcs / features.compactLen, 1) * 28;
+  const lcsScore = Math.min(lcs / features.compact.length, 1) * 28;
 
   const fuzzy = bigramRecall * 32 + trigramRecall * 22 + tokenScore + lcsScore;
   const score = Math.max(substring, fuzzy);

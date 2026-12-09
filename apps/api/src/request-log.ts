@@ -32,7 +32,6 @@ export type ApiAccessLogRecord = Readonly<{
 export type ApiAccessLogSink = (line: string) => void;
 
 type RequestContext = {
-  requestId: string;
   actorHash: string | null;
   logHash: Readonly<{ version: string; key: string }>;
 };
@@ -45,11 +44,10 @@ const requestContext = new AsyncLocalStorage<RequestContext>();
  * onResponse runs.
  */
 export function runWithRequestContext<T>(
-  requestId: string,
   logHash: Readonly<{ version: string; key: string }>,
   work: () => T,
 ): T {
-  return requestContext.run({ requestId, actorHash: null, logHash }, work);
+  return requestContext.run({ actorHash: null, logHash }, work);
 }
 
 /** Records the authenticated actor for the in-flight request. No-op outside a tracked request. */
@@ -59,10 +57,6 @@ export function recordRequestActor(userId: string): void {
   // First successful authentication wins; a route that authenticates twice must not
   // overwrite the identity the response is about to be reported against.
   store.actorHash = hmacSafeValue(`actor:${userId}`, store.logHash.version, store.logHash.key);
-}
-
-export function currentRequestId(): string | null {
-  return requestContext.getStore()?.requestId ?? null;
 }
 
 export function currentRequestActorHash(): string | null {
