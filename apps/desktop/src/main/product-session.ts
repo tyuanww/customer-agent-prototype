@@ -74,7 +74,7 @@ export class ProductSession {
       job: this.token && this.user ? this.job : null };
   }
   enableRemoteJobObservation(): void { this.remoteJob = true; }
-  private async observeJob(userId: string, token: StoredSession): Promise<SessionJobView> {
+  private async observeJob(userId: string, token: StoredSession, signal?: AbortSignal): Promise<SessionJobView> {
     let snapshot: JobSnapshot | null = null;
     let localUnavailable = false;
     try { snapshot = await this.jobSnapshotFor(userId); }
@@ -82,7 +82,7 @@ export class ProductSession {
     if (snapshot || !this.remoteJob) return observeSessionJob(snapshot, localUnavailable ? 'unavailable' : 'missing');
     try {
       const { value } = await this.http.request('/v1/auth/job', {
-        token: token.access_token, timeoutMs: 8_000,
+        token: token.access_token, signal, timeoutMs: 8_000,
       });
       const parsed = parseRosterJobResponse(value);
       if (!parsed) return observeSessionJob(null, 'unavailable');
@@ -117,7 +117,7 @@ export class ProductSession {
     const observation = ++this.jobObservation;
     this.acceptedJobObservation = observation;
     this.expiry = setTimeout(() => { if (this.token === token) this.invalidate(); }, remaining); this.expiry.unref?.();
-    const job = await this.observeJob(user.userId, token);
+    const job = await this.observeJob(user.userId, token, signal);
     if (this.token === token && (signal.aborted || Date.parse(token.expires_at) <= Date.now())) this.invalidate();
     if (signal.aborted || token !== this.token) throw new ProductHttpError('STALE');
     if (observation === this.acceptedJobObservation) this.job = job;
@@ -217,7 +217,8 @@ export class ProductSession {
     if (this.token) return this.status();
     const cleared = this.invalidate(); if (!cleared.ok) return cleared;
     const epoch = this.epoch; const operation = new AbortController(); this.operation = operation;
-    const deadline = setTimeout(() => operation.abort(), 120_000);
+    const timeout = new ProductHttpError('UNAVAILABLE');
+    const deadline = setTimeout(() => operation.abort(timeout), 120_000);
     let exchangedToken: string | undefined;
     try {
       const createAuthorization = async () => {
@@ -249,15 +250,28 @@ export class ProductSession {
         return installed;
       }
     } catch (error) {
-      if (epoch !== this.epoch || this.operation !== operation) return productFailure('STALE', epoch);
-      const failure = this.fail(error, epoch);
-      if (exchangedToken) {
-        try { await this.http.request('/v1/auth/logout', { token: exchangedToken, method: 'POST' }); }
-        catch { /* Local state is already blocked; remote token expires within 15 minutes. */ }
+      const reason: unknown = operation.signal.reason;
+      const interruption = reason instanceof ProductHttpError ? reason : undefined;
+      const current = epoch === this.epoch && this.operation === operation;
+      const failure = current
+        ? this.fail(interruption ?? error, epoch)
+        : productFailure(interruption?.code ?? 'STALE', epoch);
+      if ((current || interruption) && exchangedToken) {
+        // Local state is already blocked; on network failure the token expires on the server.
+        await this.revokeRetiredToken(exchangedToken);
       }
       return failure;
     }
     finally { clearTimeout(deadline); operation.abort(); if (this.operation === operation) this.operation = null; }
+  }
+  private async revokeRetiredToken(token: string): Promise<boolean> {
+    if (this.token?.access_token === token) return true;
+    try {
+      await this.http.request('/v1/auth/logout', { token, method: 'POST' });
+      return true;
+    } catch {
+      return false;
+    }
   }
   async logout(): Promise<ProductSessionResult> {
     for (const listener of this.logoutListeners) {
@@ -267,9 +281,8 @@ export class ProductSession {
       }
     }
     const token = this.token?.access_token; const local = this.invalidate();
-    if (token) {
-      try { await this.http.request('/v1/auth/logout', { token, method: 'POST' }); }
-      catch { return productFailure('UNAVAILABLE', local.sessionEpoch); }
+    if (token && !await this.revokeRetiredToken(token)) {
+      return productFailure('UNAVAILABLE', local.sessionEpoch);
     }
     return local;
   }

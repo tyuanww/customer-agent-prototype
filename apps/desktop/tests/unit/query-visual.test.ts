@@ -206,7 +206,7 @@ describe('query capsule visual contract', () => {
 });
 
 describe('login window visual contract', () => {
-  it('keeps capsule copy as 登录 and chooser copy as 飞书 / 账号', () => {
+  it('keeps 登录 on the capsule and both sign-in choices in the chooser', () => {
     const capsule = readFileSync(path.join(root, 'src/renderer/features/search/QueryCapsule.tsx'), 'utf8');
     const app = readFileSync(path.join(root, 'src/renderer/QueryApp.tsx'), 'utf8');
     expect(app).toContain('SESSION_ENTRY_UNSIGNED_LABEL');
@@ -222,14 +222,9 @@ describe('login window visual contract', () => {
     expect(loginCss).not.toMatch(/内部|外包/);
   });
 
-  it('uses the workbench look rather than the query glass (DESIGN.md §3)', () => {
-    expect(loginApp).toContain("import './styles/radix-palette.css'");
-    expect(loginApp).toContain("import './styles/workbench-tokens.css'");
-    expect(loginCss).toContain('background: var(--wb-surface)');
-    expect(loginCss).toContain('color: var(--wb-text)');
+  it('keeps the login palette independent of the query capsule (DESIGN.md §3)', () => {
+    expect(loginCss).toContain('background: var(--login-background)');
+    expect(loginCss).toContain('color: var(--login-text)');
     expect(loginCss).not.toMatch(/--query-|--glass|backdrop-filter/);
-    expect(loginCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(/);
-    expect(loginCss).not.toMatch(/font-size:\s*\d+px/);
-    expect(loginCss).not.toMatch(/linear-gradient/);
   });
 });

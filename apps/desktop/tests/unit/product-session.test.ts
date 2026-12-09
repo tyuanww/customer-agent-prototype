@@ -157,6 +157,42 @@ describe('product session lifetime', () => {
     expect(await f.session.login()).toMatchObject({ ok: false, code: 'CANCELLED' });
     expect(f.session.view().signedIn).toBe(false);
   });
+  it('reports an expired attempt as retryable and can establish a new session', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    f.window.open.mockImplementationOnce(async (_url, operation) => {
+      await new Promise<void>(resolve => operation.signal.addEventListener('abort', () => resolve(), { once: true }));
+    });
+    const expired = f.session.login();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await expect(expired).resolves.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(f.session.view().signedIn).toBe(false);
+    await expect(f.session.login()).resolves.toMatchObject({ ok: true, signedIn: true });
+    await f.session.logout();
+  });
+  it('cancels during job lookup and revokes the token that was already exchanged', async () => {
+    const f = fixture();
+    f.session.enableRemoteJobObservation();
+    let cancel: (() => void) | undefined;
+    f.window.open.mockImplementationOnce(async (_url, operation) => {
+      cancel = () => operation.abort(new ProductHttpError('CANCELLED'));
+    });
+    const request = f.session.http.request.bind(f.session.http);
+    let observingJob = false;
+    vi.spyOn(f.session.http, 'request').mockImplementation((path, options) => {
+      if (path !== '/v1/auth/job') return request(path, options);
+      observingJob = true;
+      return new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    });
+    const login = f.session.login();
+    await vi.waitFor(() => expect(observingJob).toBe(true));
+    cancel?.();
+    await expect(login).resolves.toMatchObject({ ok: false, code: 'CANCELLED' });
+    expect(f.session.view().signedIn).toBe(false);
+    expect(f.requests).toContainEqual(expect.objectContaining({ path: '/v1/auth/logout' }));
+  });
   it('keeps a delayed old status below the newly logged-in epoch', async () => {
     const f = fixture(); await f.session.login();
     const real = f.session.http.request.bind(f.session.http); let finish!: () => void;

@@ -367,7 +367,7 @@ PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测�
 
 | 你想证明 | 命令 |
 | --- | --- |
-| chooser 白名单、系统浏览器外开与飞书/账号文案 | `pnpm --filter @customer-agent/desktop exec vitest run tests/unit/product-login-window.test.ts tests/component/LoginApp.test.tsx tests/e2e/product-session.spec.ts` |
+| chooser 白名单、系统浏览器外开与飞书/账号文案 | `pnpm --filter @customer-agent/desktop exec vitest run tests/unit/product-login-window.test.ts tests/component/LoginApp.test.tsx` |
 
 ## 合成产品会话接入（D1）
 
@@ -375,7 +375,7 @@ PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测�
 
 Query 的「登录」打开独立受控登录窗（窗标题「登录」）。飞书走系统浏览器（校验后 `openExternal`），账号仍在本窗提交；打开浏览器后再点取消会中止会话交换。成功以 `exchange` 拿到产品会话为准，返回后显示 `{操作者姓名} · 退出`（飞书 `name`，否则用户 id；禁止把 `owner` / `agent` / `coach` 画在查询主路径），悬停可见到期时间；退出立即清除本地会话并尝试远端撤销。加密存储不可用时不登录、不落明文。未登录时输入框占位「登录后查询话术」，点查询不再另写一条「请先合成登录」notice。未登录时点胶囊 Dashboard 图标同样先走「登录」，成功后才打开工作台；取消则不打开。右键 / Tray / 程序坞仍直接打开工作台。失效与失败仍显示在输入框下（危险色）。恢复已登录会话不得残留红字。D2 起登录后可查询复制；不得再写成 D1 之后仍未接通搜索。打包态若设置上述环境变量会拒启；产品远端验收走 userData `synthetic-stack.json`，见 [办公机远端](how-to-office-machine-product-remote.md)，不是这条开发态 env。
 
-自动化窗口验收：`pnpm --filter @customer-agent/desktop build` 后运行 `pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/product-session.spec.ts`。该测试使用真实 Electron 与合成 HTTP double，校验加密文件生命周期、Query 状态及 token 不跨 preload；不等于真实身份、PG 整链或人工/Windows 验收。
+自动化窗口验收：`pnpm --filter @customer-agent/desktop build` 后运行 `pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/product-session.spec.ts`。该测试使用真实 Electron 和合成 HTTP 服务。它覆盖登录窗先出现、飞书和账号成功后进入软件、失败和取消时不打开业务窗口，并校验加密文件生命周期、Query 状态和凭据隔离；不等于真实身份、PG 整链或人工/Windows 验收。
 
 ### D2 合成查询与复制验证
 

@@ -58,6 +58,10 @@ const mocks = vi.hoisted(() => {
 vi.mock('electron', () => ({
   BrowserWindow: mocks.BrowserWindow,
   ipcMain: mocks.ipcMain,
+  screen: {
+    getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+    getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
+  },
   session: mocks.session,
   shell: mocks.shell,
 }));
@@ -172,6 +176,7 @@ describe('createLoginWindow', () => {
     const { opened, choose } = openWindow({ openExternal });
     expect(await choose()).toEqual({ ok: true });
     expect(openExternal).toHaveBeenCalledWith(authorize);
+    expect(mocks.windowInstance.setAlwaysOnTop).toHaveBeenLastCalledWith(false);
     expect(JSON.stringify(mocks.loadURL.mock.calls)).not.toContain('/authorize');
     expect(JSON.stringify(mocks.loadURL.mock.calls)).not.toContain('/v1/auth/callback');
     await opened;
