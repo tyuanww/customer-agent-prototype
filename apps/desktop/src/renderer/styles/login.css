@@ -153,6 +153,7 @@ html[data-role='login'] #root {
 }
 
 .login-password-field .login-input {
+  display: block;
   padding-inline-end: 46px;
 }
 
@@ -176,7 +177,6 @@ html[data-role='login'] #root {
 }
 
 .login-button {
-  position: relative;
   min-height: 44px;
   border: 1px solid transparent;
   border-radius: 999px;
@@ -195,13 +195,6 @@ html[data-role='login'] #root {
 .login-window :is(.login-button, .login-input, .login-password-toggle):focus-visible {
   outline: 2px solid var(--login-focus);
   outline-offset: 2px;
-}
-
-.login-launch-icon {
-  position: absolute;
-  inset-inline-end: 14px;
-  opacity: .68;
-  transform: rotate(45deg);
 }
 
 .login-actions {
@@ -243,6 +236,16 @@ html[data-role='login'] #root {
   border-radius: 8px;
   background: var(--login-error-bg);
   color: var(--login-danger);
+}
+
+.login-account-error {
+  min-block-size: 1.5em;
+  padding: 0 8px;
+  font-size: 0.8125rem;
+}
+
+.login-account-error:empty {
+  background: transparent;
 }
 
 .login-hero {
@@ -358,9 +361,19 @@ html[data-role='login'] #root {
   }
 }
 
-@media (max-height: 520px) {
+@media (max-height: 600px) {
   .login-form-side {
-    padding-block: 8px;
+    padding-block: 18px;
+  }
+
+  .login-card {
+    margin-block: 16px 8px;
+  }
+}
+
+@media (max-height: 550px) {
+  .login-form-side {
+    padding-block: 7px;
   }
 
   .login-wordmark img {
@@ -368,21 +381,50 @@ html[data-role='login'] #root {
   }
 
   .login-card {
-    gap: 10px;
-    margin-block: 8px 0;
-    padding-block: 12px;
+    gap: 7px;
+    margin-block: 6px 0;
+    padding-block: 8px;
   }
 
-  .login-form,
-  .login-divider {
-    gap: 7px;
+  .login-form {
+    gap: 5px;
   }
 
   .login-field {
-    gap: 4px;
+    gap: 3px;
+  }
+
+  .login-input,
+  .login-button {
+    min-height: 36px;
+  }
+
+  .login-password-toggle {
+    width: 32px;
+    height: 32px;
   }
 
   .login-divider {
-    margin-block: 4px;
+    display: none;
+  }
+
+  .login-divider + .login-button {
+    margin-block-start: 6px;
+  }
+
+  .login-window .login-support {
+    margin-block-start: 7px;
+  }
+}
+
+@media (max-height: 340px) {
+  .login-form-side {
+    padding-block: 3px;
+  }
+
+  .login-card {
+    gap: 5px;
+    margin-block-start: 4px;
+    padding-block: 4px;
   }
 }
