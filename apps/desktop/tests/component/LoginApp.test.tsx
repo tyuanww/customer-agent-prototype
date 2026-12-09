@@ -79,8 +79,7 @@ describe('LoginApp', () => {
     fireEvent.click(screen.getByRole('button', { name: '登录' }));
     expect(submitAccount).toHaveBeenCalledWith('synthetic_agent', 'nope');
     expect(await screen.findByRole('alert')).toHaveTextContent('账号或密码不正确，请重试。');
-    expect(screen.getByText('忘记密码？请联系管理员，提供登录名。管理员核验身份后会重置密码。')).toBeVisible();
-    expect(screen.getByText('没有账号？请联系管理员开通。')).toBeVisible();
+    expect(screen.getByText('没有账号或忘记密码，请联系管理员。')).toBeVisible();
     expect(screen.getByRole('button', { name: '飞书登录' })).toBeEnabled();
   });
 

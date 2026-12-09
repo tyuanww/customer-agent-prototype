@@ -28,14 +28,16 @@ const mocks = vi.hoisted(() => {
     on: vi.fn(),
   };
   const getFocusedWindow = vi.fn((): unknown => null);
+  const getAllWindows = vi.fn((): unknown[] => [windowInstance]);
   const BrowserWindow = Object.assign(vi.fn(function MockBrowserWindow() {
     return windowInstance;
-  }), { getFocusedWindow });
+  }), { getAllWindows, getFocusedWindow });
   return {
     handlers,
     loadURL,
     webContents,
     windowInstance,
+    getAllWindows,
     getFocusedWindow,
     BrowserWindow,
     ipcMain: {
@@ -93,6 +95,7 @@ beforeEach(() => {
   mocks.webContents.isDestroyed.mockReturnValue(false);
   mocks.getFocusedWindow.mockReset();
   mocks.getFocusedWindow.mockReturnValue(null);
+  mocks.getAllWindows.mockReturnValue([mocks.windowInstance]);
   mocks.shell.openExternal.mockClear();
 });
 
@@ -454,9 +457,11 @@ describe('createLoginWindow', () => {
       focus: vi.fn(),
       isDestroyed: vi.fn(() => false),
       isVisible: vi.fn(() => true),
+      isAlwaysOnTop: vi.fn(() => true),
       webContents: previousContents,
     };
     mocks.getFocusedWindow.mockReturnValue(previous);
+    mocks.getAllWindows.mockReturnValue([previous, mocks.windowInstance]);
     const closed = new Map<string, () => void>();
     mocks.windowInstance.once.mockImplementation((event: string, handler: () => void) => {
       closed.set(event, handler);

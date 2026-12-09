@@ -53,7 +53,7 @@ import { SopInstanceWindows } from './sop-instance-windows';
 import { registerSopWindowIpc } from './sop-window-ipc';
 import { sopWorkAreaForQuery } from '../shared/sop-geometry';
 import { applySessionSecurity } from './window-security';
-import { installDesktopShell, type DesktopShell } from './desktop-shell';
+import { installDesktopShell, installMacLoginMenu, type DesktopShell } from './desktop-shell';
 import { applyApplicationIdentity } from './app-identity';
 import { handleDesktopActivate, handleSecondInstance } from './desktop-lifecycle';
 import { notifyDashboardOpenFailure } from './dashboard-open-failure';
@@ -316,6 +316,7 @@ if (!gotLock) {
       const loginFirst = productProfile.mode === 'product-remote'
         || (isTestHarnessEnabled() && process.argv.includes('--demo-e2e-login-first'));
       if (loginFirst && !productSession.view().signedIn) {
+        installMacLoginMenu();
         startupLogin = loginWindow;
         pendingSecondInstance = false;
         app.on('activate', focusStartupLogin);

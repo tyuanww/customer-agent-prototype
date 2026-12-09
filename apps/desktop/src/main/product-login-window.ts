@@ -103,6 +103,8 @@ export function createLoginWindow(
             preload: join(__dirname, '../preload/login.cjs'),
           },
         });
+        if (process.platform === 'win32') window.setMenuBarVisibility(false);
+        window.on('page-title-updated', event => event.preventDefault());
         activeWindow = window;
         let closed = false;
         let handedOff = false;
@@ -370,11 +372,14 @@ async function changeInitialPassword(
   return { ok: false, code: 'CHANGE_UNCERTAIN' };
 }
 
-/** Query is an always-on-top regular macOS window. The login window uses modal-panel level to stay above it. */
 function presentLoginWindow(window: BrowserWindow): void {
   const previous = BrowserWindow.getFocusedWindow();
-  if (process.platform === 'darwin') window.setAlwaysOnTop(true, 'modal-panel');
-  else window.setAlwaysOnTop(true);
+  if (process.platform !== 'darwin') {
+    window.setAlwaysOnTop(true);
+  } else if (BrowserWindow.getAllWindows().some(other => other !== window && other.isVisible() && other.isAlwaysOnTop())) {
+    // A Query window is already above normal macOS windows.
+    window.setAlwaysOnTop(true, 'modal-panel');
+  }
   window.show();
   focusLoginWindow(window);
   window.once('closed', () => restorePreviousFocus(previous, window));

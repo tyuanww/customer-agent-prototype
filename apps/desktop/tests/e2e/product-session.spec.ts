@@ -158,6 +158,16 @@ test('startup shows only the login window until native Feishu authorization succ
     app = launched.app;
     directory = launched.directory;
     const login = await startupChooser(app);
+    if (process.platform === 'darwin') {
+      expect(await app.evaluate(({ BrowserWindow, Menu }) => {
+        const [window] = BrowserWindow.getAllWindows();
+        const menu = Menu.getApplicationMenu()?.items.map(item => item.role ?? item.label);
+        return { title: window.getTitle(), pinned: window.isAlwaysOnTop(), menu };
+      })).toEqual({
+        title: '登录', pinned: false,
+        menu: ['客服话术浮窗', 'filemenu', 'editmenu', 'windowmenu'],
+      });
+    }
     await login.getByRole('button', { name: '飞书登录' }).click();
     const query = await openQuery(app);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
@@ -189,13 +199,37 @@ test('startup keeps a rejected account in the chooser and opens the software aft
     app = launched.app;
     directory = launched.directory;
     const login = await startupChooser(app);
+    if (process.platform === 'win32') {
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isMenuBarVisible())).toBe(false);
+    }
+    const resizeLogin = async (width: number, height: number) => {
+      await launched.app.evaluate(({ BrowserWindow }, size) => {
+        const [window] = BrowserWindow.getAllWindows();
+        window.setContentSize(size.width, size.height);
+      }, { width, height });
+      await expect.poll(() => login.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height]);
+    };
+    const loginView = login.getByRole('main');
+    const help = login.getByText('没有账号或忘记密码，请联系管理员。');
+    await resizeLogin(520, 360);
+    const accountButton = login.getByRole('button', { name: '登录', exact: true });
+    const feishuButton = login.getByRole('button', { name: '飞书登录', exact: true });
+    const initialButtons = [await accountButton.boundingBox(), await feishuButton.boundingBox()];
     await login.getByRole('textbox', { name: '登录名' }).fill('synthetic_agent');
     await login.locator('input[name="password"]').fill('synthetic-rejected');
-    await login.getByRole('button', { name: '登录', exact: true }).click();
+    await accountButton.click();
     await expect(login.getByRole('alert')).toContainText('账号或密码不正确');
+    await expect(login.getByRole('alert')).toBeInViewport({ ratio: 1 });
+    await expect(feishuButton).toBeInViewport({ ratio: 1 });
+    await expect(help).toBeInViewport({ ratio: 1 });
+    expect(await loginView.evaluate(view => view.scrollHeight - view.clientHeight)).toBe(0);
+    expect([await accountButton.boundingBox(), await feishuButton.boundingBox()]).toEqual(initialButtons);
     expect(app.windows()).toEqual([login]);
+    await resizeLogin(960, 560);
+    await expect(help).toBeInViewport({ ratio: 1 });
+    expect(await loginView.evaluate(view => view.scrollHeight - view.clientHeight)).toBe(0);
     await login.locator('input[name="password"]').fill('synthetic-password');
-    await login.getByRole('button', { name: '登录', exact: true }).click();
+    await accountButton.click();
     const query = await openQuery(app);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
     const view = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());

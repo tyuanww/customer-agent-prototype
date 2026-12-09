@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowUpOutlined, EyeInvisibleOutlined, EyeOutlined, ScanOutlined } from '@ant-design/icons';
+import { EyeInvisibleOutlined, EyeOutlined, ScanOutlined } from '@ant-design/icons';
 import type { FirstPasswordRecovery, InitialPasswordChangeResult, LoginAudience, LoginChooserState } from '@shared/login-window';
 import { LoginPoster, LoginWordmark } from './login/LoginBrand';
 import { Button, Card, Input, Label } from './login/primitives';
@@ -188,7 +188,6 @@ function AccountForm({ username, password, error, notice, changeUsername, change
   return <>
     <form className="login-form" method="post" onSubmit={event => { event.preventDefault(); submit(); }}>
       {notice && <p className="login-copy" role="status">{accountNotices[notice]}</p>}
-      {error && <p className="login-error" role="alert" id="account-error">{accountErrors[error]}</p>}
       <div className="login-field">
         <Label htmlFor="login-username">登录名</Label>
         <Input className="login-input" id="login-username" name="username" autoComplete="username"
@@ -209,19 +208,17 @@ function AccountForm({ username, password, error, notice, changeUsername, change
             {visiblePassword ? <EyeInvisibleOutlined aria-hidden /> : <EyeOutlined aria-hidden />}
           </Button>
         </div>
+        <p className="login-error login-account-error" role={error ? 'alert' : undefined} id="account-error">
+          {error && accountErrors[error]}
+        </p>
       </div>
       <Button type="submit" className="login-button login-button-wide">登录</Button>
     </form>
     <div className="login-divider" aria-hidden="true">或</div>
     <Button type="button" variant="outline" className="login-button login-button-wide" onClick={chooseFeishu}>
-      <ScanOutlined aria-hidden />飞书登录<ArrowUpOutlined className="login-launch-icon" aria-hidden />
+      <ScanOutlined aria-hidden />飞书登录
     </Button>
-    {error ? (
-      <div className="login-support">
-        <p>忘记密码？请联系管理员，提供登录名。管理员核验身份后会重置密码。</p>
-        <p>没有账号？请联系管理员开通。</p>
-      </div>
-    ) : <p className="login-support">没有账号或忘记密码，请联系管理员。</p>}
+    <p className="login-support">没有账号或忘记密码，请联系管理员。</p>
   </>;
 }
 

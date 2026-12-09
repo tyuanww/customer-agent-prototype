@@ -84,9 +84,9 @@ function toMenuTemplate(
   });
 }
 
-function installApplicationMenu(actions: DesktopActions, dashboardEnabled: boolean): void {
-  const template = createApplicationMenuModel(process.platform, dashboardEnabled).map(
-    (section): MenuItemConstructorOptions => {
+function installApplicationMenu(actions: DesktopActions | null, dashboardEnabled: boolean): void {
+  const template = createApplicationMenuModel(process.platform, dashboardEnabled).flatMap(
+    (section): MenuItemConstructorOptions | MenuItemConstructorOptions[] => {
       if (section.type === 'role') {
         if (section.role === 'appMenu') {
           app.setAboutPanelOptions({ applicationName: PRODUCT_NAME });
@@ -107,14 +107,18 @@ function installApplicationMenu(actions: DesktopActions, dashboardEnabled: boole
         }
         return { role: section.role };
       }
-      return {
+      return actions ? {
         id: 'customer-agent-menu',
         label: section.label,
         submenu: toMenuTemplate(section.items, actions),
-      };
+      } : [];
     },
   );
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+export function installMacLoginMenu(): void {
+  if (process.platform === 'darwin') installApplicationMenu(null, false);
 }
 
 function contextEditCapabilities(params: ContextMenuParams) {
