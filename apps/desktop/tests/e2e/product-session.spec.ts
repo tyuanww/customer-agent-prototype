@@ -1,5 +1,5 @@
 import { createServer, type RequestListener } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { randomInt } from 'node:crypto';
 import { mkdtempSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,9 +15,9 @@ function savedSessionFile(directory: string): string {
   return path.join(directory, files[0]);
 }
 
-function listenProductWire(options: { pausePassword?: boolean } = {}) {
+function listenProductWire(options: { pausePassword?: boolean; holdExchange?: boolean } = {}) {
   const token = 's'.repeat(43);
-  const state = { authorized: false, revoked: false, passwordReceived: false, callbacks: 0 };
+  const state = { authorized: false, revoked: false, passwordReceived: false, callbacks: 0, pendingExchanges: 0 };
   let releasePassword: () => void = () => undefined;
   let apiOrigin = '';
   let identityOrigin = '';
@@ -47,8 +47,10 @@ function listenProductWire(options: { pausePassword?: boolean } = {}) {
       state.callbacks += 1;
       state.authorized = true; res.setHeader('content-type', 'text/html'); res.end('<p>合成登录完成</p>');
     } else if (url.pathname.endsWith('/exchange')) {
-      res.statusCode = state.authorized ? 200 : 202;
-      res.end(JSON.stringify(state.authorized ? { access_token: token, token_type: 'Bearer', expires_at: new Date(Date.now() + 899_000).toISOString() } : { status: 'pending', retry_after_seconds: 2 }));
+      const ready = state.authorized && !options.holdExchange;
+      if (!ready) state.pendingExchanges += 1;
+      res.statusCode = ready ? 200 : 202;
+      res.end(JSON.stringify(ready ? { access_token: token, token_type: 'Bearer', expires_at: new Date(Date.now() + 899_000).toISOString() } : { status: 'pending', retry_after_seconds: 2 }));
     } else if (url.pathname === '/v1/auth/me') {
       res.statusCode = req.headers.authorization === `Bearer ${token}` && !state.revoked ? 200 : 401;
       res.end(JSON.stringify({ user_id: 'usr_synthetic_agent', role: 'agent', auth_mode: 'mock' }));
@@ -73,9 +75,11 @@ function listenProductWire(options: { pausePassword?: boolean } = {}) {
   };
   const server = createServer(handler);
   const identity = createServer(handler);
-  const listen = (target: typeof server) => new Promise<string>((resolve) => {
-    target.listen(0, '127.0.0.1', () => {
-      resolve(`http://127.0.0.1:${(target.address() as AddressInfo).port}`);
+  const listen = (target: typeof server, port: number) => new Promise<string>((resolve, reject) => {
+    target.once('error', reject);
+    target.listen(port, '127.0.0.1', () => {
+      target.removeListener('error', reject);
+      resolve(`http://127.0.0.1:${port}`);
     });
   });
   const close = (target: typeof server) => {
@@ -87,32 +91,36 @@ function listenProductWire(options: { pausePassword?: boolean } = {}) {
     state,
     releasePassword: () => releasePassword(),
     listen: async () => {
-      [apiOrigin, identityOrigin] = await Promise.all([listen(server), listen(identity)]);
-      return { apiOrigin, identityOrigin };
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const port = randomInt(49152, 65535);
+        try {
+          apiOrigin = await listen(server, port);
+          identityOrigin = await listen(identity, port + 1);
+          return { apiOrigin, identityOrigin };
+        } catch (error: unknown) {
+          if (server.listening) await close(server);
+          if (!(error instanceof Error) || !('code' in error) || error.code !== 'EADDRINUSE') throw error;
+        }
+      }
+      throw new Error('Unable to bind adjacent synthetic identity and API ports');
     },
     close: async () => { await Promise.all([close(server), close(identity)]); },
   };
 }
 
-async function launchQuery(origins: { apiOrigin: string; identityOrigin: string }) {
+async function launchProduct(origins: { apiOrigin: string; identityOrigin: string }, loginFirst = false) {
   const directory = mkdtempSync(path.join(tmpdir(), 'desktop-product-e2e-'));
   let app: ElectronApplication | undefined;
   try {
     app = await electron.launch({
       cwd: root,
-      args: [`--user-data-dir=${directory}`, path.join(root, 'out/main/index.js'), '--demo-e2e'],
+      args: [`--user-data-dir=${directory}`, path.join(root, 'out/main/index.js'), '--demo-e2e',
+        ...(loginFirst ? ['--demo-e2e-login-first'] : [])],
       env: { ...process.env, DEMO_E2E: '1', CUSTOMER_AGENT_DESKTOP_API_ORIGIN: origins.apiOrigin,
         CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: origins.identityOrigin },
       timeout: 30_000,
     });
-    await expect.poll(() => app!.windows().some((window) => window.url().includes('role=query'))).toBe(true);
-    const query = app.windows().find((window) => window.url().includes('role=query'))!;
-    await expect.poll(() => app!.windows().some((window) => window.url().includes('role=fox'))).toBe(true);
-    const fox = app.windows().find((window) => window.url().includes('role=fox'))!;
-    await fox.getByTestId('fox-button').click();
-    await expect(query.getByTestId('query-shell')).toHaveAttribute('data-parked', 'false');
-    await expect(query.getByTestId('query-shell')).toHaveAttribute('data-opening', 'false');
-    return { app, query, directory };
+    return { app, directory };
   } catch (error) {
     if (app) await closeOwnedElectron(app);
     rmSync(directory, { recursive: true, force: true });
@@ -120,22 +128,38 @@ async function launchQuery(origins: { apiOrigin: string; identityOrigin: string 
   }
 }
 
+async function openQuery(app: ElectronApplication) {
+  await expect.poll(() => app.windows().some((window) => window.url().includes('role=query'))).toBe(true);
+  const query = app.windows().find((window) => window.url().includes('role=query'))!;
+  await expect.poll(() => app.windows().some((window) => window.url().includes('role=fox'))).toBe(true);
+  const fox = app.windows().find((window) => window.url().includes('role=fox'))!;
+  await fox.getByTestId('fox-button').click();
+  await expect(query.getByTestId('query-shell')).toHaveAttribute('data-parked', 'false');
+  await expect(query.getByTestId('query-shell')).toHaveAttribute('data-opening', 'false');
+  return query;
+}
+
+async function startupChooser(app: ElectronApplication) {
+  const login = await app.firstWindow();
+  await expect.poll(() => login.url()).toContain('role=login');
+  await expect(login.getByRole('textbox', { name: '登录名' })).toBeVisible();
+  expect(app.windows()).toEqual([login]);
+  return login;
+}
+
 /** Native IPC/login-window test. HTTP is a synthetic wire double; PG integration belongs to D5. */
-test('product session native Feishu login, logout and renderer isolation', async () => {
+test('startup shows only the login window until native Feishu authorization succeeds', async () => {
   const wire = listenProductWire();
   const origin = await wire.listen();
   let app: ElectronApplication | undefined;
   let directory: string | undefined;
   try {
-    const launched = await launchQuery(origin);
+    const launched = await launchProduct(origin, true);
     app = launched.app;
     directory = launched.directory;
-    const { query } = launched;
-    await query.getByRole('button', { name: '登录' }).click();
-    await expect.poll(() => app!.windows().some((window) => window.url().includes('role=login'))).toBe(true);
-    const login = app.windows().find((window) => window.url().includes('role=login'))!;
+    const login = await startupChooser(app);
     await login.getByRole('button', { name: '飞书登录' }).click();
-    expect(login.url()).toMatch(/role=login/);
+    const query = await openQuery(app);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
     await expect(query.getByTestId('announce-banner')).toHaveCount(0);
     const view = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());
@@ -155,24 +179,24 @@ test('product session native Feishu login, logout and renderer isolation', async
   }
 });
 
-test('product session account login exchanges a synthetic password for the same session', async () => {
+test('startup keeps a rejected account in the chooser and opens the software after valid credentials', async () => {
   const wire = listenProductWire();
   const origin = await wire.listen();
   let app: ElectronApplication | undefined;
   let directory: string | undefined;
   try {
-    const launched = await launchQuery(origin);
+    const launched = await launchProduct(origin, true);
     app = launched.app;
     directory = launched.directory;
-    const { query } = launched;
-    await query.getByRole('button', { name: '登录' }).click();
-    await expect.poll(() => app!.windows().some((window) => window.url().includes('role=login'))).toBe(true);
-    const login = app.windows().find((window) => window.url().includes('role=login'))!;
-    await login.getByText('账号', { exact: true }).click();
-    await expect(login.getByText('忘记密码？请联系管理员，提供登录名。管理员核验身份后会重置密码。')).toBeVisible();
+    const login = await startupChooser(app);
     await login.getByRole('textbox', { name: '登录名' }).fill('synthetic_agent');
+    await login.locator('input[name="password"]').fill('synthetic-rejected');
+    await login.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(login.getByRole('alert')).toContainText('账号或密码不正确');
+    expect(app.windows()).toEqual([login]);
     await login.locator('input[name="password"]').fill('synthetic-password');
-    await login.getByRole('button', { name: '登录' }).click();
+    await login.getByRole('button', { name: '登录', exact: true }).click();
+    const query = await openQuery(app);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
     const view = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());
     expect(JSON.stringify(view)).not.toContain(wire.token);
@@ -192,19 +216,19 @@ test('cancelling account verification prevents a late identity callback', async 
   let app: ElectronApplication | undefined;
   let directory: string | undefined;
   try {
-    const launched = await launchQuery(origin);
+    const launched = await launchProduct(origin);
     app = launched.app;
     directory = launched.directory;
-    await launched.query.getByRole('button', { name: '登录' }).click();
+    const query = await openQuery(app);
+    await query.getByRole('button', { name: '登录' }).click();
     await expect.poll(() => app!.windows().some((window) => window.url().includes('role=login'))).toBe(true);
     const login = app.windows().find((window) => window.url().includes('role=login'))!;
-    await login.getByText('账号', { exact: true }).click();
     await login.getByRole('textbox', { name: '登录名' }).fill('synthetic_agent');
     await login.locator('input[name="password"]').fill('synthetic-password');
-    await login.getByRole('button', { name: '登录' }).click();
+    await login.getByRole('button', { name: '登录', exact: true }).click();
     await expect.poll(() => wire.state.passwordReceived).toBe(true);
     await login.getByRole('button', { name: '取消' }).click();
-    await expect(launched.query.getByRole('button', { name: '登录' })).toBeVisible();
+    await expect(query.getByRole('button', { name: '登录' })).toBeVisible();
     wire.releasePassword();
     await new Promise(resolve => setTimeout(resolve, 300));
     expect(wire.state.callbacks).toBe(0);
@@ -215,3 +239,34 @@ test('cancelling account verification prevents a late identity callback', async 
     if (directory) rmSync(directory, { recursive: true, force: true });
   }
 });
+
+for (const holdExchange of [false, true]) {
+  test(`cancelling ${holdExchange ? 'pending Feishu authorization' : 'the startup chooser'} exits without opening the software`, async () => {
+    const wire = listenProductWire({ holdExchange });
+    const origin = await wire.listen();
+    let app: ElectronApplication | undefined;
+    let directory: string | undefined;
+    try {
+      ({ app, directory } = await launchProduct(origin, true));
+      const login = await startupChooser(app);
+      if (holdExchange) {
+        await login.getByRole('button', { name: '飞书登录' }).click();
+        await expect.poll(() => wire.state.pendingExchanges).toBeGreaterThan(0);
+        expect(app.windows()).toEqual([login]);
+      }
+      const closed = app.waitForEvent('close', { timeout: 8_000 });
+      const child = app.process();
+      // Keyup can lose its target when Escape destroys the chooser on keydown.
+      const [closing] = await Promise.allSettled([closed, login.keyboard.press('Escape')]);
+      if (closing.status === 'rejected') throw closing.reason;
+      app = undefined;
+      await expect.poll(() => child.exitCode).toBe(0);
+      expect(wire.state.callbacks).toBe(holdExchange ? 1 : 0);
+      expect(readdirSync(directory).filter(file => /^product-session\./.test(file))).toHaveLength(0);
+    } finally {
+      if (app) await closeOwnedElectron(app);
+      await wire.close();
+      if (directory) rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}

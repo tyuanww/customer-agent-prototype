@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain, session, shell, type Event, type IpcMainInvokeEvent } from 'electron';
+import { BrowserWindow, ipcMain, screen, session, shell, type Event, type IpcMainInvokeEvent } from 'electron';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { productOrigin, ProductHttpError } from './product-http';
@@ -59,14 +59,21 @@ export function createLoginWindow(
   apiOrigin: string,
   devServerUrl?: () => string | undefined,
   host: Partial<LoginWindowHost> = {},
-): LoginWindow {
+): LoginWindow & { focus(): void } {
   const provider = productOrigin(providerOrigin); const api = productOrigin(apiOrigin);
   const openExternal = host.openExternal ?? ((url: string) => shell.openExternal(url));
   const transport = host.fetch ?? desktopFetch;
   // Keep a password-free recovery hint through chooser closure and login expiry.
   // It belongs to this Main process and the authenticated login name.
   let recovery: { username: string; outcome: 'pending' | FirstPasswordRecovery } | null = null;
+  let activeWindow: BrowserWindow | null = null;
   return {
+    focus() {
+      const window = activeWindow;
+      if (!window || window.isDestroyed()) return;
+      if (window.isMinimized()) window.restore();
+      if (window.isVisible()) focusLoginWindow(window);
+    },
     open(url, operation, renewAuthorization) {
       const signal = operation.signal;
       if (signal.aborted || !allowedLoginUrl(url, provider, api)) return Promise.reject(new ProductHttpError('VALIDATION'));
@@ -83,13 +90,20 @@ export function createLoginWindow(
           try { callback({ cancel: !isChooserUrl(details.url, devServerUrl?.()) }); }
           catch { callback({ cancel: true }); }
         });
+        const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+        const width = Math.min(1050, area.width);
+        const height = Math.min(650, area.height);
         const window = new BrowserWindow({
-          width: 520, height: 420, title: '登录', show: false, acceptFirstMouse: true,
+          x: area.x + Math.floor((area.width - width) / 2),
+          y: area.y + Math.floor((area.height - height) / 2),
+          width, height, minWidth: Math.min(480, width), minHeight: Math.min(340, height),
+          title: '登录', show: false, acceptFirstMouse: true, backgroundColor: '#fffdfd',
           webPreferences: {
             session: isolated, contextIsolation: true, sandbox: true, nodeIntegration: false,
             preload: join(__dirname, '../preload/login.cjs'),
           },
         });
+        activeWindow = window;
         let closed = false;
         let handedOff = false;
         let initialUsername: string | null = null;
@@ -101,12 +115,13 @@ export function createLoginWindow(
           && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame;
         const finish = (error?: ProductHttpError, markAuthenticated?: () => void) => {
           if (closed) return; closed = true; initialUsername = null; signal.removeEventListener('abort', cancel);
+          if (activeWindow === window) activeWindow = null;
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU);
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT);
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD);
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CANCEL);
           if (!window.isDestroyed()) window.destroy();
-          if (error?.code === 'CANCELLED' && !signal.aborted) operation.abort();
+          if (error?.code === 'CANCELLED' && !signal.aborted) operation.abort(error);
           if (handedOff) return;
           handedOff = true;
           if (error) reject(error); else resolve(markAuthenticated);
@@ -146,6 +161,7 @@ export function createLoginWindow(
             if (!target) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
             await openExternal(target);
             if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
+            window.setAlwaysOnTop(false);
             handoff();
             return { ok: true } satisfies LoginWindowCommandResult;
           } catch {
@@ -360,10 +376,14 @@ function presentLoginWindow(window: BrowserWindow): void {
   if (process.platform === 'darwin') window.setAlwaysOnTop(true, 'modal-panel');
   else window.setAlwaysOnTop(true);
   window.show();
+  focusLoginWindow(window);
+  window.once('closed', () => restorePreviousFocus(previous, window));
+}
+
+function focusLoginWindow(window: BrowserWindow): void {
   window.moveTop();
   window.focus();
   if (!window.webContents.isDestroyed()) window.webContents.focus();
-  window.once('closed', () => restorePreviousFocus(previous, window));
 }
 
 function restorePreviousFocus(previous: BrowserWindow | null, login: BrowserWindow): void {

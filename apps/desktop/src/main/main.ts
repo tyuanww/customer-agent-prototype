@@ -38,7 +38,7 @@ import { persistHydrateFromEnv } from './hydrate-catalog.ts';
 import { applyPackagedRetrievalDefaults } from './packaged-retrieval-paths';
 import { scheduleRetrievalEmbeddingsFromEnv } from './retrieval-embeddings-store.ts';
 import { join } from 'node:path';
-import { clipboard, app, Menu, screen, session, shell } from 'electron';
+import { clipboard, app, dialog, Menu, screen, session, shell } from 'electron';
 import {
   applyChromiumLoopbackProxyBypass,
   applySessionLoopbackProxyBypass,
@@ -124,6 +124,11 @@ if (!gotLock) {
   let intakeQuery: ReturnType<typeof registerContentIntakeQueryIpc> | null = null;
   let desktopComposition: DesktopComposition | null = null;
   let pendingSecondInstance = false;
+  let startupLogin: ReturnType<typeof createLoginWindow> | null = null;
+
+  const focusStartupLogin = (): void => {
+    if (!shuttingDown.isShuttingDown()) startupLogin?.focus();
+  };
 
   const sendQueryCommand = (command: OverlayCommand): void => {
     const current = controller;
@@ -175,6 +180,7 @@ if (!gotLock) {
     shuttingDown.begin();
     controllerReady = false;
     app.removeListener('activate', handleActivate);
+    app.removeListener('activate', focusStartupLogin);
     const outgoing = controller;
     controller = null;
     desktopShell?.destroy();
@@ -185,6 +191,10 @@ if (!gotLock) {
   };
 
   app.on('second-instance', () => {
+    if (startupLogin) {
+      focusStartupLogin();
+      return;
+    }
     handleSecondInstance(
       {
         isShuttingDown: () => shuttingDown.isShuttingDown(),
@@ -277,17 +287,21 @@ if (!gotLock) {
     const identityOrigin = productProfile?.identityOrigin;
     if (productProfile) {
       applyPackagedRetrievalDefaults(process.env, { apiOrigin: productProfile.apiOrigin });
-      productSession = new ProductSession(new ProductHttp(productProfile.apiOrigin),
-        createSessionStore(userDataDirectory, productProfile.apiOrigin), createLoginWindow(
-          productProfile.identityOrigin,
-          productProfile.apiOrigin,
-          () => controller?.rendererDevServerUrl,
-          {
-            openExternal: isTestHarnessEnabled()
-              ? followAllowedLoginRedirects(productProfile.identityOrigin, productProfile.apiOrigin)
-              : (url) => shell.openExternal(url),
-          },
-        ));
+      const loginWindow = createLoginWindow(
+        productProfile.identityOrigin,
+        productProfile.apiOrigin,
+        () => controller?.rendererDevServerUrl,
+        {
+          openExternal: isTestHarnessEnabled()
+            ? followAllowedLoginRedirects(productProfile.identityOrigin, productProfile.apiOrigin)
+            : (url) => shell.openExternal(url),
+        },
+      );
+      productSession = new ProductSession(
+        new ProductHttp(productProfile.apiOrigin),
+        createSessionStore(userDataDirectory, productProfile.apiOrigin),
+        loginWindow,
+      );
       productSession.enableRemoteJobObservation();
       productAnnounce = new ProductAnnounce(
         productSession,
@@ -298,6 +312,39 @@ if (!gotLock) {
         createLastSeenStore(userDataDirectory, productProfile.apiOrigin),
       );
       await productSession.restore();
+      if (shuttingDown.isShuttingDown()) return;
+      const loginFirst = productProfile.mode === 'product-remote'
+        || (isTestHarnessEnabled() && process.argv.includes('--demo-e2e-login-first'));
+      if (loginFirst && !productSession.view().signedIn) {
+        startupLogin = loginWindow;
+        pendingSecondInstance = false;
+        app.on('activate', focusStartupLogin);
+        while (!productSession.view().signedIn) {
+          const result = await productSession.login();
+          if (shuttingDown.isShuttingDown()) return;
+          if (result.ok && result.signedIn) break;
+          if (!result.ok && result.code === 'CANCELLED') {
+            app.quit();
+            return;
+          }
+          const { response } = await dialog.showMessageBox({
+            type: 'warning',
+            title: '登录',
+            message: '暂时无法完成登录',
+            detail: '请检查网络连接后重试。',
+            buttons: ['重试', '退出'],
+            defaultId: 0,
+            cancelId: 1,
+            noLink: true,
+          });
+          if (shuttingDown.isShuttingDown()) return;
+          if (response !== 0) {
+            app.quit();
+            return;
+          }
+        }
+        app.removeListener('activate', focusStartupLogin);
+      }
       if (productProfile.sopQuery && (instanceProfile || productProfile.mode === 'synthetic-local')) {
         const writeClipboard = (text: string) => clipboard.writeText(text);
         if (instanceProfile) {
@@ -465,6 +512,7 @@ if (!gotLock) {
       });
     }
     controllerReady = true;
+    startupLogin = null;
     // Register only after both overlay renderers and the desktop shell are
     // ready. macOS can emit an initial `activate` while the app is launching;
     // not listening during that interval avoids mistaking startup for a Dock
@@ -499,7 +547,8 @@ if (!gotLock) {
   app.on('will-quit', beginShutdown);
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
+    // The startup chooser can close before any overlay window exists.
+    if (process.platform !== 'darwin' && !startupLogin && !shuttingDown.isShuttingDown()) {
       app.quit();
     }
   });

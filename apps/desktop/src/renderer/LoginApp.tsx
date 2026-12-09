@@ -1,18 +1,35 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Form, Input, Segmented } from 'antd';
-import { FoxHead } from './components/FoxHead';
+import { ArrowUpOutlined, EyeInvisibleOutlined, EyeOutlined, ScanOutlined } from '@ant-design/icons';
 import type { FirstPasswordRecovery, InitialPasswordChangeResult, LoginAudience, LoginChooserState } from '@shared/login-window';
-import { IntakeAntdTheme } from './features/dashboard/intake-antd';
-import './styles/radix-palette.css';
-import './styles/workbench-tokens.css';
+import { LoginPoster, LoginWordmark } from './login/LoginBrand';
+import { Button, Card, Input, Label } from './login/primitives';
 import './styles/login.css';
 
-function readChooserState(search = window.location.search): LoginChooserState {
-  const value = new URLSearchParams(search).get('loginState');
-  return value === 'loading' || value === 'waiting' || value === 'failed' || value === 'cancelled' ? value : 'entry';
+type AccountNotice = FirstPasswordRecovery | 'invalid-temporary';
+type AccountError = 'invalid' | 'unavailable';
+
+type LoginScreen =
+  | { state: 'entry'; error?: AccountError }
+  | { state: 'initial-password' }
+  | { state: 'loading'; method: LoginAudience }
+  | { state: 'failed'; failure: 'account' | 'feishu-start' | 'feishu-open' }
+  | { state: Extract<LoginChooserState, 'waiting' | 'cancelled'> };
+
+function readLoginScreen(): LoginScreen {
+  const state = new URLSearchParams(window.location.search).get('loginState');
+  switch (state) {
+    case 'loading': return { state, method: 'feishu' };
+    case 'failed': return { state, failure: 'feishu-open' };
+    case 'waiting':
+    case 'cancelled': return { state };
+    default: return { state: 'entry' };
+  }
 }
 
-type AccountNotice = FirstPasswordRecovery | 'invalid-temporary';
+function readPasswordRecovery(): FirstPasswordRecovery | null {
+  const value = new URLSearchParams(window.location.search).get('passwordChange');
+  return value === 'confirmed' || value === 'unknown' ? value : null;
+}
 
 const accountNotices = {
   confirmed: '上次提交的账号密码已修改，请用该账号的新密码登录。',
@@ -20,157 +37,192 @@ const accountNotices = {
   'invalid-temporary': '请重新验证管理员给你的临时密码。',
 } satisfies Record<AccountNotice, string>;
 
-function readPasswordRecovery(): FirstPasswordRecovery | null {
-  const value = new URLSearchParams(window.location.search).get('passwordChange');
-  return value === 'confirmed' || value === 'unknown' ? value : null;
-}
+const accountErrors = {
+  invalid: '账号或密码不正确，请重试。',
+  unavailable: '账号登录暂时不可用，请改用飞书或联系管理员。',
+} satisfies Record<AccountError, string>;
+
+const cancel = () => void window.loginWindow?.cancel();
 
 export function LoginApp() {
   const [accountNotice, setAccountNotice] = useState<AccountNotice | null>(readPasswordRecovery);
-  const [audience, setAudience] = useState<LoginAudience>(() => accountNotice ? 'account' : 'feishu');
-  const [state, setState] = useState<LoginChooserState>(readChooserState);
+  const [screen, setScreen] = useState<LoginScreen>(readLoginScreen);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [invalid, setInvalid] = useState(false);
-  const [accountUnavailable, setAccountUnavailable] = useState(false);
-  const [initialChange, setInitialChange] = useState(false);
-  const [failKind, setFailKind] = useState<'start' | 'open' | null>(null);
-  const busy = state === 'loading' || state === 'waiting';
-  const cancel = () => void window.loginWindow?.cancel();
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') void window.loginWindow?.cancel();
+      if (event.key === 'Escape' && !event.isComposing) cancel();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const chooseFeishu = async () => {
-    setState('loading');
-    setInvalid(false);
-    setFailKind(null);
-    const result = await window.loginWindow!.chooseFeishu();
-    if (result.ok) { setState('waiting'); return; }
-    if (result.code === 'CANCELLED') { setState('cancelled'); return; }
-    if (result.code === 'UNAVAILABLE') { setFailKind('open'); setState('failed'); return; }
-    setFailKind('start');
-    setState('failed');
-  };
+  async function chooseFeishu() {
+    setPassword('');
+    setScreen({ state: 'loading', method: 'feishu' });
+    const result = await window.loginWindow?.chooseFeishu();
+    if (result?.ok) {
+      setScreen({ state: 'waiting' });
+    } else if (result?.code === 'CANCELLED') {
+      setScreen({ state: 'cancelled' });
+    } else {
+      setScreen({ state: 'failed', failure: !result || result.code === 'UNAVAILABLE' ? 'feishu-open' : 'feishu-start' });
+    }
+  }
 
-  const submitAccount = async () => {
-    setInvalid(false);
-    setAccountUnavailable(false);
-    setState('loading');
-    const result = await window.loginWindow!.submitAccount(username, password);
-    if (result.ok) return;
-    if (result.code === 'CHANGE_REQUIRED') {
-      setPassword('');
-      setAccountNotice(null);
-      setInitialChange(true);
-      setState('entry');
+  async function submitAccount() {
+    setScreen({ state: 'loading', method: 'account' });
+    const result = await window.loginWindow?.submitAccount(username, password);
+    if (!result) {
+      setScreen({ state: 'entry', error: 'unavailable' });
       return;
     }
-    if (result.code === 'INVALID') { setInvalid(true); setState('entry'); return; }
-    if (result.code === 'UNAVAILABLE') { setAccountUnavailable(true); setState('entry'); return; }
-    if (result.code === 'FAILED' || result.code === 'VALIDATION') { setFailKind('start'); setState('failed'); return; }
-    if (result.code === 'CANCELLED') setState('cancelled');
-  };
+    if (result.ok) return;
+    switch (result.code) {
+      case 'CHANGE_REQUIRED':
+        setPassword('');
+        setAccountNotice(null);
+        setScreen({ state: 'initial-password' });
+        return;
+      case 'INVALID':
+        setScreen({ state: 'entry', error: 'invalid' });
+        return;
+      case 'UNAVAILABLE':
+        setScreen({ state: 'entry', error: 'unavailable' });
+        return;
+      case 'FAILED':
+      case 'VALIDATION':
+        setScreen({ state: 'failed', failure: 'account' });
+        return;
+      case 'CANCELLED':
+        setPassword('');
+        setScreen({ state: 'cancelled' });
+    }
+  }
 
-  const returnToAccount = (notice: AccountNotice | null = null) => {
-    setInitialChange(false);
+  function returnToAccount(notice: AccountNotice | null = null) {
     setAccountNotice(notice);
-  };
+    setScreen({ state: 'entry' });
+  }
 
-  const failedCopy = failKind === 'start' ? '无法开始登录。' : '无法打开浏览器，请重试。';
+  function clearInvalid() {
+    if (screen.state === 'entry' && screen.error === 'invalid') setScreen({ state: 'entry' });
+  }
 
   let body;
-  if (state === 'loading') {
-    body = <>
-      <p className="login-copy">{audience === 'account' ? '正在验证账号…' : '正在打开浏览器…'}</p>
-      <div className="login-actions"><Button onClick={cancel}>取消</Button></div>
-    </>;
-  } else if (state === 'waiting') {
-    body = <>
-      <p className="login-copy">请在浏览器里完成授权，完成后这里会自动继续。</p>
-      <div className="login-actions"><Button onClick={cancel}>取消</Button></div>
-    </>;
-  } else if (state === 'failed') {
-    body = <>
-      <p className="login-copy is-error" role="alert">{failedCopy}</p>
-      <div className="login-actions">
-        <Button type="primary" onClick={() => void chooseFeishu()}>重试</Button>
-        <Button onClick={cancel}>取消</Button>
-      </div>
-    </>;
-  } else if (state === 'cancelled') {
-    body = <>
-      <p className="login-copy">已取消登录。</p>
-      <div className="login-actions">
-        <Button type="primary" autoFocus onClick={() => { setState('entry'); setAudience('feishu'); setFailKind(null); }}>重新登录</Button>
-      </div>
-    </>;
-  } else if (initialChange) {
-    body = <InitialPasswordForm username={username} returnToAccount={returnToAccount} />;
-  } else {
-    body = <>
-      <Segmented<LoginAudience>
-        block
-        className="login-segmented"
-        aria-label="登录方式"
-        value={audience}
-        disabled={busy}
-        options={[
-          { label: '飞书', value: 'feishu' },
-          { label: '账号', value: 'account' },
-        ]}
-        onChange={(value) => { setAudience(value); setInvalid(false); }}
-      />
-      {audience === 'feishu' ? <>
-        <p className="login-copy">将用浏览器打开飞书登录。</p>
+  switch (screen.state) {
+    case 'entry':
+      body = (
+        <AccountForm username={username} password={password} error={screen.error} notice={accountNotice}
+          changeUsername={value => { setUsername(value); clearInvalid(); }}
+          changePassword={value => { setPassword(value); clearInvalid(); }}
+          submit={() => void submitAccount()} chooseFeishu={() => void chooseFeishu()} />
+      );
+      break;
+    case 'loading':
+    case 'waiting':
+      body = <>
+        <p className="login-copy" role="status">
+          {screen.state === 'loading'
+            ? (screen.method === 'account' ? '正在验证账号…' : '正在打开浏览器…')
+            : '请在浏览器里完成授权，完成后这里会自动继续。'}
+        </p>
+        <Button type="button" className="login-button" variant="outline" autoFocus onClick={cancel}>取消</Button>
+      </>;
+      break;
+    case 'failed':
+      body = <>
+        <p className="login-error" role="alert">
+          {screen.failure === 'feishu-open' ? '无法打开浏览器，请重试。' : '无法开始登录。'}
+        </p>
         <div className="login-actions">
-          <Button type="primary" autoFocus disabled={busy} onClick={() => void chooseFeishu()}>飞书登录</Button>
-          <Button disabled={busy} onClick={cancel}>取消</Button>
+          <Button type="button" className="login-button" autoFocus onClick={() => {
+            if (screen.failure === 'account') void submitAccount();
+            else void chooseFeishu();
+          }}>重试</Button>
+          <Button type="button" className="login-button" variant="outline" onClick={cancel}>取消</Button>
         </div>
-      </> : (
-        <Form layout="vertical" requiredMark={false} component={false}>
-          <form className="login-form" onSubmit={(event) => { event.preventDefault(); void submitAccount(); }}>
-          {accountNotice ? <p className="login-copy" role="status">{accountNotices[accountNotice]}</p> : null}
-          {invalid ? <Alert type="error" showIcon={false} role="alert" title="账号或密码不正确，请重试。" /> : null}
-          {accountUnavailable ? <Alert type="error" showIcon={false} role="alert" title="账号登录暂时不可用，请改用飞书或联系管理员。" /> : null}
-          <p className="login-copy">使用管理员给你的登录名和密码。</p>
-          <Form.Item label="登录名" htmlFor="login-username">
-            <Input id="login-username" name="username" autoComplete="username" value={username} disabled={busy}
-              onChange={(event) => { setUsername(event.target.value); setInvalid(false); }} />
-          </Form.Item>
-          <Form.Item label="密码" htmlFor="login-password">
-            <Input.Password id="login-password" name="password" autoComplete="current-password" value={password} disabled={busy}
-              visibilityToggle={false}
-              onChange={(event) => { setPassword(event.target.value); setInvalid(false); }} />
-          </Form.Item>
-          <div className="login-actions">
-            <Button type="primary" htmlType="submit" disabled={busy}>登录</Button>
-            <Button disabled={busy} onClick={cancel}>取消</Button>
-          </div>
-          <p className="login-hint">忘记密码？请联系管理员，提供登录名。管理员核验身份后会重置密码。</p>
-          <p className="login-hint">没有账号？请联系管理员开通。</p>
-          </form>
-        </Form>
-      )}
-    </>;
+      </>;
+      break;
+    case 'cancelled':
+      body = <>
+        <p className="login-copy" role="status">已取消登录。</p>
+        <Button type="button" className="login-button" autoFocus onClick={() => setScreen({ state: 'entry' })}>重新登录</Button>
+      </>;
+      break;
+    case 'initial-password':
+      body = <InitialPasswordForm username={username} returnToAccount={returnToAccount} />;
+      break;
   }
 
   return (
-    <IntakeAntdTheme>
-      <div className="login-window">
-        <header className="login-header">
-          <FoxHead size={32} />
-          <h1 className="login-title">登录</h1>
-        </header>
-        {body}
-      </div>
-    </IntakeAntdTheme>
+    <main className="login-window">
+      <section className="login-form-side" aria-labelledby="login-title">
+        <LoginWordmark />
+        <Card className="login-card">
+          <h1 className="login-title" id="login-title">
+            {screen.state === 'initial-password' ? '修改临时密码' : '使用账号和飞书账号登录'}
+          </h1>
+          <div className="login-content">{body}</div>
+        </Card>
+      </section>
+      <LoginPoster />
+    </main>
   );
+}
+
+function AccountForm({ username, password, error, notice, changeUsername, changePassword, submit, chooseFeishu }: {
+  username: string;
+  password: string;
+  error?: AccountError;
+  notice: AccountNotice | null;
+  changeUsername: (value: string) => void;
+  changePassword: (value: string) => void;
+  submit: () => void;
+  chooseFeishu: () => void;
+}) {
+  const [visiblePassword, setVisiblePassword] = useState(false);
+  const invalid = error === 'invalid';
+
+  return <>
+    <form className="login-form" method="post" onSubmit={event => { event.preventDefault(); submit(); }}>
+      {notice && <p className="login-copy" role="status">{accountNotices[notice]}</p>}
+      {error && <p className="login-error" role="alert" id="account-error">{accountErrors[error]}</p>}
+      <div className="login-field">
+        <Label htmlFor="login-username">登录名</Label>
+        <Input className="login-input" id="login-username" name="username" autoComplete="username"
+          autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="请输入登录名" required
+          value={username} aria-invalid={invalid || undefined} aria-describedby={invalid ? 'account-error' : undefined}
+          onChange={event => changeUsername(event.target.value)} />
+      </div>
+      <div className="login-field">
+        <Label htmlFor="login-password">密码</Label>
+        <div className="login-password-field">
+          <Input className="login-input" id="login-password" name="password" type={visiblePassword ? 'text' : 'password'}
+            autoComplete="current-password" placeholder="请输入密码" required value={password}
+            aria-invalid={invalid || undefined} aria-describedby={invalid ? 'account-error' : undefined}
+            onChange={event => changePassword(event.target.value)} />
+          <Button type="button" variant="ghost" size="icon" className="login-password-toggle"
+            aria-label={visiblePassword ? '隐藏密码' : '显示密码'} aria-controls="login-password"
+            onClick={() => setVisiblePassword(visible => !visible)}>
+            {visiblePassword ? <EyeInvisibleOutlined aria-hidden /> : <EyeOutlined aria-hidden />}
+          </Button>
+        </div>
+      </div>
+      <Button type="submit" className="login-button login-button-wide">登录</Button>
+    </form>
+    <div className="login-divider" aria-hidden="true">或</div>
+    <Button type="button" variant="outline" className="login-button login-button-wide" onClick={chooseFeishu}>
+      <ScanOutlined aria-hidden />飞书登录<ArrowUpOutlined className="login-launch-icon" aria-hidden />
+    </Button>
+    {error ? (
+      <div className="login-support">
+        <p>忘记密码？请联系管理员，提供登录名。管理员核验身份后会重置密码。</p>
+        <p>没有账号？请联系管理员开通。</p>
+      </div>
+    ) : <p className="login-support">没有账号或忘记密码，请联系管理员。</p>}
+  </>;
 }
 
 const initialFields = [
@@ -196,11 +248,13 @@ function InitialPasswordForm({ username, returnToAccount }: {
       setError('新密码须为 8 至 256 个字符，且与临时密码不同。'); return;
     }
     if (passwords.next !== passwords.confirmation) { setError('两次输入的新密码不一致。'); return; }
+    const api = window.loginWindow;
+    if (!api) { setError('密码未修改，请重试。'); return; }
     setSaving(true);
     setError('');
     let result: InitialPasswordChangeResult;
     try {
-      result = await window.loginWindow!.changeInitialPassword(passwords.current, passwords.next);
+      result = await api.changeInitialPassword(passwords.current, passwords.next);
     } catch {
       result = { ok: false, code: 'CHANGE_UNCERTAIN' };
     }
@@ -223,26 +277,28 @@ function InitialPasswordForm({ username, returnToAccount }: {
   };
 
   return (
-    <Form layout="vertical" requiredMark={false} component={false}>
-      <form className="login-form" onSubmit={event => { event.preventDefault(); void submit(); }}>
-        <p className="login-copy">首次使用账号登录，请先修改临时密码。</p>
-        {saving && <p className="login-copy" role="status">正在修改密码。若关窗，请先用新密码重新登录核对。</p>}
-        {error ? <Alert type="error" showIcon={false} role="alert" title={error} /> : null}
-        <Form.Item label="登录名" htmlFor="initial-login-username">
-          <Input id="initial-login-username" name="username" autoComplete="username" value={username} readOnly />
-        </Form.Item>
-        {initialFields.map(({ field, label, autoComplete }) => (
-          <Form.Item key={field} label={label} htmlFor={`initial-password-${field}`}>
-            <Input.Password id={`initial-password-${field}`} name={`initial-password-${field}`} autoComplete={autoComplete}
-              value={passwords[field]} autoFocus={field === 'current'} maxLength={256} disabled={saving} visibilityToggle={false}
-              onChange={event => { setPasswords({ ...passwords, [field]: event.target.value }); setError(''); }} />
-          </Form.Item>
-        ))}
-        <div className="login-actions">
-          <Button type="primary" htmlType="submit" loading={saving} disabled={saving}>修改密码并登录</Button>
-          <Button disabled={saving} onClick={() => returnToAccount()}>返回账号登录</Button>
+    <form className="login-form" method="post" onSubmit={event => { event.preventDefault(); void submit(); }}>
+      <p className="login-copy">首次使用账号登录，请先修改临时密码。</p>
+      {saving && <p className="login-copy" role="status">正在修改密码。若关窗，请先用新密码重新登录核对。</p>}
+      {error && <p className="login-error" role="alert">{error}</p>}
+      <div className="login-field">
+        <Label htmlFor="initial-login-username">登录名</Label>
+        <Input className="login-input" id="initial-login-username" name="username" autoComplete="username" value={username} readOnly />
+      </div>
+      {initialFields.map(({ field, label, autoComplete }) => (
+        <div className="login-field" key={field}>
+          <Label htmlFor={`initial-password-${field}`}>{label}</Label>
+          <Input className="login-input" id={`initial-password-${field}`} name={`initial-password-${field}`}
+            type="password" autoComplete={autoComplete} value={passwords[field]}
+            autoFocus={field === 'current'} maxLength={256} disabled={saving}
+            onChange={event => { setPasswords({ ...passwords, [field]: event.target.value }); setError(''); }} />
         </div>
-      </form>
-    </Form>
+      ))}
+      <div className="login-actions">
+        <Button type="submit" className="login-button" disabled={saving}>修改密码并登录</Button>
+        <Button type="button" className="login-button" variant="outline" disabled={saving}
+          onClick={() => returnToAccount()}>返回账号登录</Button>
+      </div>
+    </form>
   );
 }

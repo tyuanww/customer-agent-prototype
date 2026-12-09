@@ -80,6 +80,7 @@ FOX_IDLE -> SEARCH_INPUT -> RESULTS | EMPTY | ERROR -> COPIED -> FOX_IDLE
 - 单实例：第二次启动聚焦/展开已有控件。
 - 打开 Dashboard 后 Float 收起为狐狸。
 - macOS 程序坞 `activate` 在应用就绪后打开 / 恢复单例 Dashboard，不展开查询；首次启动不得因此自动打开 Dashboard。
+- 本节首跑为无产品会话的 S0 合成基线。远端产品启动遵循 [登录窗顺序](DESIGN.md#2-窗口与结构)。
 
 ### 2.4 搜索纵向切片
 

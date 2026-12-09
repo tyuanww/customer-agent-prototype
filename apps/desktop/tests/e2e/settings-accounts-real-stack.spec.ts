@@ -186,7 +186,6 @@ test('review-only administrator manages accounts from Settings without grant con
         await seatApp.evaluate(({ BrowserWindow }) => {
           BrowserWindow.getAllWindows().find(window => window.webContents.getURL().includes('role=login'))!.setContentSize(520, 360);
         });
-        await login.getByText('账号', { exact: true }).click();
         await login.getByRole('textbox', { name: '登录名' }).fill('review-seat-ui');
         if (previous) {
           await login.getByLabel('密码', { exact: true }).fill(previous);
@@ -378,8 +377,7 @@ test('batch-created seat activates through the default identity provider and rec
     mkdirSync(userDataDirectory);
     app = await launchIntakeElectron({ desktopRoot, userDataDirectory, apiOrigin: host.apiOrigin, identityOrigin: host.identityOrigin, evidenceDirectory });
     const { query, login } = await openLogin(app);
-    await login.getByText('账号', { exact: true }).click();
-    await expect(login.getByText(/管理员核验身份后会重置密码/)).toBeVisible();
+    await expect(login.getByText('没有账号或忘记密码，请联系管理员。')).toBeVisible();
     await login.getByRole('textbox', { name: '登录名' }).fill(username);
     await login.getByLabel('密码', { exact: true }).fill(temporaryPassword);
     await login.getByRole('button', { name: '登录', exact: true }).click();
@@ -449,7 +447,6 @@ test('batch-created seat activates through the default identity provider and rec
     app = await launchIntakeElectron({ desktopRoot, userDataDirectory: reLoginDirectory, apiOrigin: host.apiOrigin,
       identityOrigin: host.identityOrigin, evidenceDirectory });
     const { query: reLoginQuery, login: reLogin } = await openLogin(app);
-    await reLogin.getByText('账号', { exact: true }).click();
     await reLogin.getByRole('textbox', { name: '登录名' }).fill(username);
     const passwordField = reLogin.getByLabel('密码', { exact: true });
     const signIn = reLogin.getByRole('button', { name: '登录', exact: true });
