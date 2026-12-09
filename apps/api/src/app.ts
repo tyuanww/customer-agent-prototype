@@ -222,7 +222,7 @@ function assembleApiApp(options: ApiAppOptions, allowUnscopedLegacyOps: boolean)
     // carry a store across hook boundaries on its own.
     app.addHook('onRequest', (request, _reply, done) => {
       startedAt.set(request, performance.now());
-      runWithRequestContext(request.id, accessLog.logHash, () => { done(); });
+      runWithRequestContext(accessLog.logHash, () => { done(); });
     });
     app.addHook('onResponse', async (request, reply) => {
       const started = startedAt.get(request);

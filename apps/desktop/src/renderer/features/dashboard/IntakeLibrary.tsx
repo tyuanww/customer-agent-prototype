@@ -35,8 +35,6 @@ function ScriptTable<RecordType extends object>(props: TableProps<RecordType> & 
   return createElement(Table as ComponentType<typeof props>, props);
 }
 
-// `sop` is a real bucket now: the main process files an entry whose source carries the
-// SOP mapping marker under it, so the tab renders rows instead of a fixed empty state.
 const domains: readonly { id: IntakeCatalogRow['domain']; label: string }[] = [
   { id: 'product', label: '产品' }, { id: 'campaign', label: '活动' },
   { id: 'presale', label: '售前' }, { id: 'aftersale', label: '售后' }, { id: 'sop', label: 'SOP' },
