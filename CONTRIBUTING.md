@@ -2,6 +2,8 @@
 
 第一次把狐狸头跑起来，跟 [tutorial-first-run](docs/tutorial-first-run.md)。下面是贡献约定：命令、检查、提问。
 
+新接手本项目时，先看[接手开发指南](docs/how-to-onboard-developer.md)，再按任务选择下面的开发和验证入口。
+
 ## 本机
 
 需要 **Node.js 24.x** 与 **pnpm 11.19.0**（见 `packageManager` 与 `.nvmrc`）。
