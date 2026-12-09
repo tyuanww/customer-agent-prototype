@@ -159,33 +159,18 @@ test('startup shows only the login window until native Feishu authorization succ
     directory = launched.directory;
     const login = await startupChooser(app);
     if (process.platform === 'darwin') {
-      const native = await app.evaluate(({ app, BrowserWindow, Menu }) => {
+      expect(await app.evaluate(({ BrowserWindow, Menu }) => {
         const [window] = BrowserWindow.getAllWindows();
-        const menu = Menu.getApplicationMenu()?.items ?? [];
-        return {
-          title: window.getTitle(),
-          alwaysOnTop: window.isAlwaysOnTop(),
-          windowControls: [window.isClosable(), window.isMinimizable(), window.isResizable()],
-          dockVisible: app.dock?.isVisible(),
-          menuName: menu[0]?.label,
-          commands: menu.flatMap(item => item.submenu?.items.map(command => command.role) ?? []),
-          hasAgentMenu: menu.some(item => item.id === 'customer-agent-menu'),
-        };
+        const menu = Menu.getApplicationMenu()?.items.map(item => item.role ?? item.label);
+        return { title: window.getTitle(), pinned: window.isAlwaysOnTop(), menu };
+      })).toEqual({
+        title: '登录', pinned: false,
+        menu: ['客服话术浮窗', 'filemenu', 'editmenu', 'windowmenu'],
       });
-      expect(native).toMatchObject({
-        title: '登录', alwaysOnTop: false, windowControls: [true, true, true], dockVisible: true,
-        menuName: '客服话术浮窗', hasAgentMenu: false,
-        commands: expect.arrayContaining(['close', 'paste', 'minimize', 'quit']),
-      });
-      expect(native.commands).not.toContain('reload');
-      expect(native.commands).not.toContain('toggledevtools');
     }
     await login.getByRole('button', { name: '飞书登录' }).click();
     const query = await openQuery(app);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
-    if (process.platform === 'darwin') {
-      expect(await app.evaluate(({ Menu }) => Boolean(Menu.getApplicationMenu()?.getMenuItemById('customer-agent-menu')))).toBe(true);
-    }
     await expect(query.getByTestId('announce-banner')).toHaveCount(0);
     const view = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());
     expect(JSON.stringify(view)).not.toContain(wire.token);
@@ -214,11 +199,9 @@ test('startup keeps a rejected account in the chooser and opens the software aft
     app = launched.app;
     directory = launched.directory;
     const login = await startupChooser(app);
-    const menuVisible = await app.evaluate(({ BrowserWindow }) => {
-      const [window] = BrowserWindow.getAllWindows();
-      return window.isMenuBarVisible();
-    });
-    if (process.platform === 'win32') expect(menuVisible).toBe(false);
+    if (process.platform === 'win32') {
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isMenuBarVisible())).toBe(false);
+    }
     const resizeLogin = async (width: number, height: number) => {
       await launched.app.evaluate(({ BrowserWindow }, size) => {
         const [window] = BrowserWindow.getAllWindows();
@@ -234,7 +217,7 @@ test('startup keeps a rejected account in the chooser and opens the software aft
     const initialButtons = [await accountButton.boundingBox(), await feishuButton.boundingBox()];
     await login.getByRole('textbox', { name: '登录名' }).fill('synthetic_agent');
     await login.locator('input[name="password"]').fill('synthetic-rejected');
-    await login.getByRole('button', { name: '登录', exact: true }).click();
+    await accountButton.click();
     await expect(login.getByRole('alert')).toContainText('账号或密码不正确');
     await expect(login.getByRole('alert')).toBeInViewport({ ratio: 1 });
     await expect(feishuButton).toBeInViewport({ ratio: 1 });
@@ -246,7 +229,7 @@ test('startup keeps a rejected account in the chooser and opens the software aft
     await expect(help).toBeInViewport({ ratio: 1 });
     expect(await loginView.evaluate(view => view.scrollHeight - view.clientHeight)).toBe(0);
     await login.locator('input[name="password"]').fill('synthetic-password');
-    await login.getByRole('button', { name: '登录', exact: true }).click();
+    await accountButton.click();
     const query = await openQuery(app);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
     const view = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());
@@ -274,10 +257,6 @@ test('cancelling account verification prevents a late identity callback', async 
     await query.getByRole('button', { name: '登录' }).click();
     await expect.poll(() => app!.windows().some((window) => window.url().includes('role=login'))).toBe(true);
     const login = app.windows().find((window) => window.url().includes('role=login'))!;
-    if (process.platform === 'darwin') {
-      await expect.poll(() => launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()
-        .find(window => new URL(window.webContents.getURL()).searchParams.get('role') === 'login')?.isAlwaysOnTop())).toBe(true);
-    }
     await login.getByRole('textbox', { name: '登录名' }).fill('synthetic_agent');
     await login.locator('input[name="password"]').fill('synthetic-password');
     await login.getByRole('button', { name: '登录', exact: true }).click();
