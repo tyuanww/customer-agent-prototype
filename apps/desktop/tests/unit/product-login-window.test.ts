@@ -91,6 +91,7 @@ beforeEach(() => {
   mocks.windowInstance.setAlwaysOnTop.mockClear();
   mocks.windowInstance.once.mockReset();
   mocks.windowInstance.isDestroyed.mockReturnValue(false);
+  mocks.webContents.on.mockClear();
   mocks.webContents.focus.mockClear();
   mocks.webContents.isDestroyed.mockReturnValue(false);
   mocks.getFocusedWindow.mockReset();
@@ -147,7 +148,7 @@ describe('createLoginWindow', () => {
   const authorize = 'http://127.0.0.1:4201/authorize?state=s';
   const event = { sender: mocks.webContents, senderFrame: mocks.webContents.mainFrame };
 
-  function openWindow(host?: Parameters<typeof createLoginWindow>[3], renew?: () => Promise<string>) {
+  function openWindow(host?: Parameters<typeof createLoginWindow>[3], authorizeLogin = async () => authorize) {
     const login = createLoginWindow(
       'http://127.0.0.1:4201',
       'http://127.0.0.1:4200',
@@ -155,7 +156,7 @@ describe('createLoginWindow', () => {
       host,
     );
     const operation = new AbortController();
-    const opened = login.open(authorize, operation, renew);
+    const opened = login.open(operation, authorizeLogin);
     return {
       operation,
       opened,
@@ -166,12 +167,19 @@ describe('createLoginWindow', () => {
     };
   }
 
-  it('rejects illegal authorize URLs before creating a window or opening a browser', async () => {
+  it.each([
+    'https://example.com/authorize',
+    'http://127.0.0.1:4200/v1/auth/me',
+  ])('refuses to open an unapproved authorization URL: %s', async (url) => {
     const openExternal = vi.fn(async () => undefined);
-    const login = createLoginWindow('http://127.0.0.1:4201', 'http://127.0.0.1:4200', () => 'http://127.0.0.1:5173', { openExternal });
-    await expect(login.open('https://example.com/authorize', new AbortController())).rejects.toMatchObject({ code: 'VALIDATION' });
+    const authorizeLogin = vi.fn(async () => url);
+    const { choose, opened, cancel } = openWindow({ openExternal }, authorizeLogin);
+    const closed = expect(opened).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(authorizeLogin).not.toHaveBeenCalled();
+    expect(await choose()).toEqual({ ok: false, code: 'FAILED' });
     expect(openExternal).not.toHaveBeenCalled();
-    expect(mocks.BrowserWindow).not.toHaveBeenCalled();
+    await cancel();
+    await closed;
   });
 
   it('opens Feishu in the system browser and never loads the provider in the chooser window', async () => {
@@ -186,18 +194,63 @@ describe('createLoginWindow', () => {
     expect(mocks.windowInstance.destroy).not.toHaveBeenCalled();
   });
 
-  it('does not call openExternal when the injected opener is skipped by a failed allowlist re-check', async () => {
-    const openExternal = vi.fn(async () => undefined);
-    const login = createLoginWindow('http://127.0.0.1:4201', 'http://127.0.0.1:4200', () => 'http://127.0.0.1:5173', { openExternal });
-    await expect(login.open('http://127.0.0.1:4200/v1/auth/me', new AbortController())).rejects.toMatchObject({ code: 'VALIDATION' });
-    expect(openExternal).not.toHaveBeenCalled();
-  });
-
   it('returns UNAVAILABLE when the system browser cannot open, without loading a provider URL', async () => {
     const openExternal = vi.fn(async () => { throw new Error('blocked'); });
     const { choose } = openWindow({ openExternal });
     expect(await choose()).toEqual({ ok: false, code: 'UNAVAILABLE' });
     expect(JSON.stringify(mocks.loadURL.mock.calls)).not.toContain('/authorize');
+  });
+
+  it('lets Feishu retry when opening the browser stalls and ignores the old launch result', async () => {
+    vi.useFakeTimers();
+    let finishFirst = () => {};
+    let finishRetry = () => {};
+    try {
+      const retryUrl = authorize + '-retry';
+      const openExternal = vi.fn(async () => {})
+        .mockImplementationOnce(() => new Promise<void>(resolve => { finishFirst = resolve; }))
+        .mockImplementationOnce(() => new Promise<void>(resolve => { finishRetry = resolve; }));
+      const authorizeLogin = vi.fn(async () => retryUrl).mockResolvedValueOnce(authorize);
+      const { opened, choose, cancel } = openWindow({ openExternal }, authorizeLogin);
+      const handedOff = vi.fn();
+      void opened.then(handedOff);
+      const firstResult = vi.fn();
+      void choose().then(firstResult);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(openExternal).toHaveBeenCalledWith(authorize);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(firstResult).toHaveBeenCalledWith({ ok: false, code: 'UNAVAILABLE' });
+      expect(handedOff).not.toHaveBeenCalled();
+
+      const retry = choose();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(openExternal.mock.calls).toEqual([[authorize], [retryUrl]]);
+      finishFirst();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handedOff).not.toHaveBeenCalled();
+
+      finishRetry();
+      await expect(retry).resolves.toEqual({ ok: true });
+      await opened;
+      expect(handedOff).toHaveBeenCalledOnce();
+      await cancel();
+    } finally {
+      finishFirst();
+      finishRetry();
+      vi.useRealTimers();
+    }
+  });
+
+  it('ends the active exchange when the login renderer exits after browser handoff', async () => {
+    const { operation, opened, choose } = openWindow();
+    await expect(choose()).resolves.toEqual({ ok: true });
+    await opened;
+    const onRendererGone = mocks.webContents.on.mock.calls.find(([event]) => event === 'render-process-gone')?.[1];
+    expect(onRendererGone).toBeTypeOf('function');
+    onRendererGone?.({}, { reason: 'crashed' });
+    expect(operation.signal.reason).toMatchObject({ code: 'UNAVAILABLE' });
+    expect(mocks.windowInstance.destroy).toHaveBeenCalledOnce();
+    expect(mocks.handlers.has('login-window:choose-feishu')).toBe(false);
   });
 
   it.each([' synthetic-password ', 'x'.repeat(256), 'old'])('passes unchanged supported and legacy passwords to the identity provider', async (password) => {
@@ -317,15 +370,18 @@ describe('createLoginWindow', () => {
       expect(url.searchParams.get('code')).toBe('permitted-login-code');
       return new Response('ok');
     };
-    const { opened, submit, changeInitial } = openWindow({ fetch: transport });
+    const authorizeLogin = vi.fn(async () => authorize);
+    const { opened, submit, changeInitial } = openWindow({ fetch: transport }, authorizeLogin);
     const change = { currentPassword: temporary, newPassword: replacement };
     expect(await changeInitial(change)).toEqual({ ok: false, code: 'INVALID' });
     expect(await submit({ username: 'alice', password: temporary })).toEqual({ ok: false, code: 'CHANGE_REQUIRED' });
     expect(await changeInitial(change, { sender: mocks.webContents, senderFrame: {} })).toEqual({ ok: false, code: 'CANCELLED' });
     expect(await changeInitial({ ...change, username: 'bob' })).toEqual({ ok: false, code: 'INVALID_NEW' });
     expect(calls).toEqual(['/password']);
+    expect(authorizeLogin).not.toHaveBeenCalled();
     expect(await changeInitial(change)).toEqual({ ok: true });
     await opened;
+    expect(authorizeLogin).toHaveBeenCalledOnce();
     expect(calls).toEqual(['/password', '/password/first-change', '/password', '/v1/auth/callback']);
   });
 
@@ -347,8 +403,8 @@ describe('createLoginWindow', () => {
       }
       return new Response(null, { status: 200 });
     };
-    const renew = vi.fn(async () => 'http://127.0.0.1:4201/authorize?state=fresh');
-    const { opened, submit, changeInitial } = openWindow({ fetch: transport }, renew);
+    const authorizeLogin = vi.fn(async () => 'http://127.0.0.1:4201/authorize?state=fresh').mockResolvedValueOnce(authorize);
+    const { opened, submit, changeInitial } = openWindow({ fetch: transport }, authorizeLogin);
     const change = { currentPassword: 'temporary-password', newPassword: 'new-password' };
     await expect(submit({ username: 'alice', password: change.currentPassword })).resolves.toEqual({ ok: false, code: 'CHANGE_REQUIRED' });
     await expect(changeInitial(change)).resolves.toEqual({ ok: false, code: 'CHANGED_SIGN_IN_AGAIN' });
@@ -357,14 +413,14 @@ describe('createLoginWindow', () => {
     const authenticated = await opened;
     expect(authenticated).toBeTypeOf('function');
     authenticated?.();
-    expect(renew).toHaveBeenCalledOnce();
+    expect(authorizeLogin).toHaveBeenCalledTimes(2);
     expect(calls).toEqual([
       '/password', '/password/first-change', '/password', '/v1/auth/callback?state=s&code=fresh-code',
       '/password', '/v1/auth/callback?state=fresh&code=fresh-code',
     ]);
   });
 
-  it('projects the result after the login deadline without cancelling or resending the submitted write', async () => {
+  it('keeps the first change result after the window closes without cancelling or resending the write', async () => {
     let finishWrite!: (response: Response) => void;
     const write = new Promise<Response>(resolve => { finishWrite = resolve; });
     let writeSignal: AbortSignal | null | undefined;
@@ -379,7 +435,7 @@ describe('createLoginWindow', () => {
       'http://127.0.0.1:4201', 'http://127.0.0.1:4200', () => 'http://127.0.0.1:5173', { fetch: transport },
     );
     const operation = new AbortController();
-    const opened = login.open(authorize, operation);
+    const opened = login.open(operation, async () => authorize);
     const closed = expect(opened).rejects.toMatchObject({ code: 'CANCELLED' });
     const change = { currentPassword: 'temporary-password', newPassword: 'new-password' };
     await mocks.handlers.get('login-window:submit-account')!(event, { username: 'alice', password: change.currentPassword });
@@ -392,7 +448,7 @@ describe('createLoginWindow', () => {
     expect(transport).toHaveBeenCalledTimes(2);
 
     const reopenedOperation = new AbortController();
-    const reopened = login.open(authorize, reopenedOperation);
+    const reopened = login.open(reopenedOperation, async () => authorize);
     const reopenedClosed = expect(reopened).rejects.toMatchObject({ code: 'CANCELLED' });
     const target = new URL(mocks.loadURL.mock.lastCall?.[0] ?? 'http://127.0.0.1');
     expect(target.searchParams.get('passwordChange')).toBe('confirmed');
@@ -434,7 +490,7 @@ describe('createLoginWindow', () => {
     const login = createLoginWindow(identity, api, () => 'http://127.0.0.1:5173', {
       openExternal, fetch: transport as unknown as typeof fetch,
     });
-    const opened = login.open(`${identity}/authorize?state=s`, new AbortController());
+    const opened = login.open(new AbortController(), async () => `${identity}/authorize?state=s`);
     const submit = mocks.handlers.get('login-window:submit-account')!;
     expect(await submit({ sender: mocks.webContents, senderFrame: mocks.webContents.mainFrame }, { username: 'synthetic_agent', password: 'synthetic-password' }))
       .toEqual({ ok: true });

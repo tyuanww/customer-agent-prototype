@@ -9,6 +9,7 @@ import type { LoginWindow } from './product-session';
 import type { AccountLoginResult, FirstPasswordRecovery, InitialPasswordChangeResult, LoginWindowCommandResult } from '../shared/login-window';
 
 const FEISHU_AUTHORIZE_HOST = 'accounts.feishu.cn';
+const LOGIN_BROWSER_LAUNCH_TIMEOUT_MS = 15_000;
 /** Password POST and callback GET go through the named tunnel on product-remote. */
 export const LOGIN_IDENTITY_TIMEOUT_MS = 15_000;
 
@@ -16,6 +17,26 @@ export type LoginWindowHost = {
   openExternal(url: string): Promise<void>;
   fetch: typeof fetch;
 };
+
+async function waitForBrowserLaunch(
+  openExternal: LoginWindowHost['openExternal'],
+  target: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const deadline = new AbortController();
+  const stopped = AbortSignal.any([signal, deadline.signal]);
+  const waiting = new Promise<false>(resolve => {
+    stopped.addEventListener('abort', () => resolve(false), { once: true });
+  });
+  const timeout = setTimeout(() => deadline.abort(), LOGIN_BROWSER_LAUNCH_TIMEOUT_MS);
+  try {
+    // The OS launcher can complete late. Only the result of this wait can hand off the login.
+    return await Promise.race([openExternal(target).then(() => true), waiting]);
+  } finally {
+    clearTimeout(timeout);
+    deadline.abort();
+  }
+}
 
 export function allowedLoginUrl(value: string, provider: string, api: string): boolean {
   try {
@@ -74,9 +95,9 @@ export function createLoginWindow(
       if (window.isMinimized()) window.restore();
       if (window.isVisible()) focusLoginWindow(window);
     },
-    open(url, operation, renewAuthorization) {
+    open(operation, authorize) {
       const signal = operation.signal;
-      if (signal.aborted || !allowedLoginUrl(url, provider, api)) return Promise.reject(new ProductHttpError('VALIDATION'));
+      if (signal.aborted) return Promise.reject(new ProductHttpError('CANCELLED'));
       ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU);
       ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_SUBMIT_ACCOUNT);
       ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD);
@@ -110,8 +131,6 @@ export function createLoginWindow(
         let handedOff = false;
         let initialUsername: string | null = null;
         let accountPending = false;
-        let authorization = url;
-        let needsNewAuthorization = false;
         const isActive = () => !closed && !signal.aborted && !window.isDestroyed();
         const isLoginSender = (event: IpcMainInvokeEvent) => isActive()
           && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame;
@@ -123,7 +142,7 @@ export function createLoginWindow(
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CHANGE_INITIAL_PASSWORD);
           ipcMain.removeHandler(IPC_CHANNELS.LOGIN_WINDOW_CANCEL);
           if (!window.isDestroyed()) window.destroy();
-          if (error?.code === 'CANCELLED' && !signal.aborted) operation.abort(error);
+          if (error && !signal.aborted) operation.abort(error);
           if (handedOff) return;
           handedOff = true;
           if (error) reject(error); else resolve(markAuthenticated);
@@ -141,16 +160,15 @@ export function createLoginWindow(
         };
         window.webContents.on('will-navigate', guardNavigation);
         window.webContents.on('will-redirect', guardNavigation);
+        window.webContents.on('render-process-gone', (_event, details) => {
+          if (!isActive()) return;
+          console.warn('[desktop] login renderer exited', details.reason);
+          finish(new ProductHttpError('UNAVAILABLE'));
+        });
         window.on('closed', cancel);
-        const currentAuthorization = async () => {
-          if (needsNewAuthorization) {
-            if (!renewAuthorization) return null;
-            const next = await renewAuthorization();
-            if (!isActive() || !allowedLoginUrl(next, provider, api)) return null;
-            authorization = next;
-            needsNewAuthorization = false;
-          }
-          return authorization;
+        const freshAuthorization = async () => {
+          const target = await authorize();
+          return allowedLoginUrl(target, provider, api) ? target : null;
         };
         ipcMain.handle(IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU, async (event) => {
           if (!isLoginSender(event) || handedOff) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
@@ -158,16 +176,17 @@ export function createLoginWindow(
           initialUsername = null;
           accountPending = true;
           try {
-            const target = await currentAuthorization();
+            const target = await freshAuthorization().catch(() => null);
             if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
-            if (!target) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
-            await openExternal(target);
+            if (!target) return { ok: false, code: 'FAILED' } satisfies LoginWindowCommandResult;
+            const launched = await waitForBrowserLaunch(openExternal, target, signal);
             if (!isActive()) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
+            if (!launched) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
             window.setAlwaysOnTop(false);
             handoff();
             return { ok: true } satisfies LoginWindowCommandResult;
           } catch {
-            return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
+            return { ok: false, code: isActive() ? 'UNAVAILABLE' : 'CANCELLED' } satisfies LoginWindowCommandResult;
           } finally {
             accountPending = false;
           }
@@ -175,12 +194,11 @@ export function createLoginWindow(
         const finishAccountLogin = async (code: string, username: string): Promise<LoginWindowCommandResult> => {
           const previous = recovery?.username === username ? recovery : null;
           const failedCallback = (): LoginWindowCommandResult => {
-            if (previous) needsNewAuthorization = true;
-            else finish(new ProductHttpError('UNAVAILABLE'));
+            if (!previous) finish(new ProductHttpError('UNAVAILABLE'));
             return { ok: false, code: 'UNAVAILABLE' };
           };
           try {
-            const target = await currentAuthorization();
+            const target = await freshAuthorization();
             if (!isActive()) return { ok: false, code: 'CANCELLED' };
             const callback = target && callbackUrl(target, api, code);
             if (!callback || !allowedLoginUrl(callback, provider, api)) return failedCallback();

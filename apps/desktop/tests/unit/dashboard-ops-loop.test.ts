@@ -478,7 +478,7 @@ async function loginOwner(snapshot: JobSnapshot | null) {
   const session = new ProductSession(
     new ProductHttp('http://127.0.0.1:4100', transport),
     { read: () => null, write: () => undefined, clear: () => undefined },
-    { open: async () => undefined },
+    { open: async (_operation, authorize) => { await authorize(); } },
     undefined,
     () => snapshot,
   );

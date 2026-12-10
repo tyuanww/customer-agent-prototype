@@ -332,7 +332,6 @@ if (!gotLock) {
             type: 'warning',
             title: '登录',
             message: '暂时无法完成登录',
-            detail: '请检查网络连接后重试。',
             buttons: ['重试', '退出'],
             defaultId: 0,
             cancelId: 1,
