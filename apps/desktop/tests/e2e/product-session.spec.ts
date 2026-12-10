@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { BaseWindow, MessageBoxOptions } from 'electron';
 import { test, expect, _electron as electron, type ElectronApplication } from '@playwright/test';
 import { closeOwnedElectron } from '../support/owned-electron';
 
@@ -17,7 +18,7 @@ function savedSessionFile(directory: string): string {
 
 function listenProductWire(options: { pausePassword?: boolean; holdExchange?: boolean } = {}) {
   const token = 's'.repeat(43);
-  const state = { authorized: false, revoked: false, passwordReceived: false, callbacks: 0, pendingExchanges: 0 };
+  const state = { authorized: false, revoked: false, passwordReceived: false, loginRequests: 0, callbacks: 0, pendingExchanges: 0 };
   let releasePassword: () => void = () => undefined;
   let apiOrigin = '';
   let identityOrigin = '';
@@ -25,6 +26,7 @@ function listenProductWire(options: { pausePassword?: boolean; holdExchange?: bo
     const url = new URL(req.url!, `http://${req.headers.host}`);
     res.setHeader('content-type', 'application/json');
     if (url.pathname === '/v1/auth/login-requests') {
+      state.loginRequests += 1;
       res.statusCode = 201; res.end(JSON.stringify({ login_id: `login_${'l'.repeat(43)}`, authorize_url: `${identityOrigin}/authorize?state=s`, expires_at: new Date(Date.now() + 300_000).toISOString() }));
     } else if (url.pathname === '/authorize') {
       res.writeHead(302, { location: `${apiOrigin}/v1/auth/callback?state=s&code=c` }); res.end();
@@ -158,6 +160,7 @@ test('startup shows only the login window until native Feishu authorization succ
     app = launched.app;
     directory = launched.directory;
     const login = await startupChooser(app);
+    expect(wire.state.loginRequests).toBe(0);
     if (process.platform === 'darwin') {
       expect(await app.evaluate(({ BrowserWindow, Menu }) => {
         const [window] = BrowserWindow.getAllWindows();
@@ -170,6 +173,7 @@ test('startup shows only the login window until native Feishu authorization succ
     }
     await login.getByRole('button', { name: '飞书登录' }).click();
     const query = await openQuery(app);
+    expect(wire.state.loginRequests).toBe(1);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
     await expect(query.getByTestId('announce-banner')).toHaveCount(0);
     const view = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());
@@ -199,6 +203,7 @@ test('startup keeps a rejected account in the chooser and opens the software aft
     app = launched.app;
     directory = launched.directory;
     const login = await startupChooser(app);
+    expect(wire.state.loginRequests).toBe(0);
     if (process.platform === 'win32') {
       expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isMenuBarVisible())).toBe(false);
     }
@@ -219,6 +224,7 @@ test('startup keeps a rejected account in the chooser and opens the software aft
     await login.locator('input[name="password"]').fill('synthetic-rejected');
     await accountButton.click();
     await expect(login.getByRole('alert')).toContainText('账号或密码不正确');
+    expect(wire.state.loginRequests).toBe(0);
     await expect(login.getByRole('alert')).toBeInViewport({ ratio: 1 });
     await expect(feishuButton).toBeInViewport({ ratio: 1 });
     await expect(help).toBeInViewport({ ratio: 1 });
@@ -231,12 +237,55 @@ test('startup keeps a rejected account in the chooser and opens the software aft
     await login.locator('input[name="password"]').fill('synthetic-password');
     await accountButton.click();
     const query = await openQuery(app);
+    expect(wire.state.loginRequests).toBe(1);
     await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
     const view = await query.evaluate(() => window.customerAgent!.product!.sessionStatus());
     expect(JSON.stringify(view)).not.toContain(wire.token);
     expect(existsSync(savedSessionFile(directory))).toBe(true);
     await query.evaluate(() => window.customerAgent!.product!.logout());
     await expect(query.getByRole('button', { name: '登录' })).toBeVisible();
+  } finally {
+    if (app) await closeOwnedElectron(app);
+    await wire.close();
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('retries startup login after the renderer exits and signs in through the replacement window', async () => {
+  const wire = listenProductWire();
+  const origin = await wire.listen();
+  let app: ElectronApplication | undefined;
+  let directory: string | undefined;
+  try {
+    ({ app, directory } = await launchProduct(origin, true));
+    const damaged = await startupChooser(app);
+    const notice = await app.evaluate(({ BrowserWindow, dialog }) => new Promise((resolve, reject) => {
+      const [window] = BrowserWindow.getAllWindows();
+      const original = dialog.showMessageBox;
+      const deadline = setTimeout(() => {
+        dialog.showMessageBox = original;
+        reject(new Error('Startup login did not offer a retry after its renderer exited'));
+      }, 8_000);
+      dialog.showMessageBox = async (windowOrOptions: BaseWindow | MessageBoxOptions, options?: MessageBoxOptions) => {
+        clearTimeout(deadline);
+        dialog.showMessageBox = original;
+        const notice = options ?? windowOrOptions;
+        if ('message' in notice) resolve({ message: notice.message, buttons: notice.buttons });
+        else reject(new Error('Startup login retry dialog did not provide options'));
+        return { response: 0, checkboxChecked: false };
+      };
+      window.webContents.forcefullyCrashRenderer();
+    }));
+    expect(notice).toEqual({ message: '暂时无法完成登录', buttons: ['重试', '退出'] });
+    await expect.poll(() => damaged.isClosed()).toBe(true);
+    const login = await startupChooser(app);
+    expect(wire.state.loginRequests).toBe(0);
+    await login.getByRole('textbox', { name: '登录名' }).fill('synthetic_agent');
+    await login.locator('input[name="password"]').fill('synthetic-password');
+    await login.getByRole('button', { name: '登录', exact: true }).click();
+    const query = await openQuery(app);
+    await expect(query.getByRole('button', { name: /· 退出$/ })).toBeVisible();
+    expect(wire.state.loginRequests).toBe(1);
   } finally {
     if (app) await closeOwnedElectron(app);
     await wire.close();

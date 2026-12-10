@@ -31,7 +31,7 @@ function fixture(options: {
     if (path.endsWith('/logout')) return new Response(null, { status: 204 });
     return Response.json(options.identity ?? user);
   }) as unknown as typeof fetch;
-  const window = { open: vi.fn<LoginWindow['open']>(async () => undefined) };
+  const window = { open: vi.fn<LoginWindow['open']>(async (_operation, authorize) => { await authorize(); }) };
   const session = new ProductSession(new ProductHttp('http://127.0.0.1:4100', transport), store, window, undefined, options.jobSnapshotFor);
   return { session, store, requests, stored, window };
 }
@@ -53,35 +53,29 @@ describe('product session lifetime', () => {
     expect(await f.session.logout()).toMatchObject({ signedIn: false });
     expect(f.requests.filter(r => r.path.endsWith('/logout'))).toHaveLength(1);
   });
-  it('exchanges the fresh PKCE authorization after the chooser renews it', async () => {
-    let authorizations = 0;
-    const latestLoginId = `login_${'b'.repeat(43)}`;
-    const f = fixture({ respond(path) {
-      if (path === '/v1/auth/login-requests') {
-        const renewed = ++authorizations > 1;
-        return Response.json({
-          login_id: renewed ? latestLoginId : `login_${'a'.repeat(43)}`,
-          authorize_url: `http://127.0.0.1:4101/authorize?state=${renewed ? 'renewed' : 'original'}`,
-          expires_at: new Date(Date.now() + 300_000).toISOString(),
-        }, { status: 201 });
-      }
-      if (path.endsWith('/exchange')) return Response.json({ ...f.stored, token_type: 'Bearer' });
-      return Response.json(user);
-    } });
+  it('waits for input past the authorization lifetime, then uses fresh PKCE to sign in', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
     const markAuthenticated = vi.fn();
-    f.window.open.mockImplementation(async (_url, _operation, renew) => {
-      await expect(renew?.()).resolves.toContain('state=renewed');
+    let submit = () => {};
+    const waitingForInput = new Promise<void>(resolve => { submit = resolve; });
+    f.window.open.mockImplementation(async (_operation, authorize) => {
+      await waitingForInput;
+      await authorize();
       return markAuthenticated;
     });
-    await expect(f.session.login()).resolves.toMatchObject({ ok: true, signedIn: true });
-    const [original, fresh, exchange] = f.requests;
-    expect(original?.path).toBe('/v1/auth/login-requests');
+    const login = f.session.login();
+    await vi.advanceTimersByTimeAsync(360_000);
+    expect(f.window.open.mock.calls[0]?.[0].signal.aborted).toBe(false);
+    expect(f.requests).toHaveLength(0);
+    submit();
+    await expect(login).resolves.toMatchObject({ ok: true, signedIn: true });
+    const [fresh, exchange] = f.requests;
     expect(fresh?.path).toBe('/v1/auth/login-requests');
-    expect(exchange?.path).toBe(`/v1/auth/login-requests/${latestLoginId}/exchange`);
+    expect(exchange?.path).toBe(`/v1/auth/login-requests/login_${'i'.repeat(43)}/exchange`);
     const nonce = JSON.parse(String(exchange?.init.body)).client_verifier;
     const expectedChallenge = createHash('sha256').update(nonce).digest('base64url');
     expect(JSON.parse(String(fresh?.init.body)).client_challenge).toBe(expectedChallenge);
-    expect(JSON.parse(String(original?.init.body)).client_challenge).not.toBe(expectedChallenge);
     expect(markAuthenticated).toHaveBeenCalledOnce();
   });
 
@@ -113,12 +107,12 @@ describe('product session lifetime', () => {
   it('replaces an unfinished login so a second click can finish', async () => {
     const f = fixture();
     let opened = 0;
-    f.window.open.mockImplementation((_url, operation) => new Promise((resolve, reject) => {
+    f.window.open.mockImplementation((operation, authorize) => new Promise((resolve, reject) => {
       const attempt = ++opened;
       const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
       if (operation?.signal.aborted) { abort(); return; }
       operation?.signal.addEventListener('abort', abort, { once: true });
-      if (attempt > 1) resolve();
+      if (attempt > 1) void authorize().then(() => resolve(), reject);
     }));
     const first = f.session.login();
     await vi.waitFor(() => expect(f.window.open).toHaveBeenCalledTimes(1));
@@ -142,31 +136,39 @@ describe('product session lifetime', () => {
       if (path.endsWith('/exchange')) return Response.json({ ...f.stored, token_type: 'Bearer' });
       return Response.json(user);
     }});
-    f.window.open.mockRejectedValueOnce(new ProductHttpError('UNAVAILABLE'));
+    const openedStates: (string | null)[] = [];
+    f.window.open.mockImplementation(async (_operation, authorize) => {
+      openedStates.push(new URL(await authorize()).searchParams.get('state'));
+      if (openedStates.length === 1) throw new ProductHttpError('UNAVAILABLE');
+    });
 
     await expect(f.session.login()).resolves.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     expect(f.session.view().signedIn).toBe(false);
     await expect(f.session.login()).resolves.toMatchObject({ ok: true, signedIn: true });
     expect(f.requests.filter(request => request.path === '/v1/auth/login-requests')).toHaveLength(2);
-    expect(f.window.open.mock.calls.map(([url]) => new URL(url!).searchParams.get('state')))
-      .toEqual(['attempt-1', 'attempt-2']);
+    expect(openedStates).toEqual(['attempt-1', 'attempt-2']);
   });
   it('cancels exchange when the login window aborts after opening the browser', async () => {
     const f = fixture();
-    f.window.open.mockImplementation(async (_url, operation) => { operation?.abort(); });
+    f.window.open.mockImplementation(async (operation, authorize) => { await authorize(); operation.abort(); });
     expect(await f.session.login()).toMatchObject({ ok: false, code: 'CANCELLED' });
     expect(f.session.view().signedIn).toBe(false);
   });
   it('reports an expired attempt as retryable and can establish a new session', async () => {
     vi.useFakeTimers();
     const f = fixture();
-    f.window.open.mockImplementationOnce(async (_url, operation) => {
-      await new Promise<void>(resolve => operation.signal.addEventListener('abort', () => resolve(), { once: true }));
+    const request = f.session.http.request.bind(f.session.http);
+    let waitingForProvider = true;
+    vi.spyOn(f.session.http, 'request').mockImplementation((path, options) => {
+      if (path.endsWith('/exchange') && waitingForProvider) return Promise.resolve({ status: 202, value: null });
+      return request(path, options);
     });
     const expired = f.session.login();
+    await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(120_000);
     await expect(expired).resolves.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     expect(f.session.view().signedIn).toBe(false);
+    waitingForProvider = false;
     await expect(f.session.login()).resolves.toMatchObject({ ok: true, signedIn: true });
     await f.session.logout();
   });
@@ -174,7 +176,8 @@ describe('product session lifetime', () => {
     const f = fixture();
     f.session.enableRemoteJobObservation();
     let cancel: (() => void) | undefined;
-    f.window.open.mockImplementationOnce(async (_url, operation) => {
+    f.window.open.mockImplementationOnce(async (operation, authorize) => {
+      await authorize();
       cancel = () => operation.abort(new ProductHttpError('CANCELLED'));
     });
     const request = f.session.http.request.bind(f.session.http);

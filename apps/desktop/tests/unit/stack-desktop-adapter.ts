@@ -28,9 +28,9 @@ export async function connectDesktopAdapter(
     write: (value: { access_token: string; expires_at: string }) => { stored = value; },
     clear: () => { stored = null; },
   }, {
-    async open(url: string, operation: AbortController) {
+    async open(operation, createAuthorization) {
       if (operation.signal.aborted) throw new Error('synthetic login aborted');
-      const authorize = new URL(url);
+      const authorize = new URL(await createAuthorization());
       const redirect = authorize.searchParams.get('redirect_uri');
       const state = authorize.searchParams.get('state');
       if (!redirect || !state) throw new Error('synthetic login window missing callback');

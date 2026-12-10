@@ -25,7 +25,8 @@ import { readOperatorDisplayName } from './operator-display-names';
 type StoredSession = { access_token: string; expires_at: string };
 export type SessionStore = { read(): unknown; write(value: StoredSession): void; clear(): void };
 export type LoginWindow = {
-  open(url: string, operation: AbortController, renewAuthorization?: () => Promise<string>): Promise<void | (() => void)>;
+  /** Create an authorization only when handing off to the provider or sending the account callback. */
+  open(operation: AbortController, authorize: () => Promise<string>): Promise<void | (() => void)>;
 };
 function validSession(v: unknown): v is StoredSession {
   return exactKeys(v, ['access_token', 'expires_at']) && typeof v.access_token === 'string'
@@ -217,11 +218,11 @@ export class ProductSession {
     if (this.token) return this.status();
     const cleared = this.invalidate(); if (!cleared.ok) return cleared;
     const epoch = this.epoch; const operation = new AbortController(); this.operation = operation;
-    const timeout = new ProductHttpError('UNAVAILABLE');
-    const deadline = setTimeout(() => operation.abort(timeout), 120_000);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     let exchangedToken: string | undefined;
+    let authorization: { loginId: string; verifier: string } | undefined;
     try {
-      const createAuthorization = async () => {
+      const markAuthenticated = await this.window.open(operation, async () => {
         const verifier = randomBytes(32).toString('base64url');
         const challenge = createHash('sha256').update(verifier).digest('base64url');
         const { value: created } = await this.http.request('/v1/auth/login-requests', {
@@ -229,14 +230,13 @@ export class ProductSession {
         });
         if (!exactKeys(created, ['login_id', 'authorize_url', 'expires_at']) || typeof created.login_id !== 'string'
           || !/^login_[A-Za-z0-9_-]{43}$/.test(created.login_id) || typeof created.authorize_url !== 'string') throw new ProductHttpError('VALIDATION');
-        return { loginId: created.login_id, authorizeUrl: created.authorize_url, verifier };
-      };
-      let authorization = await createAuthorization();
-      const markAuthenticated = await this.window.open(authorization.authorizeUrl, operation, async () => {
-        authorization = await createAuthorization();
-        return authorization.authorizeUrl;
+        authorization = { loginId: created.login_id, verifier };
+        return created.authorize_url;
       });
+      if (operation.signal.aborted) throw new ProductHttpError('CANCELLED');
+      if (!authorization) throw new ProductHttpError('VALIDATION');
       const { loginId, verifier } = authorization;
+      deadline = setTimeout(() => operation.abort(new ProductHttpError('UNAVAILABLE')), 120_000);
       for (;;) {
         const result = await this.http.request(`/v1/auth/login-requests/${loginId}/exchange`, { body: { client_verifier: verifier }, signal: operation.signal, timeoutMs: 20_000 });
         if (result.status === 202) { await delay(2_000, undefined, { signal: operation.signal }); continue; }
