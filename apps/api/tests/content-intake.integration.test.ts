@@ -28,6 +28,8 @@ import { createProductAuthService, authenticatedProductSession } from '../src/pr
 import type { ApiDatabaseBootstrapConfig } from '../src/runtime-config.js';
 import { createApprovalAdapter, type ApprovalTransport } from '../src/content-intake/approval-adapter.js';
 import { syntheticApproval } from './support/intake-approval.js';
+import { snapshotSql } from '../src/content-intake/usage-sql.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { canonical, digest } from '../src/content-intake/material.js';
 import { seedSyntheticG1aRelease } from './support/synthetic-g1a.js';
 import { createIntakePurposePool, type IntakePurposePool } from '../src/content-intake/runtime-pool.js';
@@ -41,6 +43,13 @@ function value<T>(result: IntakeResult<T>): T {
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
   if (!result.ok) throw new Error(result.reason);
   return result.value;
+}
+
+// Keep the fault local to this checkout. Release the real client before throwing.
+function afterRelease(client: PoolClient, inject: () => void): PoolClient {
+  return Object.create(client, {
+    release: { value(broken?: boolean | Error) { client.release(broken); inject(); } },
+  }) as PoolClient;
 }
 
 describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates', () => {
@@ -313,16 +322,13 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     }) as typeof store.persist };
     const observed: IntakePool = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held) {
-            rolledBack = true; await admin.query('ROLLBACK'); held = false;
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held) {
+          rolledBack = true; await admin.query('ROLLBACK'); held = false;
+        }
+        return result;
+      });
     } };
     const failures: unknown[] = [];
     try {
@@ -350,16 +356,13 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     }) as typeof store.persist };
     const observed: IntakePool = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held && ++rollbacks === 2) {
-            await admin.query('ROLLBACK'); held = false;
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held && ++rollbacks === 2) {
+          await admin.query('ROLLBACK'); held = false;
+        }
+        return result;
+      });
     } };
     try {
       await expect(createIntakeCapacity(observed, blockedStore, () => undefined)
@@ -388,27 +391,23 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const observed: IntakePool = { async connect() {
       if (releaseFailed) postReleaseConnections++;
       const client = await pool.connect(); let cleanupTimeout = false;
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          try {
-            const result = await target.query(sql, args);
-            if (sql === 'ROLLBACK' && held && ++rollbacks === 2) {
-              await admin.query('ROLLBACK'); held = false;
-            }
-            return result;
-          } catch (error) {
-            if (sql === 'SELECT backend_review.lock_content()' && held) {
-              lockErrors.push(error); cleanupTimeout = lockErrors.length === 2;
-            }
-            throw error;
+      const intercepted = interceptQuery(client, async (sql, run) => {
+        try {
+          const result = await run();
+          if (sql === 'ROLLBACK' && held && ++rollbacks === 2) {
+            await admin.query('ROLLBACK'); held = false;
           }
-        };
-        if (property === 'release') return (broken?: boolean) => {
-          target.release(broken);
-          if (cleanupTimeout && !releaseFailed) { releaseFailed = true; throw releaseFailure; }
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+          return result;
+        } catch (error) {
+          if (sql === 'SELECT backend_review.lock_content()' && held) {
+            lockErrors.push(error); cleanupTimeout = lockErrors.length === 2;
+          }
+          throw error;
+        }
+      });
+      return afterRelease(intercepted, () => {
+        if (cleanupTimeout && !releaseFailed) { releaseFailed = true; throw releaseFailure; }
+      });
     } };
     let failure: unknown;
     try { await createIntakeCapacity(observed, blockedStore, error => diagnostics.push(error))
@@ -467,14 +466,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     } };
     const observed: IntakePool = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held) { rollbacks++; await admin.query('ROLLBACK'); held = false; }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held) { rollbacks++; await admin.query('ROLLBACK'); held = false; }
+        return result;
+      });
     } };
     const diagnostics: unknown[] = [];
     try {
@@ -503,14 +499,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     } };
     const observed: IntakePool = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held) { await admin.query('ROLLBACK'); held = false; }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held) { await admin.query('ROLLBACK'); held = false; }
+        return result;
+      });
     } };
     const diagnostics: unknown[] = [];
     try {
@@ -536,16 +529,13 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const failing: IntakePool = { async connect() {
       if (failedOriginal && !injected) { injected = true; throw poolFailure; }
       const client = await pool.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held) {
-            await admin.query('ROLLBACK'); held = false; failedOriginal = true;
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held) {
+          await admin.query('ROLLBACK'); held = false; failedOriginal = true;
+        }
+        return result;
+      });
     } };
     const diagnostics: unknown[] = [];
     try {
@@ -570,19 +560,15 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     }) as typeof store.persist };
     const failing: IntakePool = { async connect() {
       const client = await pool.connect(); let releasing = false;
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held) { await admin.query('ROLLBACK'); held = false; }
-          if (sql.includes("SET state='releasing'")) releasing = true;
-          return result;
-        };
-        if (property === 'release') return (broken?: boolean) => {
-          target.release(broken);
-          if (releasing && !injected) { injected = true; throw poolFailure; }
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      const intercepted = interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held) { await admin.query('ROLLBACK'); held = false; }
+        if (sql.includes("SET state='releasing'")) releasing = true;
+        return result;
+      });
+      return afterRelease(intercepted, () => {
+        if (releasing && !injected) { injected = true; throw poolFailure; }
+      });
     } };
     const diagnostics: unknown[] = [];
     try {
@@ -607,17 +593,14 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     }) as typeof store.persist };
     const uncertain: IntakePool = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held && !lost) {
-            lost = true; await admin.query('ROLLBACK'); held = false;
-            throw new Error('synthetic lost rollback acknowledgement');
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held && !lost) {
+          lost = true; await admin.query('ROLLBACK'); held = false;
+          throw new Error('synthetic lost rollback acknowledgement');
+        }
+        return result;
+      });
     } };
     try {
       await expect(createIntakeCapacity(uncertain, blockedStore, () => undefined)
@@ -640,18 +623,15 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     }) as typeof store.persist };
     const uncertain: IntakePool = { async connect() {
       const client = await pool.connect(); let releasing = false;
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held) { await admin.query('ROLLBACK'); held = false; }
-          if (sql.includes("SET state='releasing'")) releasing = true;
-          if (sql === 'COMMIT' && releasing && !lost) {
-            lost = true; throw new Error('synthetic lost cleanup commit acknowledgement');
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held) { await admin.query('ROLLBACK'); held = false; }
+        if (sql.includes("SET state='releasing'")) releasing = true;
+        if (sql === 'COMMIT' && releasing && !lost) {
+          lost = true; throw new Error('synthetic lost cleanup commit acknowledgement');
+        }
+        return result;
+      });
     } };
     const diagnostics: unknown[] = [];
     try {
@@ -674,21 +654,17 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     }) as typeof store.persist };
     const uncertain: IntakePool = { async connect() {
       const client = await pool.connect(); let persisting = false, lost = false;
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql.includes("SET state='persisted'")) persisting = true;
-          if (sql === 'COMMIT' && persisting && !commitLost) {
-            commitLost = true; lost = true; throw new Error('synthetic lost persisted COMMIT acknowledgement');
-          }
-          return result;
-        };
-        if (property === 'release') return (broken?: boolean) => {
-          target.release(broken);
-          if (lost && !releaseLost) { releaseLost = true; throw new Error('synthetic pool release failure'); }
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      const intercepted = interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes("SET state='persisted'")) persisting = true;
+        if (sql === 'COMMIT' && persisting && !commitLost) {
+          commitLost = true; lost = true; throw new Error('synthetic lost persisted COMMIT acknowledgement');
+        }
+        return result;
+      });
+      return afterRelease(intercepted, () => {
+        if (lost && !releaseLost) { releaseLost = true; throw new Error('synthetic pool release failure'); }
+      });
     } };
     let failure: unknown;
     try { await createIntakeCapacity(uncertain, observedStore, () => undefined)
@@ -713,21 +689,17 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     }) as typeof store.persist };
     const uncertain: IntakePool = { async connect() {
       const client = await pool.connect(); let lost = false;
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql === 'ROLLBACK' && held && !rollbackLost) {
-            rollbackLost = true; lost = true; await admin.query('ROLLBACK'); held = false;
-            throw new Error('synthetic lost rollback acknowledgement');
-          }
-          return result;
-        };
-        if (property === 'release') return (broken?: boolean) => {
-          target.release(broken);
-          if (lost && !releaseLost) { releaseLost = true; throw new Error('synthetic pool release failure'); }
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      const intercepted = interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'ROLLBACK' && held && !rollbackLost) {
+          rollbackLost = true; lost = true; await admin.query('ROLLBACK'); held = false;
+          throw new Error('synthetic lost rollback acknowledgement');
+        }
+        return result;
+      });
+      return afterRelease(intercepted, () => {
+        if (lost && !releaseLost) { releaseLost = true; throw new Error('synthetic pool release failure'); }
+      });
     } };
     let failure: unknown;
     try { await createIntakeCapacity(uncertain, blockedStore, () => undefined)
@@ -766,13 +738,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
       let injected = false;
       const uncertain: IntakePool = {async connect() {
         const client = await pool.connect(); let target = false;
-        return new Proxy(client,{get(c,k) {
-          if(k==='query')return async(sql:string,args?:unknown[])=>{
-            const result=await c.query(sql,args);
-            if(phase==='admission' ? sql.includes('INSERT INTO content_intake.object_reservations') : sql.includes("SET state='persisted'"))target=true;
-            if(sql==='COMMIT'&&target&&!injected){injected=true;throw new Error('synthetic lost capacity commit');}return result;
-          }; const v:unknown=Reflect.get(c,k);return typeof v==='function'?v.bind(c):v;
-        }}) as PoolClient;
+        return interceptQuery(client, async (sql, run) => {
+          const result = await run();
+          if (phase === 'admission' ? sql.includes('INSERT INTO content_intake.object_reservations') : sql.includes("SET state='persisted'")) target = true;
+          if (sql === 'COMMIT' && target && !injected) { injected = true; throw new Error('synthetic lost capacity commit'); }
+          return result;
+        });
       }};
       const before=Number((await admin.query('SELECT count(*) FROM content_intake.object_reservations')).rows[0].count);
       await expect(createIntakeCapacity(uncertain,store,()=>undefined).persist('user-enabler','source-a','input',
@@ -837,15 +808,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let lost = false;
     const uncertain: IntakePool = { async connect() {
       const client = await pool.connect(); let persisting = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql.includes("SET state='persisted'")) persisting = true;
-          if (sql === 'COMMIT' && persisting && !lost) { lost = true; throw new Error('synthetic lost capacity COMMIT'); }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key); return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes("SET state='persisted'")) persisting = true;
+        if (sql === 'COMMIT' && persisting && !lost) { lost = true; throw new Error('synthetic lost capacity COMMIT'); }
+        return result;
+      });
     } };
     const host = await managementHost(store, uncertain);
     try {
@@ -959,15 +927,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const c = await routine(); let lost = false;
     const uncertain: IntakePool = { async connect() {
       const client = await pool.connect(); let writes = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, args?: unknown[]) => {
-          const result = await target.query(sql, args);
-          if (sql.includes('INSERT INTO content_intake.quality_rounds')) writes = true;
-          if (sql === 'COMMIT' && writes && !lost) { lost = true; throw new Error('synthetic quality COMMIT response lost'); }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key); return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes('INSERT INTO content_intake.quality_rounds')) writes = true;
+        if (sql === 'COMMIT' && writes && !lost) { lost = true; throw new Error('synthetic quality COMMIT response lost'); }
+        return result;
+      });
     } };
     const host = await managementHost(store, uncertain); let second: Awaited<ReturnType<typeof managementHost>> | undefined;
     try {
@@ -1130,28 +1095,25 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
       const gate = new Promise<void>(resolve => { release = resolve; });
       const uncertain: IntakePool = { async connect() {
         const client = await pool.connect(); let freezing = false;
-        return new Proxy(client, { get(target, property) {
-          if (property === 'query') return async (sql: string, values?: unknown[]) => {
-            if (sql === 'COMMIT' && freezing && !lost && variant === 'uncommitted') {
-              await target.query('ROLLBACK'); lost = true; throw new Error('synthetic uncertain freeze rolled back before acknowledgement');
-            }
-            const result = await target.query(sql, values);
-            // The freeze write moved behind the SOP capability; the injected loss
-            // still has to happen at the same logical moment (the statement that
-            // validates the job), or the retry is never exercised.
-            if (sql.includes("SET state='validated'") || sql.includes('freeze_sop_parsed_candidate')) freezing = true;
-            if (sql === 'COMMIT' && freezing && !lost) {
-              lost = true;
-              if (variant === 'late-freeze-cancel') { entered(); await gate; }
-              else throw new Error('synthetic committed SOP freeze acknowledgement lost');
-            }
-            if (sql === 'COMMIT' && !freezing && lost && variant === 'late-replay-cancel' && !waiting) {
-              waiting = true; entered(); await gate;
-            }
-            return result;
-          };
-          const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-        } });
+        return interceptQuery(client, async (sql, run) => {
+          if (sql === 'COMMIT' && freezing && !lost && variant === 'uncommitted') {
+            await client.query('ROLLBACK'); lost = true; throw new Error('synthetic uncertain freeze rolled back before acknowledgement');
+          }
+          const result = await run();
+          // The freeze write moved behind the SOP capability; the injected loss
+          // still has to happen at the same logical moment (the statement that
+          // validates the job), or the retry is never exercised.
+          if (sql.includes("SET state='validated'") || sql.includes('freeze_sop_parsed_candidate')) freezing = true;
+          if (sql === 'COMMIT' && freezing && !lost) {
+            lost = true;
+            if (variant === 'late-freeze-cancel') { entered(); await gate; }
+            else throw new Error('synthetic committed SOP freeze acknowledgement lost');
+          }
+          if (sql === 'COMMIT' && !freezing && lost && variant === 'late-replay-cancel' && !waiting) {
+            waiting = true; entered(); await gate;
+          }
+          return result;
+        });
       } };
       const uncertainService = createContentIntakeService(uncertain, store);
       const firstParse = uncertainService.parse(actor('enabler'), received.jobId);
@@ -1496,23 +1458,20 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const sources = new Set(['source-a']);
     const uncertain: IntakePool = { async connect() {
       const client = await pool.connect(); let publishes = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, args?: unknown[]) => {
-          if (sql === 'COMMIT' && publishes) {
-            expect(listPreviews(releaseId, sources)).toEqual([]);
-          }
-          // A pre-COMMIT failure must occur before the transaction owner sets
-          // committing=true; fail the final principal read after receipt insert.
-          if (mode === 'rollback' && publishes && sql.includes('FROM content_intake.principals')) throw new Error('synthetic final principal failure');
-          const result = await target.query(sql, args);
-          if (sql.includes('content_intake.publish_candidate(')) {
-            publishes = true; releaseId = result.rows[0].value.receipt.releaseId;
-          }
-          if (sql === 'COMMIT' && publishes && !lost) { lost = true; throw new Error('synthetic lost publish COMMIT'); }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key); return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        if (sql === 'COMMIT' && publishes) {
+          expect(listPreviews(releaseId, sources)).toEqual([]);
+        }
+        // A pre-COMMIT failure must occur before the transaction owner sets
+        // committing=true; fail the final principal read after receipt insert.
+        if (mode === 'rollback' && publishes && sql.includes('FROM content_intake.principals')) throw new Error('synthetic final principal failure');
+        const result = await run();
+        if (sql.includes('content_intake.publish_candidate(')) {
+          publishes = true; releaseId = (result.rows[0]!.value as { receipt: { releaseId: string } }).receipt.releaseId;
+        }
+        if (sql === 'COMMIT' && publishes && !lost) { lost = true; throw new Error('synthetic lost publish COMMIT'); }
+        return result;
+      });
     } };
     const host = await managementHost(store, uncertain);
     try {
@@ -1617,18 +1576,15 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let changed = false;
     const afterCommit: IntakePool = { async connect() {
       const client = await pool.connect(); let registering = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, args?: unknown[]) => {
-          if (sql.includes('INSERT INTO content_intake.objects')) registering = true;
-          const result = await target.query(sql, args);
-          if (sql === 'COMMIT' && registering && !changed) {
-            changed = true;
-            await admin.query("UPDATE content_intake.sources SET mode='legacy',mode_version=mode_version+1 WHERE source_id='source-a'");
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key); return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        if (sql.includes('INSERT INTO content_intake.objects')) registering = true;
+        const result = await run();
+        if (sql === 'COMMIT' && registering && !changed) {
+          changed = true;
+          await admin.query("UPDATE content_intake.sources SET mode='legacy',mode_version=mode_version+1 WHERE source_id='source-a'");
+        }
+        return result;
+      });
     } };
     const host = await managementHost(store, afterCommit);
     try {
@@ -1654,21 +1610,18 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let rejected = false;
     const beforeCommit: IntakePool = { async connect() {
       const client = await pool.connect(); let registering = false; let receiptWritten = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, args?: unknown[]) => {
-          if (sql.includes('INSERT INTO content_intake.objects')) registering = true;
-          const result = await target.query(sql, args);
-          if (registering && sql.includes('INSERT INTO backend_review.receipts')) receiptWritten = true;
-          // The source owner normally serializes changes under lock_content.
-          // Substitute a changed mode at the final read to test the rollback path.
-          if (receiptWritten && !rejected && sql.includes('FROM content_intake.sources src')) {
-            rejected = true;
-            return { ...result, rows: result.rows.map(row => ({ ...row, mode: 'legacy' })) };
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key); return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        if (sql.includes('INSERT INTO content_intake.objects')) registering = true;
+        const result = await run();
+        if (registering && sql.includes('INSERT INTO backend_review.receipts')) receiptWritten = true;
+        // The source owner normally serializes changes under lock_content.
+        // Substitute a changed mode at the final read to test the rollback path.
+        if (receiptWritten && !rejected && sql.includes('FROM content_intake.sources src')) {
+          rejected = true;
+          return { ...result, rows: result.rows.map(row => ({ ...row, mode: 'legacy' })) };
+        }
+        return result;
+      });
     } };
     const host = await managementHost(store, beforeCommit);
     try {
@@ -2008,16 +1961,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const uncertainPool = { async connect() {
       const client = await pool.connect();
       let registering = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          if (sql.includes('INSERT INTO content_intake.objects')) registering = true;
-          const result = await target.query(sql, values);
-          if (sql === 'COMMIT' && registering && !lost) { lost = true; throw new Error('synthetic upload COMMIT response lost'); }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        if (sql.includes('INSERT INTO content_intake.objects')) registering = true;
+        const result = await run();
+        if (sql === 'COMMIT' && registering && !lost) { lost = true; throw new Error('synthetic upload COMMIT response lost'); }
+        return result;
+      });
     } };
     const host = await managementHost(store, uncertainPool);
     try {
@@ -2232,13 +2181,13 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let delayed = false;
     const slow: IntakePool = { connect: async () => {
       const client = await pool.connect();
-      return { query: async (sql: string, parameters?: unknown[]) => {
-        const result = await client.query(sql, parameters);
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
         if (sql === 'SELECT current_release_id FROM public.content_current WHERE id=1') {
           delayed = true; await new Promise(resolve => setTimeout(resolve, 350));
         }
         return result;
-      }, release: (broken?: boolean) => client.release(broken) } as PoolClient;
+      });
     } };
     const host = await managementHost(store, slow);
     try {
@@ -2264,10 +2213,10 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const atLock = new Promise<void>(resolve => { reached = resolve; });
     const observing: IntakePool = { connect: async () => {
       const client = await pool.connect();
-      return { query: async (sql: string, parameters?: unknown[]) => {
+      return interceptQuery(client, async (sql, run) => {
         if (sql === "SELECT pg_advisory_xact_lock(hashtext('cs_ai_content_publish'))") reached();
-        return client.query(sql, parameters);
-      }, release: (broken?: boolean) => client.release(broken) } as PoolClient;
+        return run();
+      });
     } };
     const host = await managementHost(store, observing);
     const publisher = await pool.connect();
@@ -2569,12 +2518,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let identityQueries = 0;
     const observed: IntakePool = { connect: async () => {
       const client = await pool.connect();
-      return { query: async (sql: string, parameters?: unknown[]) => {
-        const result = await client.query(sql, parameters);
+      return interceptQuery(client, async (sql, run, parameters) => {
+        const result = await run();
         if (sql.includes('WITH registered AS MATERIALIZED')) scans.push({ limit: Number(parameters?.[3]), count: result.rowCount ?? 0 });
         if (sql.includes('JOIN content_intake.principal_facts')) identityQueries++;
         return result;
-      }, release: (broken?: boolean) => client.release(broken) } as PoolClient;
+      });
     } };
     const host = await managementHost(store, observed);
     try {
@@ -2642,11 +2591,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let delayed = false;
     const slow: IntakePool = { connect: async () => {
       const client = await pool.connect();
-      return { query: async (sql: string, parameters?: unknown[]) => {
-        const result = await client.query(sql, parameters);
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
         if (sql.includes('WITH registered AS MATERIALIZED')) { delayed = true; await new Promise(resolve => setTimeout(resolve, 300)); }
         return result;
-      }, release: (broken?: boolean) => client.release(broken) } as PoolClient;
+      });
     } };
     const reading = createContentIntakeService(slow, store, undefined, undefined, { principalLabels: label });
     expect(await reading.principals(logged.actor, directoryQuery)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
@@ -3297,17 +3246,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     // Fault injection at the shared SQL guard models a historical catalog which
     // no longer satisfies the invariant, without editing immutable evidence.
     let rejected=0;
-    const guarded:IntakePool={async connect(){
-      const client=await pool.connect();return new Proxy(client,{get(target,key){
-        if(key==='query')return async(sql:string,args?:unknown[])=>{
-          if(sql==='SELECT content_intake.assert_family_catalog($1::text)') {
-            rejected++;throw Object.assign(new Error('SOURCE_MISMATCH'),{code:'ZA003'});
-          }
-          return target.query(sql,args);
-        };
-        const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-      }}) as PoolClient;
-    }};
+    const guarded = {connect:async()=>interceptQuery(await pool.connect(),async(sql,run)=>{
+      if(sql==='SELECT content_intake.assert_family_catalog($1::text)') {
+        rejected++;throw Object.assign(new Error('SOURCE_MISMATCH'),{code:'ZA003'});
+      }
+      return run();
+    })};
     const reader=createContentIntakeService(guarded,store);
     const expected={ok:false,code:'FORBIDDEN',reason:'SOURCE_MISMATCH',commit:'rolled_back'};
     expect(await reader.issueEntitlement(logged.actor,{...usage,releaseId:null})).toMatchObject(expected);
@@ -3369,19 +3313,19 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
   }
   async function rollbackAfterPrepareRevocation(grantId:string, request:C['IntakeRollback'], expectedVersion:number) {
     let prepared=false, revoked=false;
-    const interleaved:IntakePool={async connect(){const client=await pool.connect();return new Proxy(client,{get(target,key){
-      if(key==='query')return async(sql:string,args?:unknown[])=>{
+    const interleaved: IntakePool = { async connect() {
+      const client = await pool.connect();
+      return interceptQuery(client, async (sql, run) => {
         if(sql.includes('FROM content_intake.rollback_plans p WHERE rollback_plan_id'))prepared=true;
-        const result=await target.query(sql,args);
+        const result=await run();
         if(sql==='COMMIT'&&prepared&&!revoked){
           revoked=true;
           value(await service.changeGrant(actor('director'),grantId,{operationId:`revoke-${request.operationId}`,
             expectedVersion,change:'revoke',reason:'合成准备后撤权',stewardPrincipalId:null}));
         }
         return result;
-      };
-      const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-    }}) as PoolClient;}};
+      });
+    } };
     const host=await managementHost(store,interleaved);
     try {
       const result=await host.app.inject({method:'POST',url:'/v1/intake/rollback',headers:{...host.headers,'content-type':'application/json'},
@@ -3392,11 +3336,15 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
   }
   it('rollback: lost COMMIT recovers the original permanent receipt without observing the provider again',async()=>{
     const {req}=await readyRollback();let lost=false;
-    const uncertain:IntakePool={async connect(){const client=await pool.connect();let writing=false;return new Proxy(client,{get(target,key){
-      if(key==='query')return async(sql:string,args?:unknown[])=>{const result=await target.query(sql,args);if(sql.includes('execute_rollback('))writing=true;
-        if(sql==='COMMIT'&&writing&&!lost){lost=true;throw new Error('synthetic rollback COMMIT lost');}return result;};
-      const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-    }}) as PoolClient;}};
+    const uncertain: IntakePool = { async connect() {
+      const client = await pool.connect(); let writing = false;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes('execute_rollback(')) writing = true;
+        if (sql === 'COMMIT' && writing && !lost) { lost = true; throw new Error('synthetic rollback COMMIT lost'); }
+        return result;
+      });
+    } };
     const first=createContentIntakeService(uncertain,store,(_id,e)=>diagnostics.push(e),createApprovalAdapter(route,provider.transport));
     expect(await first.rollback(actor('enabler'),req)).toMatchObject({ok:false,commit:'unknown',reason:'COMMIT_UNKNOWN'});
     const restarted=createContentIntakeService(pool,store);const receipt=value(await restarted.operationReceipt(actor('enabler'),req.operationId,'rollback'));
@@ -3471,10 +3419,14 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     value(await service.changeGrant(actor('director'),'business-enabler-rollback',{operationId:'short-revoke',expectedVersion:1,change:'revoke',reason:'合成短授权',stewardPrincipalId:null}));
     await admin.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,action,starts_at,expires_at,reason,steward_id,parent_grant_id)
       VALUES('short-rollback','business','director','enabler','tenant-a','app-a','scope-a','source-a','rollback',clock_timestamp()-interval '1 second',clock_timestamp()+interval '0.2 seconds','合成短授权','director','root-rollback')`);
-    const delayed:IntakePool={async connect(){const client=await pool.connect();return new Proxy(client,{get(target,key){
-      if(key==='query')return async(sql:string,args?:unknown[])=>{const result=await target.query(sql,args);if(sql.includes('INSERT INTO content_intake.rollback_plans'))await target.query('SELECT pg_sleep(0.25)');return result;};
-      const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-    }}) as PoolClient;}};
+    const delayed: IntakePool = { async connect() {
+      const client = await pool.connect();
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes('INSERT INTO content_intake.rollback_plans')) await client.query('SELECT pg_sleep(0.25)');
+        return result;
+      });
+    } };
     expect(await createContentIntakeService(delayed,store).rollbackPreview(actor('enabler'),{baseReleaseId:base,targetReleaseId:target})).toMatchObject({ok:false,reason:'PERMISSION_CHANGED'});
     expect((await admin.query('SELECT count(*) FROM content_intake.rollback_plans')).rows[0].count).toBe('0');
   });
@@ -3587,14 +3539,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
         let proceed!:()=>void;const resume=new Promise<void>(r=>{proceed=r;});
         const gated={connect:async()=>{
           const client=await pool.connect();
-          return new Proxy(client,{get(target,key){
-            if(key!=='query'){const v=Reflect.get(target,key);return typeof v==='function'?v.bind(target):v;}
-            return async(sql:string,args?:unknown[])=>{
-              const result=await target.query(sql,args);
-              if(sql.includes('intake_runtime.lock_product_session')){reached();await resume;}
-              return result;
-            };
-          }});
+          return interceptQuery(client, async (sql, run) => {
+            const result = await run();
+            if (sql.includes('intake_runtime.lock_product_session')) { reached(); await resume; }
+            return result;
+          });
         }};
         const reading=createContentIntakeService(gated,store).snapshot(logged.actor,{entitlementId:ent.entitlementId});
         await atLock;
@@ -3786,6 +3735,13 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const ent=value(await issue(ctx));expect(ent.validUntil).toBe(boundary);
     const page=value(await snapshot(ent.entitlementId));expect(page.faq.map(f=>f.entry.businessEntryId)).toEqual(['faq-one']);
     expect(page.vocabulary.map(v=>v.displayName)).toEqual(['原始标签','原始标签']);
+    const damaged=createContentIntakeService({connect:async()=>interceptQuery(await pool.connect(),async(sql,run)=>{
+      const result=await run();
+      if(sql.includes('JOIN content_intake.vocabulary_displays')) Reflect.set(result.rows[0]!.value as object,'displayName',null);
+      return result;
+    })},store);
+    expect(await damaged.snapshot((await seat()).actor,{entitlementId:ent.entitlementId}))
+      .toMatchObject({ok:false,reason:'FILE_INVALID',commit:'rolled_back'});
     expect(await snapshot(ent.entitlementId,{productIds:[]})).toMatchObject({ok:false,code:'VALIDATION'});
     expect((await admin.query('SELECT product_ids,scenario_ids FROM content_intake.entitlement_contexts WHERE entitlement_hash=$1',[digest(ent.entitlementId)])).rows).toEqual([{product_ids:['prod-one'],scenario_ids:['scene-one']}]);
     // A selection filters: another product does not match a row that requires prod-one.
@@ -3799,6 +3755,25 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     expect(value(await snapshot(unselected.entitlementId)).faq.map(f=>f.entry.businessEntryId)).toEqual(['faq-one']);
   });
 
+  it('usage: validates the whole page without looking up empty vocabulary',async()=>{
+    await publicationBase();
+    await familyPublish('page-check',[familyRow('first'),familyRow('last')]);
+    let corrupt:object|undefined,lookups=0;
+    const reader=createContentIntakeService({connect:async()=>interceptQuery(await pool.connect(),async(sql,run)=>{
+      const result=await run();
+      if(sql.includes('JOIN content_intake.vocabulary v'))lookups++;
+      if(corrupt && sql===snapshotSql) Object.assign(result.rows.at(-1)!.e as object,corrupt);
+      return result;
+    })},store);
+    const {actor}=await seat();
+    const {entitlementId}=value(await reader.issueEntitlement(actor,{...usage,releaseId:null}));
+    expect(value(await reader.snapshot(actor,{entitlementId})).faq).toHaveLength(2);
+    for(corrupt of [{answerText:null},{productRefs:[{id:'probe',displayVersion:'bad'}]}]){
+      expect(await reader.snapshot(actor,{entitlementId})).toMatchObject({ok:false,reason:'FILE_INVALID',commit:'rolled_back'});
+    }
+    expect(lookups).toBe(0);
+  });
+
   it('usage: does not renew or return a page after its immutable deadline, even when facts are refreshed', async () => {
     await publicationBase();
     await admin.query(`INSERT INTO content_intake.principal_facts VALUES ('agent',2,ARRAY['dept-a'],'job-agent',true,
@@ -3808,14 +3783,14 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     await admin.query(`INSERT INTO content_intake.principal_facts VALUES ('agent',3,ARRAY['dept-a'],'job-agent',true,
       statement_timestamp(),statement_timestamp()+interval '5 minutes',repeat('c',64))`);
     await admin.query("UPDATE content_intake.principals SET current_facts_version=3 WHERE principal_id='agent'");
-    const slow={async connect() {const client=await pool.connect();return new Proxy(client,{get(target,key) {
-      if (key==='query') return async(sql:string,args?:unknown[])=>{
-        const result=await target.query(sql,args);
-        if (sql.includes('SELECT DISTINCT jsonb_build_object')) await target.query('SELECT pg_sleep(1.1)');
+    const slow = { async connect() {
+      const client = await pool.connect();
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === snapshotSql) await client.query('SELECT pg_sleep(1.1)');
         return result;
-      };
-      const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-    }}) as PoolClient;}};
+      });
+    } };
     expect(await createContentIntakeService(slow,store).snapshot((await seat()).actor,{entitlementId:ent.entitlementId}))
       .toMatchObject({ok:false,reason:'PERMISSION_CHANGED'});
     expect(await snapshot(ent.entitlementId)).toMatchObject({ok:false,reason:'LEASE_EXPIRED'});
@@ -3833,6 +3808,20 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
       ids.push(...page.faq.map(f=>f.entry.businessEntryId));nextCursor=page.nextCursor;
     } while (nextCursor!==null);
     expect(ids).toEqual(rows.map(r=>r[0]));expect(new Set(ids).size).toBe(5000);
+    type Plan = { 'Relation Name'?: string; 'Actual Loops': number; 'Actual Rows': number; Plans?: Plan[] };
+    const plan = await admin.query<{ 'QUERY PLAN': [{ Plan: Plan }] }>(
+      `EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ${snapshotSql}`,
+      [ent.releaseId, ent.scopes.map(scope => scope.sourceId), new Date(), [], [], '', '', 101],
+    );
+    const firstPage = plan.rows[0]!['QUERY PLAN'][0].Plan;
+    expect(firstPage['Actual Rows']).toBe(101);
+    const checkScans = (node: Plan) => {
+      if (node['Relation Name'] === 'release_lineage') {
+        expect(node['Actual Loops'], 'Avoid a lineage lookup for every catalog entry').toBeLessThan(rows.length);
+      }
+      node.Plans?.forEach(checkScans);
+    };
+    checkScans(firstPage);
   },60_000);
 
   it('usage: pages within the 100 vocabulary budget and rejects an individually unpageable candidate before review', async () => {
@@ -4106,19 +4095,15 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let revoked = false;
     const betweenTransactions: IntakePool = { async connect() {
       const client = await publicationPool!.connect();
-      return new Proxy(client,{ get(target,key) {
-        if (key === 'query') return async (sql: string,args?: unknown[]) => {
-          const result = await target.query(sql,args);
-          if (sql === 'COMMIT' && !revoked) {
-            revoked = true;
-            value(await service.changeGrant(actor('director'),'business-enabler-publish',{
-              operationId:'revoke-between-publish-transactions',expectedVersion:1,change:'revoke',reason:'合成发布撤权',stewardPrincipalId:null }));
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target,key);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'COMMIT' && !revoked) {
+          revoked = true;
+          value(await service.changeGrant(actor('director'),'business-enabler-publish',{
+            operationId:'revoke-between-publish-transactions',expectedVersion:1,change:'revoke',reason:'合成发布撤权',stewardPrincipalId:null }));
+        }
+        return result;
+      });
     } };
     const publishing = createContentIntakeService(betweenTransactions,store,(_id,error)=>diagnostics.push(error),undefined,
       { requireProductSession:true });
@@ -4142,15 +4127,12 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
   it('recovers a lost publication COMMIT after restart without remote I/O or a second release', async () => {
     await publicationBase();const { request }=await publishable();let lost=false;
     const unreliable = { async connect() { const client=await pool.connect();let publishing=false;
-      return new Proxy(client,{ get(target,key) {
-        if (key==='query') return async (sql: string,args?: unknown[]) => {
-          if (sql.includes('content_intake.publish_candidate')) publishing=true;
-          const result=await target.query(sql,args);
-          if (sql==='COMMIT' && publishing && !lost) { lost=true;throw new Error('synthetic publication response lost'); }
-          return result;
-        };
-        return Reflect.get(target,key,target);
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        if (sql.includes('content_intake.publish_candidate')) publishing=true;
+        const result=await run();
+        if (sql==='COMMIT' && publishing && !lost) { lost=true;throw new Error('synthetic publication response lost'); }
+        return result;
+      });
     } };
     const first=createContentIntakeService(unreliable,store,(_id,e)=>diagnostics.push(e),createApprovalAdapter(route,provider.transport));
     expect(await first.publish(actor('enabler'),request)).toMatchObject({ ok:false,commit:'unknown',reason:'COMMIT_UNKNOWN' });
@@ -4168,15 +4150,15 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let resume!:()=>void;const released=new Promise<void>(resolve=>{resume=resolve;});
     let cancelledAtLock!:()=>void;const waiting=new Promise<void>(resolve=>{cancelledAtLock=resolve;});
     let publishing=false;
-    const intercepted={ async connect() { const client=await pool.connect();return new Proxy(client,{ get(target,key) {
-      if (key==='query') return async(sql:string,args?:unknown[])=>{
+    const intercepted: IntakePool = { async connect() {
+      const client = await pool.connect();
+      return interceptQuery(client, async (sql, run) => {
         if (publishing && sql==='SELECT backend_review.lock_content()') cancelledAtLock();
-        const result=await target.query(sql,args);
+        const result=await run();
         if (sql.includes('content_intake.publish_candidate')) { publishing=true;reached();await released; }
         return result;
-      };
-      const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-    } }) as PoolClient; } };
+      });
+    } };
     const runner=createContentIntakeService(intercepted,store,(_id,e)=>diagnostics.push(e),createApprovalAdapter(route,provider.transport));
     const pending=runner.publish(actor('enabler'),request);await committing;
     const cancel=runner.cancel(actor('other'),{ operationId:'waiting-cancel',key:c.key });await waiting;resume();
@@ -4308,15 +4290,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let injected = false;
     const uncertainPool = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client,{ get(target,key) {
-        if (key === 'query') return async (sql: string,values?: unknown[]) => {
-          const result = await target.query(sql,values);
-          if (sql === 'COMMIT' && !injected) { injected=true; throw new Error('synthetic quality response lost'); }
-          return result;
-        };
-        const member: unknown = Reflect.get(target,key);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'COMMIT' && !injected) { injected=true; throw new Error('synthetic quality response lost'); }
+        return result;
+      });
     } };
     const req = { operationId:'uncertain-quality',key:c.key,phase:'initial',checks:qualityChecks(frozen) };
     expect(await createContentIntakeService(uncertainPool,store).checkQuality(actor('enabler'),req)).toMatchObject({ ok:false,commit:'unknown' });
@@ -4452,15 +4430,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     let injected = false;
     const uncertainPool = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (sql === 'COMMIT' && !injected) { injected = true; throw new Error('synthetic lost response after commit'); }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'COMMIT' && !injected) { injected = true; throw new Error('synthetic lost response after commit'); }
+        return result;
+      });
     } };
     const uncertain = createContentIntakeService(uncertainPool, store);
     const req = batch('manager');
@@ -4488,15 +4462,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
       VALUES ('short-import','business','director','enabler','tenant-a','app-a','scope-a','source-a','import',clock_timestamp()-interval '1 second',clock_timestamp()+interval '0.2 seconds','合成短时授权','director','root-import')`);
     const delayed = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (sql.includes('AS actor_jobs')) await target.query('SELECT pg_sleep(0.25)');
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes('AS actor_jobs')) await client.query('SELECT pg_sleep(0.25)');
+        return result;
+      });
     } };
     expect(await createContentIntakeService(delayed, store).receive(actor('enabler'), 'source-a', req))
       .toMatchObject({ ok: false, reason: 'PERMISSION_CHANGED' });
@@ -4538,15 +4508,11 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const gate = new Promise<void>(resolve => { resume = resolve; });
     const delayed = { async connect() {
       const client = await pool.connect();
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (sql.startsWith('SELECT current_release_id')) { reached(); await gate; }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, key);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } }) as PoolClient;
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.startsWith('SELECT current_release_id')) { reached(); await gate; }
+        return result;
+      });
     } };
     const pending = createContentIntakeService(delayed, store).receive(actor('enabler'), 'source-a', req);
     await atBase;
@@ -4722,10 +4688,14 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     value(await service.changeGrant(actor('director'),'business-enabler-publish',{operationId:'replace-publish-grant',expectedVersion:1,change:'revoke',reason:'合成到期检查',stewardPrincipalId:null}));
     await admin.query(`INSERT INTO content_intake.grants(grant_id,kind,issuer_id,recipient_id,tenant_id,app_id,scope_id,source_id,action,starts_at,expires_at,reason,steward_id,parent_grant_id)
       VALUES('short-publish','business','director','enabler','tenant-a','app-a','scope-a','source-a','publish',clock_timestamp()-interval '1 second',clock_timestamp()+interval '0.3 seconds','合成短授权','director','root-publish')`);
-    const delayed:IntakePool={async connect(){const client=await pool.connect();return new Proxy(client,{get(target,key){
-      if(key==='query')return async(sql:string,args?:unknown[])=>{const result=await target.query(sql,args);if(sql.includes('SELECT content_intake.publish_candidate('))await target.query('SELECT pg_sleep(0.35)');return result;};
-      const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-    }})as PoolClient;}};
+    const delayed: IntakePool = { async connect() {
+      const client = await pool.connect();
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes('SELECT content_intake.publish_candidate(')) await client.query('SELECT pg_sleep(0.35)');
+        return result;
+      });
+    } };
     expect(await createContentIntakeService(delayed,store).publish(actor('enabler'),request)).toMatchObject({ok:false,commit:'rolled_back'});await noPublication();
   });
 
@@ -4736,11 +4706,17 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
       ['faq-one','合成限时问题','合成正文','','','分类','','启用','2020-01-01T00:00:00Z',boundary.replace('.000Z','Z'),'','','','','false'],
     ]);
     let reachedFinalWrite=false;
-    const delayed:IntakePool={async connect(){const client=await pool.connect();return new Proxy(client,{get(target,key){
-      if(key==='query')return async(sql:string,args?:unknown[])=>{const result=await target.query(sql,args);
-        if(sql.includes('SELECT content_intake.publish_candidate(')){reachedFinalWrite=true;await target.query('SELECT pg_sleep($1)',[Math.max(0,Date.parse(boundary)-Date.now())/1000+0.05]);}return result;};
-      const member:unknown=Reflect.get(target,key);return typeof member==='function'?member.bind(target):member;
-    }})as PoolClient;}};
+    const delayed: IntakePool = { async connect() {
+      const client = await pool.connect();
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql.includes('SELECT content_intake.publish_candidate(')) {
+          reachedFinalWrite = true;
+          await client.query('SELECT pg_sleep($1)', [Math.max(0, Date.parse(boundary) - Date.now()) / 1000 + 0.05]);
+        }
+        return result;
+      });
+    } };
     expect(await createContentIntakeService(delayed,store).publish(actor('enabler'),request)).toMatchObject({ok:false,commit:'rolled_back'});
     expect(reachedFinalWrite).toBe(true);
     await noPublication();
@@ -4749,9 +4725,10 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
   // Explicit historical fixture: immutable approval-v1 records are inserted as
   // pre-existing history. No application API creates an approval or changes policy.
   async function legacyHistory(label='legacy') {
-    const inputRequest=await input(`${label}-input`,null,[['faq-one','合成问题','第一行。\n第二行。','','','分类','','启用','','','','内部说明','','','false']]);
-    inputRequest.baseReleaseId=(await admin.query('SELECT current_release_id FROM public.content_current WHERE id=1')).rows[0]?.current_release_id??null;
-    const c=value(await service.parse(actor('enabler'),value(await service.receive(actor('enabler'),'source-a',inputRequest)).jobId));
+    const req=await input(`${label}-input`,null,
+      ['faq-one','unlisted'].map(id=>[id,'合成问题','第一行。\n第二行。','','','分类','','启用','','','','内部说明','','','false']));
+    req.baseReleaseId=(await admin.query('SELECT current_release_id FROM public.content_current WHERE id=1')).rows[0]?.current_release_id??null;
+    const c=value(await service.parse(actor('enabler'),value(await service.receive(actor('enabler'),'source-a',req)).jobId));
     const confirmed=value((await confirm(c,`${label}-source`)).result);
     const id=`history-${label}`,reviewId=`history-review-${label}`;
     await admin.query(`INSERT INTO content_intake.candidate_versions(candidate_id,version,source_id,scope_id,source_version,object_id,file_sha256,actor_id,base_release_id,
@@ -4797,7 +4774,8 @@ describe.skipIf(!enabled)('P2 sealed synthetic authority and durable candidates'
     const next=await publishable('mixed-source-b',undefined,'b');const mixed=value(await publisher.publish(user,next.request)).releaseId!;
     expect((await admin.query('SELECT source_id,publication_policy FROM content_intake.release_lineage WHERE release_id=$1 ORDER BY source_id',[mixed])).rows)
       .toEqual([{source_id:'source-a',publication_policy:'approval-v1'},{source_id:'source-b',publication_policy:'direct-v1'}]);
-    const ent=value(await issue());expect(value(await snapshot(ent.entitlementId)).faq).toHaveLength(1);
+    const ent=value(await issue());
+    expect(value(await snapshot(ent.entitlementId)).faq.map(f=>f.entry.businessEntryId)).toEqual(['faq-one']);
     const follow=await publishable('after-mixed',undefined,'b');
     await changeHistoricalApproval(h.reviewId,state);
     expect(await snapshot(ent.entitlementId)).toMatchObject({ok:false});expect(await issue()).toMatchObject({ok:false});

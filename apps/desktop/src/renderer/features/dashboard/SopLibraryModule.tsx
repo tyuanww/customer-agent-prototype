@@ -22,10 +22,6 @@ function sopStatusText(state: SopUse['state'] | undefined, fallback: string): st
   return fallback;
 }
 
-function stepNotice(action: '已更新' | '已删除', title: string): string {
-  return `${action}「${title}」。`;
-}
-
 function SopButton(props: ButtonProps) {
   return <Button type="default" {...props} autoInsertSpace={false} />;
 }
@@ -42,69 +38,31 @@ function toCsv(items: readonly DashboardSopNode[]): string {
   return [header, ...rows].join('\n');
 }
 
-export function SopLibraryModule({
-  sop,
-  canUploadSop: uploadProp,
-  canUpdateSop: updateProp = false,
-  canDeleteSop: deleteProp = false,
-  uploadBlock: uploadBlockProp = '',
-}: {
-  sop?: SopUse;
-  canUploadSop?: boolean;
-  canUpdateSop?: boolean;
-  canDeleteSop?: boolean;
-  uploadBlock?: string;
-} = {}) {
-  const usingSnapshot = sop !== undefined;
+export function SopLibraryModule({ sop }: { sop?: SopUse }) {
   const open = sop?.state === 'open';
-  const canUploadSop = usingSnapshot ? open === true && uploadProp !== false : uploadProp === true;
-  const canUpdateSop = usingSnapshot ? open === true : updateProp;
-  const canDeleteSop = usingSnapshot ? false : deleteProp;
-  const uploadBlock = sopStatusText(sop?.state, uploadBlockProp);
   const items = useMemo(() => (
     sop?.state === 'open' ? sop.nodes.filter((item) => item.lifecycle === 'active') : null
   ), [sop]);
   const loading = sop?.state === 'pending';
   const emptyText = sopStatusText(sop?.state, NO_CHANNEL_EMPTY);
-  const pendingNotice = useRef<string | undefined>(undefined);
-  const noticePending = useRef(false);
-  const [message, setMessage] = useState('');
-  const [acted, setActed] = useState(false);
-  const report = (text: string) => { setActed(true); setMessage(text); };
+  const [message, report] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftBody, setDraftBody] = useState('');
   const [customTitle, setCustomTitle] = useState('');
   const uploadRef = useRef<HTMLInputElement>(null);
-  const liveRef = useRef(true);
-
-  const load = (notice?: string) => {
-    if (notice === undefined) return;
-    pendingNotice.current = notice;
-    noticePending.current = true;
-    report(notice);
-  };
 
   useEffect(() => {
-    liveRef.current = true;
-    return () => { liveRef.current = false; };
-  }, []);
-
-  useEffect(() => {
-    if (!items) return;
-    setSelectedId((current) => current && items.some((item) => item.nodeId === current)
-      ? current
-      : items[0]?.nodeId ?? null);
-    if (noticePending.current) {
-      noticePending.current = false;
-      setMessage(pendingNotice.current ?? (items.length === 0 ? NO_STEPS : ''));
+    if (!items) {
+      setCustomTitle('');
+      setSelectedId(null);
       return;
     }
-    if (items.length === 0) setMessage((current) => current || NO_STEPS);
+    setSelectedId(current => current && items.some(item => item.nodeId === current)
+      ? current : items[0]?.nodeId ?? null);
   }, [items]);
 
   const selected = (items ?? []).find((item) => item.nodeId === selectedId) ?? null;
-  const emptyStateOwnsMessage = items === null && !acted;
   useEffect(() => {
     setDraftTitle(selected?.title ?? '');
     setDraftBody(selected?.body ?? '');
@@ -120,21 +78,14 @@ export function SopLibraryModule({
           type="file"
           accept=".csv"
           hidden
-          disabled={!canUploadSop}
+          disabled={!open}
           onChange={(event: ChangeEvent<HTMLInputElement>) => {
             const file = event.target.files?.[0];
             event.target.value = '';
-            if (sop && sop.state !== 'open') {
-              if (uploadBlock) report(uploadBlock);
-              return;
-            }
-            if (!canUploadSop) {
-              if (uploadBlock) report(uploadBlock);
-              return;
-            }
+            if (!open || !file) return;
             const api = window.dashboardOps;
-            if (!file || !api) {
-              report(file ? NO_CHANNEL_EMPTY : message);
+            if (!api) {
+              report(NO_CHANNEL_EMPTY);
               return;
             }
             if (file.size > SOP_UPLOAD_MAX_BYTES) {
@@ -148,27 +99,23 @@ export function SopLibraryModule({
               }
               const result = await api.sopImport(csvText);
               report(result.ok ? `已导入 ${result.nodeCount} 个节点` : result.message);
-              if (result.ok) load();
             });
           }}
         />
         <SopButton
           data-testid="sop-upload"
-          disabled={!canUploadSop}
+          disabled={!open}
           onClick={() => uploadRef.current?.click()}
         >
           上传
         </SopButton>
-        {!canUploadSop && uploadBlock
-          ? <span className="wb-inline-block" data-testid="sop-upload-block">{uploadBlock}</span>
-          : <span className="wb-inline-block">上传 CSV 会替换现在的 SOP。</span>}
+        {open && <span className="wb-inline-block">上传 CSV 会替换现在的 SOP。</span>}
         <SopButton
           type={selected ? 'primary' : 'default'}
           data-testid="sop-update"
-          disabled={!canUpdateSop}
+          disabled={!open}
           onClick={() => {
-            if (sop && sop.state !== 'open') return;
-            if (!canUpdateSop) return;
+            if (!open) return;
             const api = window.dashboardOps;
             if (!api) {
               report(NO_CHANNEL_EMPTY);
@@ -198,48 +145,16 @@ export function SopLibraryModule({
                 report(result.message);
                 return;
               }
-              const notice = stepNotice('已更新', title);
-              report(notice);
-              load(notice);
+              report(`已更新「${title}」。`);
             });
           }}
         >
           更新
         </SopButton>
-        <SopButton
-          danger
-          data-testid="sop-delete"
-          disabled={!canDeleteSop}
-          onClick={() => {
-            if (!canDeleteSop) return;
-            const api = window.dashboardOps;
-            if (!api) {
-              report(NO_CHANNEL_EMPTY);
-              return;
-            }
-            if (!selected) {
-              report(OPS_LOOP_COPY.selectSop);
-              return;
-            }
-            const title = selected.title;
-            void api.sopDelete({
-              nodeId: selected.nodeId,
-              expectedVersion: selected.version,
-            }).then((result) => {
-              if (isDashboardOpsFailure(result)) {
-                report(result.message);
-                return;
-              }
-              const notice = stepNotice('已删除', title);
-              report(notice);
-              load(notice);
-            });
-          }}
-        >
-          删除
-        </SopButton>
+        <SopButton danger data-testid="sop-delete" disabled title="当前工作台不提供删除操作">删除</SopButton>
         <SopButton
           data-testid="sop-export"
+          disabled={!items?.length}
           onClick={() => {
             if (!window.dashboardOps) {
               report(NO_CHANNEL_EMPTY);
@@ -262,6 +177,7 @@ export function SopLibraryModule({
         </SopButton>
         <Input
           aria-label="新步骤名称"
+          disabled={!open}
           placeholder="新步骤的名称"
           style={{ width: 220 }}
           value={customTitle}
@@ -269,9 +185,9 @@ export function SopLibraryModule({
         />
         <SopButton
           data-testid="sop-custom-step"
-          disabled={!canUploadSop}
+          disabled={!open}
           onClick={() => {
-            if (sop && sop.state !== 'open') return;
+            if (!items) return;
             const api = window.dashboardOps;
             if (!api) {
               report(NO_CHANNEL_EMPTY);
@@ -283,15 +199,14 @@ export function SopLibraryModule({
               return;
             }
             const nodeId = `sop_${crypto.randomUUID()}`;
-            const current = items ?? [];
             const csv = toCsv([
-              ...current,
+              ...items,
               {
                 nodeId,
                 parentNodeId: selected?.nodeId ?? null,
                 title,
                 body: '待填写',
-                sortKey: current.length,
+                sortKey: items.length,
                 version: 1,
                 lifecycle: 'active',
               },
@@ -302,9 +217,7 @@ export function SopLibraryModule({
                 return;
               }
               setCustomTitle('');
-              const notice = `已整树导入「${title}」。`;
-              report(notice);
-              load(notice);
+              report(`已整树导入「${title}」。`);
             });
           }}
         >
@@ -315,7 +228,7 @@ export function SopLibraryModule({
         <Input aria-label="步骤名称" value={draftTitle} onChange={(event) => setDraftTitle(event.target.value)} />
         <Input.TextArea aria-label="步骤内容" rows={3} value={draftBody} onChange={(event) => setDraftBody(event.target.value)} />
       </div> : null}
-      {message && !emptyStateOwnsMessage ? <p className="sop-status" data-testid="sop-write-status" role="status">{message}</p> : null}
+      {message && message !== emptyText ? <p className="sop-status" data-testid="sop-write-status" role="status">{message}</p> : null}
       {items === null && loading ? <WorkbenchLoading rows={5} label="正在读取 SOP" /> : items === null ? (
         <p className="wb-state wb-state-empty" data-testid="sop-library-empty">{emptyText}</p>
       ) : items.length === 0 ? (

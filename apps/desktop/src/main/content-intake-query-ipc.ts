@@ -50,7 +50,7 @@ export function registerContentIntakeQueryIpc(session: IntakeUsageSession | null
       if (channel === C.INTAKE_QUERY_ACCESS) return { ok: true, ...await query.access() };
       if (channel === C.INTAKE_QUERY_SELECT && isIntakeShopRequest(args[0])) return { ok: true, ...await query.access(args[0].shopId) };
       if (channel === C.INTAKE_QUERY_CONDITIONS && isIntakeQueryConditionRequest(args[0])) return { ok: true, ...query.selectConditions(args[0]) };
-      if (channel === C.INTAKE_QUERY_SEARCH && isIntakeSearchRequest(args[0])) return { ok: true, rows: await query.search(args[0].queryText, args[0].contextId) };
+      if (channel === C.INTAKE_QUERY_SEARCH && isIntakeSearchRequest(args[0])) return { ok: true, ...await query.search(args[0].queryText, args[0].contextId) };
       if (channel === C.INTAKE_QUERY_COPY && isIntakeCopyRequest(args[0])) return { ok: true, ...await query.copy(args[0].key) };
       if (channel === C.INTAKE_QUERY_OPEN_SOP_CANDIDATE && isIntakeSopCandidateRequest(args[0])) return await query.openSopCandidate(args[0].key);
       query.cancel(); return { ok: true, cancelled: true };

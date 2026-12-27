@@ -1,10 +1,10 @@
 # 如何验证桌面 Demo
 
-本页按「要证明什么 → 跑哪条命令 → 它实际证明了什么」组织。命令都可以复制。先看本机静态 / 自动化结果，再单独列出只有真实设备才能证明的门禁。
+选命令见第 6 节。
 
 相关文档：[第一次运行](tutorial-first-run.md) · [CONTRIBUTING](../CONTRIBUTING.md) · [换成这一版未签名包](how-to-upgrade-unsigned.md) · [项目架构](reference-project-architecture.md) · [桌面合同](reference-desktop-contracts.md) · [桌面语义检索](reference-desktop-retrieval.md) · [How to 启动检索浮窗](how-to-run-macos-semantic-query.md) · [How to 用一张表替换四库之一](how-to-replace-one-library.md) · [How to 下架一条已发布话术](how-to-retire-a-script.md) · [本机目录与当前发布](explanation-catalog-lease.md) · [API adapter 衔接](reference-api-adapter-handoff.md) · [失败安全说明](explanation-failure-safe-lifecycle.md) · [README](../README.md) · [执行清单](plans/2026-09-06-execution-goal.md) · [Windows 安装包 DRAFT](plans/2026-09-10-windows-package-and-device-verification.md) · [macOS M5 人工核验](how-to-verify-macos-m5.md) · [macOS 打包态远端](how-to-macos-packaged-product-remote.md) · [办公机远端](how-to-office-machine-product-remote.md) · [Linux 打包态远端](how-to-linux-packaged-product-remote.md)
 
-> 本 Demo 是合成数据、不代发。默认狐狸路径可以不接 API；显式 loopback 合成栈才接通本机 API。验证通过不等于可以正式发包，也不等于真实 OS 焦点 / 台前调度已被证明。
+> Demo 只用合成数据，不代发。默认狐狸可离线，显式 loopback 栈用本机 API。另验真实 OS 焦点、台前调度和外发资格。
 
 ---
 
@@ -18,34 +18,34 @@ node -v    # 需要 v24.x
 pnpm -v    # 项目锁定 11.19.0
 ```
 
-企业 CA 只适用于当前这台需要系统根证书的开发机，不是通用验证前置。不要关闭 TLS 验证。
+按需用系统根证书和企业 CA。禁关 TLS 验证。
 
-`pnpm` 报未知脚本时跑 `pnpm help:dev`（打印黄金路径和下一步），再用 `pnpm run` 看仓根脚本。日常入口也可用 `pnpm start`。
-
-本页**不**要求你现在执行 Electron E2E 或打包。下列命令按需使用；文档任务的范围选择见文末「选择检查范围」。
+日常用 `pnpm start`，按需跑 Electron E2E 或打包。未知脚本查 `pnpm help:dev` 和仓根 `pnpm run`。
 
 ---
 
 ## 1. 先选命令
 
-| 你想证明 | 命令 | 包含完整 drag-settle？ | 会生成图标吗？ | 会先 build 吗？ |
+四个仓外检索文件在指定 API origin 时均带后缀。
+
+| 范围 | 命令 | drag-settle 覆盖 | 生成图标 | 构建及前提 |
 | --- | --- | --- | --- | --- |
-| 狐狸几何 / 姿态 / 探头 / FoxApp 组件的日常回归 | `pnpm test:float` | **不含** Main 完整 drag-settle 矩阵 | 否 | 否 |
-| 仓内现有狐狸 / App 图标合同仍成立 | `pnpm test:assets` | 否 | **否**（只读现有资产；临时目录自测不等于改仓） | 否 |
-| 带 `@float` 标签的 Electron 浮窗 smoke | `pnpm test:e2e:float` | 只覆盖 smoke 里标注 `@float` 的用例 | 否 | **是**（脚本自身先 `pnpm build`） |
-| 静态质量 + 全量 unit/component | `pnpm lint` `pnpm typecheck` `pnpm test` `pnpm build` | `pnpm test` 含 `overlay-controller-fox-settle`，仍不是真实 OS 拖拽 | 否 | `pnpm build` 本身是构建 |
-| W6 统一非设备总门 | `pnpm check` | 含全量 unit/component，不含真实 OS 人工门 | 否 | 是；并生成/扫描非部署型正式服务候选 |
-| W4 database 全门禁 | `pnpm test:db` | 不涉及桌面拖拽 | 否 | 会构建 database package，并启动一次性 PG15 cluster |
-| 全量 Electron Playwright | `pnpm test:e2e` | 含浮窗与 Dashboard smoke，仍不是真实设备门禁 | 否 | **是** |
-| 本机未签名 macOS 证明包 | `pnpm package:mac:local` | 否 | 会先 `generate:app-icons` | 会先 `pnpm build:services` 再桌面 `pnpm build` |
-| 本机合成栈（M1） | `node scripts/synthetic-stack/stack.ts start` | 否 | 否 | 需要先 `pnpm build:services`。**若当前已是 `rel_6` MENOKIN，不要 start**，见 [检索浮窗](how-to-run-macos-semantic-query.md) |
-| 仓外索引 `questions[]`（Doc2Query） | `pnpm retrieval:questions` | 否 | 否 | 只写仓外 `retrieval-index.json`（有 API origin 时带后缀）。`--dry-run` 只计数。禁止写进 git 工作树，不 `stack start` |
-| 仓外正文向量（embo-01） | `pnpm retrieval:embeddings` | 否 | 否 | 只写仓外 `retrieval-embeddings.json`（有 API origin 时带后缀）。缺文件或 hash 失配时查询退回 BM25 正文 |
-| 仓外 hydrate 对齐 | `pnpm retrieval:hydrate` | 否 | 否 | 点胶囊「登录」会按当前发布写仓外 `retrieval-hydrate.json`（有 API origin 时带后缀）。CLI `--from` 手工写入；空 snapshot 和不大于现有文件的种子 snapshot 不覆盖。不 `stack start` |
-| 从未命中统计 | `pnpm retrieval:never-hit` | 否 | 否 | 对照仓外 hydrate 与 `retrieval-telemetry.json`（有 API origin 时带后缀）。不记问句原文，不打 leftover `/v1/search` |
+| 狐狸几何、姿态、探头、FoxApp | `pnpm test:float` | 缺 Main 完整矩阵 | 否 | 否 |
+| 狐狸与 App 图标合同 | `pnpm test:assets` | 否 | 否，仓内只读，另在临时目录自测 | 否 |
+| Electron 浮窗 smoke | `pnpm test:e2e:float` | 仅 `@float` | 否 | 先 `pnpm build` |
+| 静态与全量单测、组件 | `pnpm lint` `pnpm typecheck` `pnpm test` `pnpm build` | `pnpm test` 含 `overlay-controller-fox-settle`，实机另验 | 否 | 最后构建 |
+| W6 非设备总门 | `pnpm check` | 全部单测、组件，实机另验 | 否 | 构建，生成并扫描非部署型正式服务候选 |
+| W4 database | `pnpm test:db` | 无 | 否 | 构建 database，启动临时 PG15 |
+| 全量 Electron Playwright | `pnpm test:e2e` | 浮窗与 Dashboard smoke，实机另验 | 否 | 是 |
+| 本机未签名 macOS | `pnpm package:mac:local` | 否 | `generate:app-icons` | `pnpm build:services` 后跑桌面 `pnpm build` |
+| M1 合成栈 | `node scripts/synthetic-stack/stack.ts start` | 否 | 否 | 先 `pnpm build:services`。**已有 `rel_6` MENOKIN 禁用 start**，见[检索浮窗](how-to-run-macos-semantic-query.md) |
+| 仓外 `questions[]`（Doc2Query） | `pnpm retrieval:questions` | 否 | 否 | 仅仓外 `retrieval-index.json`，`--dry-run` 只计数。禁写工作树、禁 `stack start` |
+| 仓外正文向量（embo-01） | `pnpm retrieval:embeddings` | 否 | 否 | 仅仓外 `retrieval-embeddings.json`。缺失或 hash 不符退回 BM25 正文 |
+| 仓外 hydrate | `pnpm retrieval:hydrate` | 否 | 否 | 胶囊登录按当前发布写 `retrieval-hydrate.json`。CLI 用 `--from`，空快照和不大于现有文件的种子不覆盖。禁 `stack start` |
+| 从未命中 | `pnpm retrieval:never-hit` | 否 | 否 | 对照仓外 hydrate 与 `retrieval-telemetry.json`。不记问句原文，不调 `/v1/search` |
 | 正式 macOS 外发门禁 | `pnpm package:mac` | 否 | 同上 | 同上，但当前会因 Demo `appId` fail-closed |
-| 本机未签名 Windows 证明包 | `pnpm package:win` | 否 | 会先生成 ICO | 会先 electron-vite build |
-| 本机未签名 Linux 证明包 | `pnpm package:linux` | 否 | 会先生成 PNG | 须在 **Linux** 上跑；macOS 交叉会失败 |
+| 本机未签名 Windows | `pnpm package:win` | 否 | 先生成 ICO | 先跑 electron-vite build |
+| 本机未签名 Linux | `pnpm package:linux` | 否 | 先生成 PNG | 须在 **Linux** 上跑，macOS 交叉失败 |
 
 ---
 
@@ -57,7 +57,7 @@ pnpm -v    # 项目锁定 11.19.0
 pnpm test:float
 ```
 
-根命令会委派给 `apps/desktop`；包内实际执行：
+`apps/desktop` 实际执行
 
 ```text
 vitest run \
@@ -75,7 +75,7 @@ vitest run \
 | overlay 窗工厂、几何常量、狐狸姿态分层、探头权限、FoxApp 组件合同 | **完整 drag-settle**：不跑 `apps/desktop/tests/unit/overlay-controller-fox-settle.test.ts`，不覆盖 Main `generation` / `settleId` / `commitFoxDragSettle` 矩阵 |
 | 轻量、可反复跑 | 真实拖拽、真实台前调度、真实 OS 焦点 |
 
-完整 drag-settle 在 `pnpm test` 里，不在这条 fast loop。
+完整矩阵用 `pnpm test`。
 
 ### 2.2 `pnpm test:assets`
 
@@ -83,7 +83,7 @@ vitest run \
 pnpm test:assets
 ```
 
-根命令会委派给 `apps/desktop`；包内实际执行：
+`apps/desktop` 实际执行
 
 ```text
 vitest run tests/unit/fox-head-assets.test.ts tests/unit/app-identity.test.ts
@@ -91,10 +91,10 @@ vitest run tests/unit/fox-head-assets.test.ts tests/unit/app-identity.test.ts
 
 | 能证明 | 不能证明 |
 | --- | --- |
-| 现有 `apps/desktop/assets/fox-head-master.png`、Dashboard 深色耳麦、`apps/desktop/assets/app-icon.png` 以及路径候选仍满足合同 | **不等于生成**。它不调用 `pnpm generate:fox-head` / `pnpm generate:app-icons` 去改仓内图标 |
-| 生成器在临时目录的自检（若测试里用到） | 没有把临时产物写成新的 SSOT |
+| `apps/desktop/assets/` 下的 `fox-head-master.png`、`app-icon.png`、Dashboard 深色耳麦及候选路径合同 | 不运行 `pnpm generate:fox-head` 或 `pnpm generate:app-icons` 改仓内图标 |
+| 临时目录内生成器自检 | 不创建第二真源 |
 
-要重新派生图标，必须显式跑生成脚本，见 [桌面合同](reference-desktop-contracts.md#11-公开-scripts-和模块图)。
+派生须显式运行脚本，见 [桌面合同](reference-desktop-contracts.md#11-公开-scripts-和模块图)。
 
 ### 2.3 `pnpm test:e2e:float`
 
@@ -102,12 +102,11 @@ vitest run tests/unit/fox-head-assets.test.ts tests/unit/app-identity.test.ts
 pnpm test:e2e:float
 ```
 
-桌面包脚本定义是 `pnpm build && playwright test tests/e2e/smoke.spec.ts --grep @float`。
+`apps/desktop` 执行 `pnpm build && playwright test tests/e2e/smoke.spec.ts --grep @float`。
 
 | 能证明 | 不能证明 |
 | --- | --- |
-| 当前构建产物能被 Playwright 拉起；`@float` 用例（左右停靠 / drag-settle、harness 下的舞台边界、局部 follow / 睡眠 / press、reduced motion、Dock 程序证据等） | 真实 macOS 台前调度、真实贴边 hover / retract、真实程序坞点击观感、真实全局快捷键投递、完整 Dashboard E2E（那些不带 `@float`） |
-| 脚本**自身包含 build**；不要再假设「上次的 `apps/desktop/out/` 一定够用」 | OS 焦点一定落到输入框（自动化 activate ≠ 真实应用激活） |
+| 构建并启动当前产物，验左右停靠、drag-settle、模拟舞台边界、局部 follow、睡眠、press、reduced motion 与 Dock 程序状态 | 实机台前调度、贴边悬停伸缩、程序坞点击、全局快捷键、OS 输入焦点与完整 Dashboard E2E |
 
 ### 2.4 全量静态 + 构建 + 全量 E2E
 
@@ -122,26 +121,26 @@ pnpm test:e2e
 | --- | --- | --- |
 | `pnpm lint` | ESLint 通过 | 运行时行为 |
 | `pnpm typecheck` | `tsc --noEmit` 通过 | 打包签名 |
-| `pnpm test` | Vitest 全量 unit / component，**含** drag-settle、Dashboard 授权、合同、database 普通 lane 与 API mock/失败关闭 | PostgreSQL 15 隔离集成门禁、真实窗口、真实剪贴板持久化到用户会话 |
-| `pnpm build` | `electron-vite` 写出 `apps/desktop/out/main`、`apps/desktop/out/preload`、`apps/desktop/out/renderer` | 可以发给客户 |
+| `pnpm test` | Vitest 单测和组件，含 drag-settle、Dashboard 授权、合同、常规数据库、API mock 和失败关闭 | PG15 隔离集成、真实窗口和用户会话剪贴板持久化 |
+| `pnpm build` | `electron-vite` 写 `apps/desktop/out/{main,preload,renderer}` | 可以发给客户 |
 | `pnpm test:e2e` | 先 build，再跑全部 Playwright（浮窗交接、数字键复制、Dashboard 可信入口 / 单例 / 安全隔离 / Dock 恢复） | 真实设备门禁，见第 4 节 |
 
-数据库实现、migration、runner、verifier 或 PG harness 有变化时，另跑：
+数据库实现、migration、runner、verifier 或 PG harness 变化时另跑
 
 ```bash
 CUSTOMER_AGENT_PG15_BIN=/path/to/postgresql-15/bin pnpm test:db
 CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/app.test.ts
 ```
 
-两条命令都只创建私有临时 data directory / Unix socket / database，结束后清理；不连接共享或生产数据库。前者证明 migration/catalogue/ledger，后者证明 runtime readiness、runtime/admin 角色隔离、策略函数完整性和失败关闭。普通桌面/UI 改动无需反复运行这些重门禁。
+两者用私有临时目录、Unix socket 和库，结束清理。禁连共享或生产库。前者验 migration/catalogue/ledger，后者验 runtime readiness、runtime/admin 角色隔离、策略函数和失败关闭。普通桌面改动免跑。
 
-探头 / 缩回、Query 边角缩放，以及 Dashboard 导航、主题、筛选和模块交互由 `pnpm test` 中的 unit/component 测试覆盖；默认 Playwright 门禁不再执行透明 overlay 或 macOS draggable region 下不稳定的长鼠标拖拽。真实贴边 hover / retract、Query 边角缩放和侧栏拖拽仍按第 4 节实机验收。`pnpm test:e2e` 截图写到本机忽略的 `.gstack/qa-reports/screenshots/`。不要把历史 `evidence/qa/2026-08-13/` 里的像素尺寸抄成当前 Query 高度。
+`pnpm test` 覆盖探头伸缩、Query 边角缩放、Dashboard 导航、主题、筛选和交互。透明 overlay 或 macOS draggable region 长拖不稳定，Playwright 默认不测。贴边伸缩、Query 边角缩放和侧栏拖拽按第 4 节实机验。`pnpm test:e2e` 截图在本机忽略的 `.gstack/qa-reports/screenshots/`。禁止沿用 `evidence/qa/2026-08-13/` 的 Query 高度。
 
 ---
 
 ## 3. 打包命令：输出路径、能证明 / 不能证明
 
-三类打包都**不是**「点一下就能外发」。本仓 `build.appId` 仍是 `local.demo.customer-agent`。
+禁止外发。`build.appId` 仍是 `local.demo.customer-agent`。
 
 ### 3.1 `pnpm package:mac:local`
 
@@ -160,22 +159,22 @@ CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vit
 | Universal 可执行文件同时含 `arm64` 与 `x86_64` | Developer ID 签名、公证、Gatekeeper 对外部下载放行 |
 | 包内 `THIRD_PARTY_NOTICES.md` 与 Electron / Chromium 许可非空 | 本 Demo 自身已被授权分发给外包或客户 |
 | 品牌 ICNS 门禁通过；无 `app-update.yml` / `latest*.yml` / `.blockmap` | 真实机器上的 Dock 观感、第一次打开的系统对话框 |
-| 每个本地产物文件名带 `UNSIGNED`；`codesign --verify` **必须失败**（未签名） | 「可以发给别人试」；Mac 人工验收 |
-| 打包应用只读 userData 下 `synthetic-stack.json`；缺文件且包内无精确 extraResources `synthetic-offline.json` 则 fail-closed `missing`。当前包会带该文件，空 userData 首次启动才 seed 离线 S0，不覆盖已有 `synthetic-local`，也不改读环境变量 | 环境变量可改打包客户端指向；删掉 userData 配置就能冒充离线 |
+| 本地文件名含 `UNSIGNED`，`codesign --verify` **必须失败** | 「可以发给别人试」；Mac 人工验收 |
+| 打包态只读 userData 的 `synthetic-stack.json`。首次离线初始化、`synthetic-offline.json`、`missing` 和 `synthetic-local` 保护见 P3 | 改环境变量或删除配置切换模式 |
 
-该包禁止外发。经外部渠道下载后通常会被 Gatekeeper 拦截。自动化后验和本机构建图**不能**写成 Mac 人工验收。
+外部下载通常被 Gatekeeper 拦截。Mac 须另做人工验收。
 
-根命令 `pnpm package:mac:local` 会先 `pnpm build:services`。干净 worktree 若只跑桌面包脚本、未构建 `@customer-agent/contracts`，electron-vite 会在解析该包入口时失败。
+`pnpm package:mac:local` 先跑 `pnpm build:services`。干净树若跳过 `@customer-agent/contracts` 构建，electron-vite 无法解析入口。
 
 #### 打包态接到本机合成栈
 
-`pnpm package:mac:local` 只证明构建图。要用 UNSIGNED `.app` 跑合成查询链：
+用 `pnpm package:mac:local` 验构建。另用 UNSIGNED `.app` 验合成查询。
 
-1. `node scripts/synthetic-stack/stack.ts start`（写入 Electron userData 下的 `synthetic-stack.json`：macOS `~/Library/Application Support/客服话术浮窗 Demo/`，Windows `%APPDATA%\客服话术浮窗 Demo\`，Linux `~/.config/客服话术浮窗 Demo/`（若设置 `XDG_CONFIG_HOME` 则走该目录）。只含 `mode` 与两个精确 loopback origin，无 token）
-2. 需要单独刷新或打印路径：`node scripts/synthetic-stack/stack.ts packaged-profile`（stdout 只有路径，不含开发态环境变量）
+1. `node scripts/synthetic-stack/stack.ts start` 写 Electron userData 的 `synthetic-stack.json`。目录为 macOS `~/Library/Application Support/客服话术浮窗 Demo/`，Windows `%APPDATA%\客服话术浮窗 Demo\`，Linux `~/.config/客服话术浮窗 Demo/`（优先 `XDG_CONFIG_HOME`）。文件仅含 `mode` 和两个精确 loopback origin，无 token。
+2. 单独刷新用 `node scripts/synthetic-stack/stack.ts packaged-profile`。stdout 只打印路径。
 3. 打开 `release/local-unsigned/mac/mac-universal/客服话术浮窗.app`，或安装同一目录下的 UNSIGNED DMG/ZIP
 
-打包态**忽略** `CUSTOMER_AGENT_DESKTOP_API_ORIGIN` / `CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN`。缺文件或 origin 不合法则拒启，不回退 S0 fixture。这仍不是签名、公证、外发或 M5 人工验收。
+按 D1、M1 验在线合成配置。签名、公证、外发和 M5 人工验收另验。
 
 ### 3.2 `pnpm package:mac`
 
@@ -185,17 +184,17 @@ CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vit
 node apps/desktop/scripts/verify-mac-release-env.mjs && node apps/desktop/scripts/package-macos.mjs distribution
 ```
 
-若前置通过，输出目录将是 `release/distribution/`，产物**不得**带 `UNSIGNED`，构建后再做 `codesign --verify --deep --strict`、`spctl --assess --type execute`、`xcrun stapler validate`。
+前置通过后输出到 `release/distribution/`。产物禁带 `UNSIGNED`。构建后验 `codesign --verify --deep --strict`、`spctl --assess --type execute`、`xcrun stapler validate`。
 
-**当前仓库不能暗示已经可以正式发包。** `verify-mac-release-env.mjs` 会在以下任一条件失败时直接退出：
+`verify-mac-release-env.mjs` 遇到任一项即拒绝发包
 
 - 不在 macOS 上构建
-- 没有完整 Xcode（不能只靠 Command Line Tools）
+- 缺完整 Xcode（仅 Command Line Tools 不够）
 - `appId` 以 `local.` 开头或包含 `.demo.`——**当前就是 `local.demo.customer-agent`**
 - 没有 `Developer ID Application` 且未设 `CSC_LINK`
 - 没有 Apple 公证凭证（API key / Apple ID / keychain profile 三选一）
 
-因此：在公司确定长期 Bundle ID、安装证书并配置公证之前，`pnpm package:mac` 的预期结果是 **fail-closed**，不会静默产出可误外发的未签名包。不要把「脚本存在」写成「正式包已打通」。
+公司确定长期 Bundle ID、安装证书并配置公证前，`pnpm package:mac` 应失败关闭。禁止降级为未签名包或声称已可正式外发。
 
 ### 3.3 `pnpm package:win`
 
@@ -206,27 +205,27 @@ node apps/desktop/scripts/verify-mac-release-env.mjs && node apps/desktop/script
 - `release/local-unsigned/windows/客服话术浮窗-<version>-win-x64-UNSIGNED.exe`
 - `release/local-unsigned/windows/win-unpacked/`（含 `resources/icon.ico` 与 `resources/synthetic-offline.json`）
 
-本仓没有 Windows `distribution` 路径。`mode !== 'local'` 会直接抛错。
+Windows 仅支持 `local`，其他模式抛错。
 
-`apps/desktop/scripts/verify-windows-package.mjs` 能证明：存在 `UNSIGNED.exe`、无更新元数据、`win-unpacked/resources/icon.ico` 与 `apps/desktop/build/icon.ico` 字节一致、许可文件非空、`resources/synthetic-offline.json` 是精确 `{ "mode": "synthetic-offline" }`。
+`apps/desktop/scripts/verify-windows-package.mjs` 验 `UNSIGNED.exe`、无更新元数据、`win-unpacked/resources/icon.ico` 与 `apps/desktop/build/icon.ico` 字节一致、许可文件非空、`resources/synthetic-offline.json` 是精确 `{ "mode": "synthetic-offline" }`。
 
-它**不能**证明：PE 可执行文件内部图标资源、Authenticode / EV 签名、真实 Windows 安装、任务栏图标、办公机快捷键。对应验收必须在 Windows 设备上做。禁止把未签名产物写成已签名。
+PE 内部图标、Authenticode / EV 签名、安装、任务栏图标和办公快捷键须在 Windows 实机验。禁止把未签名写成已签名。
 
-本机（macOS 交叉打包，2026-09-17）`pnpm package:win` 通过后验：产物 `客服话术浮窗 Demo-0.3.0-win-x64-UNSIGNED.exe`，`win-unpacked/resources/synthetic-offline.json` 为精确 offline 文档。**这不是办公机安装/启动/卸载验收。** 办公机勾选见 [how-to-office-machine-first-round.md](how-to-office-machine-first-round.md)。
+2026-09-17 macOS 交叉打包 `pnpm package:win` 通过后验。 `客服话术浮窗 Demo-0.3.0-win-x64-UNSIGNED.exe`，`win-unpacked/resources/synthetic-offline.json` 精确 offline。[办公机安装、启动和卸载另验](how-to-office-machine-first-round.md)。
 
-W6 的 GitHub Actions `Windows feasibility smoke` 在 hosted Windows runner 上执行 `pnpm test:e2e:windows-feasibility` 与 `pnpm package:win`。定向 E2E 会实际启动 `apps/desktop/out/main/index.js`，不经过 `apps/desktop/node_modules/@customer-agent/*` 的嵌套解析；`package:win` 先构建 `packages/contracts` runtime `dist`，再让 electron-vite 把该包内联进 main，并在打包前检查产物不含 workspace 裸导入。该路径确认 Fox / Query 两个 overlay 使用透明背景、快捷键注册成功、查询窗可打开并能干净退出；它比“脚本存在”多证明一次 clean-checkout 的 Windows 运行路径与未签名产物后验，但仍不是企业坐席真机、IME/DPI/读屏、真实 OS 按键投递、GPU 合成观感、签名、更新、Pilot 或 D1–D5 产品会话验收。安装包与实机方案见 [DRAFT](plans/2026-09-10-windows-package-and-device-verification.md)，未批准开工，本页命令不得当作已授权打包。
+W6 在 GitHub Actions `Windows feasibility smoke` 的 Windows runner 用干净检出运行 `pnpm test:e2e:windows-feasibility` 和 `pnpm package:win`。E2E 启动 `apps/desktop/out/main/index.js`，不依赖 `apps/desktop/node_modules/@customer-agent/*` 嵌套解析。打包先构建 `packages/contracts` 的 runtime `dist`，electron-vite 内联进 main，打包前禁止 workspace 裸导入。
+
+验证 Fox / Query 透明背景、快捷键注册、查询窗打开、干净退出及未签名产物后验。另验坐席实机、IME/DPI/读屏、OS 按键、GPU 合成、签名、更新、Pilot 和 D1–D5 会话。[安装与实机草案](plans/2026-09-10-windows-package-and-device-verification.md)未获批准，本文不授权打包。
 
 ### 3.4 `pnpm package:linux`
 
 输出目录：`release/local-unsigned/linux/`
 
-预期产物：文件名含 `UNSIGNED` 的 AppImage。`mode !== 'local'` 会直接抛错。非 Linux 主机会直接抛错。本机（macOS）**不得**把「脚本存在」写成「Linux 包已打出」。
+仅 Linux 主机和 `local` 模式可用，否则抛错。macOS 未打出 Linux 包。产物不含 PostgreSQL，未签名，禁止外发。
 
-`apps/desktop/scripts/verify-linux-package.mjs` 能证明：输出目录里有非空 UNSIGNED AppImage、无 `.blockmap` / `latest*` 更新元数据。它**不能**证明：在 Linux 上启动、桌面图标、远端登录。勾选见 [Linux 打包态远端](how-to-linux-packaged-product-remote.md)，全部未观察。
+`apps/desktop/scripts/verify-linux-package.mjs` 检查非空 UNSIGNED AppImage 和无 `.blockmap` / `latest*`。Linux 启动、桌面图标和登录仍待[远端勾选](how-to-linux-packaged-product-remote.md)。
 
-禁止把未签名产物写成已签名或可外发。不含 PostgreSQL。
-
-CI `Linux feasibility smoke` 在 ubuntu-latest 上跑 `pnpm package:linux`，把 `*UNSIGNED*` 上传为 workflow artifact（不是 Release），安装 Playwright/Electron 系统库，再用 xvfb 跑 `@linux-feasibility`。Overlay smoke 启动的是打包过程打出的 `out/`，**不是** AppImage。仍不是 IME、签名或 [远端勾选](how-to-linux-packaged-product-remote.md)。
+CI `Linux feasibility smoke` 在 ubuntu-latest 跑 `pnpm package:linux`，把 `*UNSIGNED*` 存为工作流产物，不发 Release。安装 Playwright/Electron 系统库后以 xvfb 跑 `@linux-feasibility`。核对 smoke 启动目标为 `out/`，确认运行的**不是** AppImage。AppImage、IME、签名和[远端](how-to-linux-packaged-product-remote.md)另验。
 
 ### 3.5 W6 正式服务候选产物
 
@@ -235,30 +234,32 @@ pnpm artifact:m0:build
 pnpm artifact:m0:verify
 ```
 
-`artifact:m0:build` 和 `artifact:m0:verify` 都只接受干净工作树；builder 会自行执行全包构建，避免把旧 `dist` 误绑定到当前提交。输出位于 `release/m0-formal-runtime-candidate/`，只允许 `.js`、`.d.ts`、`.json`，内容包括 contracts、database（排除 testkit）和 API 编译结果、合同消费锁及逐文件 SHA-256 manifest。manifest 固定 `deployable=false`、`runtime_activated=false`；验证器要求 `build_git_sha` 与当前 HEAD 一致、合同身份通过仓库 intake 验证、候选合同锁与仓库受控锁逐字节一致，并拒绝 source map、tests/testkit、符号链接、桌面合成 fixture 模块、E2E 开关和常见凭证格式。该目录是 M0 构建隔离证据，不是可部署生产包。
+两命令都要求干净树。builder 全量重建，`release/m0-formal-runtime-candidate/` 仅收 `.js`、`.d.ts`、`.json`，含 contracts、database（无 testkit）、API、消费锁和逐文件 SHA-256 manifest。
+
+M0 仅证构建隔离，`deployable=false`、`runtime_activated=false`。核对 `build_git_sha` 等于 HEAD、合同身份通过 intake、锁与受控锁逐字节一致。拒收 source map、tests/testkit、符号链接、桌面合成 fixture、E2E 开关和常见凭证格式。
 
 ---
 
 ## 4. 真实设备 / OS 门禁（自动化代替不了）
 
-下列事项即使 E2E 绿了也仍需实机：
+以下须实机另验。
 
 | 门禁 | 为什么自动化不够 |
 | --- | --- |
-| 真实程序坞点击、Cmd+Tab、Dock 图标观感 | Playwright `activate` / `app.dock.isVisible()` 只是程序证据 |
-| 真实键盘焦点进入查询输入框 | BrowserWindow / WebContents 投递与 OS 激活不是一回事 |
-| 真实全局快捷键 | 自动化环境往往无法稳定注入 |
-| 真实台前调度舞台边界 | 代码**接受** `getBounds()`；没有自动化套件能宣称「真实 Stage Manager 已证明」 |
-| macOS 折叠侧栏按钮命中 | CDP click 不能冒充 OS 命中 |
+| Dock 点击与图标、Cmd+Tab | `activate` 和 `app.dock.isVisible()` 仅反映程序状态 |
+| 查询框键盘焦点 | BrowserWindow / WebContents 投递不能证明 OS 激活 |
+| 全局快捷键 | 模拟注入不稳 |
+| 台前调度边界 | `getBounds()` 无法验证真实 Stage Manager |
+| macOS 折叠侧栏按钮 | CDP click 无法证明 OS 命中 |
 | 跨实体多显示器拖拽 | 单屏开发机测不到 |
 | Windows 玻璃是否模糊桌面 | 取决于 GPU / 合成器 |
-| 正式签名 / 公证 / 外发 | 当前 `local.demo` appId 直接挡住 `package:mac` |
+| 签名、公证及外发 | `local.demo` appId 阻断 `package:mac` |
 
 ---
 
 ## 5. 空间占用与清理
 
-Electron 项目的工作区体积通常主要来自可再生成内容，而不是 UI 源码。先审计，再清理：
+先盘点，再预览清理范围。
 
 ```bash
 pnpm workspace:size
@@ -266,53 +267,51 @@ pnpm workspace:check
 pnpm clean:preview
 ```
 
-`workspace:size` 按磁盘分配量拆分 `release/`、各 workspace 包的 `node_modules/` 与已知构建输出、精确派生图标、`.git/`、本地工具索引 / 报告与其余源码。项目外的 pnpm store、Playwright / Electron 下载缓存不会算进工作区总量，也不会被仓内清理脚本修改。
+`workspace:size` 单列发布包、依赖、已知构建输出及图标、Git、索引与报告。仓外 pnpm store、Playwright 和 Electron 缓存不计入且不清理。`categories[].bytes`、`totalBytes` 和清理报告按磁盘分配量统计，按 inode 去重。
 
-`workspace:check` 按现有三组检查全部保留输入。源码、测试、文档、资产、migration、生成源码与配置的上限为 **22.5 MiB + 652 KiB**，`contracts/upstream/` 冻结合同为 **26.1 MiB**，`evidence/` 冻结证据为 **10.5 MiB**，默认总体上限为 **54.8 MiB + 652 KiB**。FINAL-005-B 按实际逻辑字节核算生成类型闭包、0085 源与产物、正常链实现及测试，增加 531 KiB 配额。FINAL-005-C 对 0086 源与产物、query facts、HTTP 测试和说明核算实际保留输入，增加 121 KiB。分组或总量任一超限均非零退出，合同和证据完整计费。
+`workspace:check` 按[分组与总预算](../scripts/workspace-hygiene.mjs)核算源码、测试、文档、资产、migration、生成源码和配置，另两组为 `contracts/upstream/` 与 `evidence/`，冻结项全计。FINAL-005-B 和 C 曾分别增加 531 和 121 KiB。`--remainder-budget-mib=N` 只改总量上限。禁用临时参数或删除冻结历史规避默认门禁。
 
-预算统计采用逻辑字节：普通文件按实际内容长度，符号链接按链接文本的字节长度（含悬空链接），不跟随链接，目录不计元数据。同一源路径只计一次；不同路径即使内容相同或互为硬链接，也分别计入各自所属分组。`workspaceInventory` 的 `sourceBudgetGroups[].bytes` 和 `checkWorkspaceBudget` 的 `remainderBytes` 使用此口径；`categories[].bytes`、`totalBytes`、`workspace:size` 与清理报告继续使用 allocated bytes（磁盘分配量，按 inode 去重），用于盘点占用和预计回收空间，不能用来限制跨平台源内容。
+`workspaceInventory.sourceBudgetGroups[].bytes` 和 `checkWorkspaceBudget` 的 `remainderBytes` 用逻辑字节。逐路径计文件长度或链接文本，含悬空链接，不跟随链接，硬链接和同内容文件分计，目录元数据不计。
 
-`node_modules`、精确已知构建输出/派生图标、本地发布包、`.git`、`.codegraph` 和用户参考 ZIP 继续单列；未知输出、canonical 资产、构建配置和已提交 generated source 不会被宽泛排除。历史分组依据及2026-10-09批准记录见[预算收尾证据](../evidence/qa/intake-size-closeout/README.md#批准后的正式预算检查)。`--remainder-budget-mib=N` 只改变总量上限，不能绕过分组门禁；分组政策变更须根据真实构成另行审阅，不能删除冻结历史或仅靠临时参数使默认门禁显绿。
+`node_modules`、精确构建输出和派生图标、本地包、`.git`、`.codegraph` 与用户参考 ZIP 单列。未知输出、canonical 资产、配置和已提交生成源码仍计。改分组须据实另审，见[2026-10-09 预算记录](../evidence/qa/intake-size-closeout/README.md#批准后的正式预算检查)。
 
 | 命令 | 行为 | 恢复方式 |
 | --- | --- | --- |
 | `pnpm clean:preview` | 默认 dry-run；列出本地未签名包、`apps/desktop/out/`、派生 `apps/desktop/build/icon.*`、测试报告、gstack QA 报告与 Vite 缓存 | 无改动 |
-| `pnpm workspace:check` | 检查三个保留输入分组的逻辑字节 22.3/16/10.5 MiB 上限及总量 48.1 MiB 上限 | 按输出定位增长归属；纠正误计或评审必要增量后重跑，不自动删除冻结输入 |
+| `pnpm workspace:check` | 任一分组或总量超限即失败 | 定位增长，纠正误计或评审增量，禁止自动删除冻结输入 |
 | `pnpm clean:generated` | 只删除上面的精确 allowlist | `pnpm build`、相应 `package:*` / 测试命令重新生成 |
 | `pnpm clean:deep:preview` | 预览 generated + `node_modules` | 无改动 |
 | `pnpm clean:deep` | 在 generated 之外删除根、API、database 与桌面包依赖目录；适合归档或依赖树严重陈旧时 | `pnpm install --frozen-lockfile`，再按需 `pnpm electron:install` |
 
-`clean:generated` 本身就是执行入口，不要给它追加 `--dry-run`。预览必须使用独立的 `clean:preview`；CLI 会拒绝未知参数，避免把无效参数误认为已经覆盖了 `--apply`。
+`clean:generated` 直接执行，禁止追加 `--dry-run`。预览用 `clean:preview`。未知参数会被拒绝，不能抵消 `--apply`。
 
-清理器会核对仓库包名、realpath 和精确 allowlist；遇到符号链接、仓外路径或未知 scope 会 fail-closed。它永远不接受 `.git`、`.codegraph`、`apps/desktop/src`、`apps/desktop/assets`、`evidence`、`docs`、`apps/desktop/tests` 和 `clawd-on-desk-0.15.0.zip` 作为目标。冻结 QA 证据、用户只读参考，以及 `docs/reference-api-adapter-handoff.md` 这类衔接说明都不是缓存，清理脚本不得删除。
+清理器核对包名、realpath 和精确 allowlist，拒绝符号链接、仓外路径、未知 scope 以及 `.git`、`.codegraph`、`apps/desktop/src`、`apps/desktop/assets`、`evidence`、`docs`、`apps/desktop/tests` 和 `clawd-on-desk-0.15.0.zip`。禁删冻结 QA、只读参考和 `docs/reference-api-adapter-handoff.md` 等衔接说明。
 
-业内通常把依赖视为锁文件可重建内容、把安装包交给 CI artifact / Release 的保留策略，而不是长期堆在源码工作区；测试报告应短期保存；共享 pnpm store 只偶尔运行 `pnpm store prune`，避免切旧分支时反复下载；Playwright 浏览器使用系统级共享缓存及其自身的未引用版本回收。
+依赖按锁文件重建。安装包按 CI artifact / Release 策略保留，测试报告短期留存。共享 pnpm store 偶尔用 `pnpm store prune`，避免切分支反复下载。Playwright 复用系统缓存并回收未引用版本。
 
 ## 6. 选择检查范围
 
-验证范围以 [AGENTS.md 第6节](../AGENTS.md#6-验证与证据) 为准；本页只解释命令和证据边界。普通文档任务执行 `git diff --check`、`pnpm docs:check` 及引用/语义核对；不默认运行 lint/typecheck/test/build。命令、CI 或构建输入实际变化时，按其代码影响面验证。
+按 [AGENTS.md 第6节](../AGENTS.md#6-验证与证据) 选检查，注明未测的 Electron、打包和实机项。纯文档验引用、语义、`git diff --check` 和 `pnpm docs:check`。命令、CI 或构建输入变化按代码影响面验。
 
-`pnpm verify:plan --base <commit>` 显示本地差异的 CI 路由（包含未提交与新增文件）。机器分类由 `scripts/verification-policy.mjs` 唯一拥有：文档走轻量预检，代码改动进入 PR 快速门禁；主分支和手动运行再执行完整异步 CI，包含 PG15、正式候选和跨平台打包。PR workflow 以 `PR fast gate` 汇总，主分支 workflow 以 `CI gate` 汇总，失败、取消或缺失输出不能放行。
+`pnpm verify:plan --base <commit>` 按 `scripts/verification-policy.mjs` 预览 CI（含未提交和新增文件）。文档轻检，代码跑 `PR fast gate`。主分支及手动 `CI gate` 异步验 PG15、正式候选和跨平台打包。失败、取消或缺结果均拦截。
 
-`pnpm test` 构建服务依赖一次并执行测试；`pnpm build` 只构建和检查生成物。PR 快速门禁使用 `pnpm check:pr`，覆盖 workspace、lint、typecheck、架构边界和工作流策略测试，不组装正式候选或运行全量测试。干净候选的 `pnpm check` 在主分支完整 CI 中执行测试并组装绑定 SHA 的正式候选。桌面局部开发可使用 `pnpm check:desktop`，覆盖 workspace、lint、typecheck、架构边界和桌面测试。未提交开发使用 `pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build`；不得为了运行 `pnpm check` 自动提交。`pnpm test:e2e*` 自带桌面 build，不需要紧邻先执行另一次桌面 build。
+开发按需跑 `pnpm lint`、`pnpm typecheck`、`pnpm test`（先建服务依赖）、`pnpm build`（构建和产物检查）。`pnpm test:e2e*` 自带桌面构建。`pnpm check:pr` 和 `pnpm check:desktop` 同验 workspace、lint、typecheck 和架构。前者加验策略，免全测和正式候选。后者加验桌面测试。主分支 `pnpm check` 用干净树全测并组装绑定 SHA 的正式候选。禁自动提交。
 
-PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测试结果实际有用例且无跳过。真实包 runner 继续只在既有明确授权入口运行，不由 CI 启用。
-
-未运行的 Electron、打包或设备验证不得写成通过。
+`pnpm test:g1a:e0:ci` 仅验合成 JSON 用例非空、无跳过。真实包 runner 须明确授权，CI 禁用。
 
 ## SOP
 
-过敏售后流程切片 1 是**合成**独立 SOP 窗，不是 Query 的第三种 overlay 角色，也不是产品远端发货查询的必经步。`OverlayRole` 仍只有 `fox | query`；`RendererRole` 增加 `sop`。问句须含「过敏」且判成售后（例如 `过敏了怎么办`）才出现入口；查发货不会出 SOP。
+过敏售后切片 1 用独立合成 SOP 窗。`OverlayRole` 仍为 `fox | query`，`RendererRole` 增 `sop`。仅含「过敏」的售后问句显示入口，发货不走 SOP。
 
 | 你想证明 | 命令 |
 | --- | --- |
 | SOP 树 / 几何 / 合同 / 入口 / 三屏渲染 | `pnpm --filter @customer-agent/desktop exec vitest run tests/unit/sop-model.test.ts tests/unit/sop-geometry.test.ts tests/unit/contracts.test.ts tests/unit/window-role.test.ts tests/unit/sop-window-ipc.test.ts tests/component/SopApp.test.tsx tests/component/QueryApp.test.tsx tests/unit/search-service.test.ts` |
 
-黄金路径（人工）：`pnpm dev` → 狐狸头 → `过敏了怎么办` → 结果标题和卡片之间的 banner +「打开过敏售后流程」→ 凭证话术屏。SOP 窗 600×240 起壳，ACK 后 hug，高度上限 620。Esc / × 收起后，同一 Query 结果应改成「继续过敏售后流程」。选严重程度时有「先判断不适程度，再选路径。」；凭证步才有「本步只给话术，不建单、不指令仓配」。复制卡没有排名「1」。Windows feasibility 允许过敏 hug 比旧 Query 更高，不把 620 当成失败。不要跑 `pnpm test:float` 来证明 SOP。SOP 卡片没有「话术不准」。
+人工运行 `pnpm dev`，从狐狸查 `过敏了怎么办`。点标题与卡片间的「打开过敏售后流程」进入凭证话术屏。SOP 窗 600×240 起，ACK 后贴合内容，上限 620，Windows feasibility 可高于旧 Query。Esc 或 × 收起后，同问句显示「继续过敏售后流程」。选严重程度时显示「先判断不适程度，再选路径。」，仅凭证步有「本步只给话术，不建单、不指令仓配」。复制卡无排名「1」。SOP 无「话术不准」，`pnpm test:float` 不覆盖 SOP。
 
 ## 话术不准（Query 切片 1）
 
-结果卡发丝按钮「话术不准」文案「已记录，待话术师核实」。Live UUID 查询走 `product:inaccuracy-report` → `POST /v1/inaccuracy-reports`，等 `ok` 才点亮；同一 `query_id` + `script_id` 由服务端去重。S0 非 UUID 只记在本浮窗会话，收起查询后丢弃。`collection_disabled` 不发 HTTP。不走 `copyAdopt`。数字键 1/2/3 仍只复制。EMPTY 无命中继续 escalate。Dashboard 待办页仍不展示按稿聚合次数；单次点击不会在待办列表里长出一行。
+Live UUID 经 `product:inaccuracy-report` 调 `POST /v1/inaccuracy-reports`，`ok` 才点亮「话术不准」并显「已记录，待话术师核实」。按 `query_id` + `script_id` 去重，单击不增待办行，待办不按稿计。S0 非 UUID 收起即清。`collection_disabled` 不发 HTTP。禁用 `copyAdopt`，1/2/3 只复制。EMPTY 仍 escalate。
 
 | 你想证明 | 命令 |
 | --- | --- |
@@ -320,7 +319,9 @@ PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测�
 
 ## 内容管理草稿（Dashboard 切片 1）
 
-「内容管理」顶栏是会话徽章加同一行取消 / 发布；「将替换」在折叠外；导入折成「内容导入」。本地解析 CSV 或 xlsx 成待发布预览。xlsx 只读第一张表。中文表头（快捷短语 / 产品话术 / 业务填写问题 / 客满话术）映射到场景与话术；空白或不完整行跳过。zip xlsx 经 `dashboard:content-parse` 由 Main 解析，不再按二进制 fail-close，也不再使用 50 行 / 64KiB 上限。sheet relationship id 会转义后再匹配；越界或代理区 XML 实体跳过，不抛错。发布前必须手选将替换。管理员发布：`publishDraft` 内部 `POST /v1/content/import` 后 `GET /v1/content/import/{id}` 每 1.5 秒一次，429 再等 1.5 秒；校验通过 staged 后 `POST /v1/content/publish`，回执两行并把四库 delta 写入 `Announcement.summary`。一期发布仅管理员。选文件先显示「正在读取」。上限与后端对齐：10MiB / 5000 行。SOP 写库走 ops-loop，见下方 Dashboard SOP。
+「内容管理」顶栏并排放会话徽章、取消和发布。「将替换」在「内容导入」折叠外，发布前须手选。选文件先显「正在读取」。本地预览 CSV 或 XLSX（首表），限 10MiB / 5000 行。快捷短语、产品话术、业务填写问题、客满话术表头映射到场景与话术，跳过空行和残行。Main 经 `dashboard:content-parse` 解析 ZIP XLSX，转义 sheet relationship id 再匹配，跳过越界及代理区 XML 实体。
+
+一期仅管理员发布。`publishDraft` 经 `POST /v1/content/import` 导入，每 1.5 秒 `GET /v1/content/import/{id}`，429 再等 1.5 秒。校验到 staged 才 `POST /v1/content/publish`。回执两行，四库 delta 写入 `Announcement.summary`。SOP 写库见 Dashboard SOP 的 ops-loop。
 
 | 你想证明 | 命令 |
 | --- | --- |
@@ -329,7 +330,9 @@ PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测�
 
 ## 话术优化待办（Dashboard live list/start/close）
 
-「话术优化待办」不是新窗口。有 `window.dashboardIteration` 时走产品会话：`GET /v1/metrics/iteration-tasks` 列表，`POST /v1/events/iteration-tasks/{task_id}/start|close` 开始/关闭。仅 coach / owner；空列表合法，文案「当前没有待办」，不得回落 DEMO 5 条。坐席 403 文案「坐席不能查看或处理话术优化待办」。没有产品会话时「当前没有产品会话，无法加载待办」。CAS 冲突显示「待办已更新，请刷新后再处理」。关闭不等于已发布。无飞书推送。Query「话术不准」已 persist；本页脚注仍写计数尚未接入。
+「话术优化待办」用原窗口。`window.dashboardIteration` 通过产品会话 `GET /v1/metrics/iteration-tasks`，开始和关闭用 `POST /v1/events/iteration-tasks/{task_id}/start|close`。限 coach / owner，关闭不代表发布，不推送飞书。Query 已持久化「话术不准」，页脚仍提示计数尚未接入。
+
+空列表显示「当前没有待办」，禁回退 DEMO 5 条。403 显示「坐席不能查看或处理话术优化待办」，无会话显示「当前没有产品会话，无法加载待办」，CAS 冲突显示「待办已更新，请刷新后再处理」。
 
 无 `dashboardIteration` 的测试夹具才保留会话内合成演练（P0 横幅、「重置演练」、本地 CAS）。
 
@@ -340,22 +343,22 @@ PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测�
 
 ## Dashboard SOP
 
-侧栏「SOP」是五个一期模块之一，不是 Query 的独立 SOP 窗。有产品会话且存在 `dashboardOps` 时：上传 CSV（≤256KB）覆盖当前会话树，更新针对选中节点，删除仅管理员，导出是本机 CSV。没有会话时保持未接入，不把合成过敏树当运营目录。过敏停手文案尚未校验。
+一期侧栏「SOP」与 Query 独立窗分开。有会话和 `dashboardOps` 时，CSV（≤256KB）覆盖当前会话树，更新选中节点，仅管理员删除，导出本机 CSV。
 
 | 你想证明 | 命令 |
 | --- | --- |
 | SOP / 检索账 / 话术草稿 / 软件目录 | `pnpm --filter @customer-agent/desktop exec vitest run tests/component/SopLibraryModule.test.tsx tests/component/dashboard-live-actions.test.tsx tests/unit/dashboard-ops-loop.test.ts tests/component/DashboardApp.test.tsx tests/unit/dashboard-layout.test.ts tests/unit/contracts.test.ts` |
 | API ops-loop 合同 | `pnpm --filter @customer-agent/api exec vitest run tests/ops-loop-routes.test.ts tests/ops-loop-repository.test.ts tests/ops-loop-csv.test.ts` |
 
-黄金路径（人工）：产品远端登录 → 打开运营工作台 → SOP → 上传 CSV 看到节点数；没有产品会话时点上传仍是未接入。不要把它当成 Query「打开过敏售后流程」。
+人工验证远端登录 → 运营工作台 → SOP → 上传 CSV 显节点数。无会话不上传、不展示合成过敏树。
 
 ## 打包态显式离线（P3 第一刀）
 
-缺 `synthetic-stack.json` 且包内没有精确 `synthetic-offline.json` 时仍是 fail-closed `missing`，**不会**变成 S0。当前安装包把 `resources/synthetic-offline.json` 打进 extraResources；userData 还没有 profile 时才拷成 `{ "mode": "synthetic-offline" }`。已有 `synthetic-local` 不覆盖。macOS userData：`~/Library/Application Support/客服话术浮窗 Demo/synthetic-stack.json`。Windows：`%APPDATA%\客服话术浮窗 Demo\synthetic-stack.json`。Linux：`~/.config/客服话术浮窗 Demo/synthetic-stack.json`（`XDG_CONFIG_HOME` 优先）。
+各平台 userData 目录与 `synthetic-stack.json` 见第 3.1 节。当前包仅用精确的 extraResources 文件 `resources/synthetic-offline.json` 给空 profile 写入 `{ "mode": "synthetic-offline" }`。不会覆盖 `synthetic-local`。缺配置和精确 `synthetic-offline.json` 时拒启（`missing`）。
 
-办公机首轮勾选（未在本仓代填实机结果）：安装 → 启动出现狐狸头 → 快捷键唤起查询 → 卸载。卸载可能留下 userData，需手工删除上述目录。本勾选不是 M5 验收。
+办公机待验安装、狐狸、快捷键唤起查询和卸载。残留 userData 须手动清理。此项不代替 M5。
 
-本机未签名 mac 包（2026-09-17，`package:mac:local` 产物 `release/local-unsigned/mac/mac-universal/客服话术浮窗 Demo.app`）：`Contents/Resources/synthetic-offline.json` 为精确 `{"mode":"synthetic-offline"}`。用 `--user-data-dir` 指向空目录启动后写出同样内容的 `synthetic-stack.json`，进程保持运行。**这不是办公机 Windows 安装/卸载验收**，也不代替 Gatekeeper / 公证。
+2026-09-17 本机未签名 `package:mac:local` 产物 `release/local-unsigned/mac/mac-universal/客服话术浮窗 Demo.app` 用空 `--user-data-dir` 持续运行。`Contents/Resources/synthetic-offline.json` 和生成的 `synthetic-stack.json` 均为 `{"mode":"synthetic-offline"}`。另验办公机 Windows 安装卸载、Gatekeeper 和公证。
 
 | 你想证明 | 命令 |
 | --- | --- |
@@ -363,7 +366,7 @@ PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测�
 
 ## 打包 file:// 登录窗
 
-打包态 chooser 必须能加载 `out/renderer/assets/` 下嵌套 hashed JS/CSS。`isChooserUrl` 放行 `file:` 的 `index.html` 与 renderer 资源，拒绝 `..` / 凭据 / 非 file（开发态 Vite origin 除外）。
+chooser 加载 `out/renderer/assets/` 嵌套 hashed JS/CSS。`isChooserUrl` 仅允许 `file:` 的 `index.html` 和 renderer 资源，拒绝 `..` 和凭据，开发时另准 Vite origin。
 
 | 你想证明 | 命令 |
 | --- | --- |
@@ -371,52 +374,54 @@ PG lane 的 `pnpm test:g1a:e0:ci` 仅允许纯合成输入，并核对 JSON 测�
 
 ## 合成产品会话接入（D1）
 
-仅开发态显式设置 `CUSTOMER_AGENT_DESKTOP_API_ORIGIN` 与 `CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN` 后运行 `pnpm dev`。两者须不同，且各自是 `http://127.0.0.1:端口` 或 `https://公网主机名`（无路径、无 userinfo、https 不要自定义端口）。桌面 origin **不能**写成 `accounts.feishu.cn`。缺一项或非法 origin 拒启。打包态忽略这两项环境变量，只读 userData 里的 `synthetic-stack.json`（`synthetic-local` / `product-remote` / `synthetic-offline`）。无配置继续显式 S0。接入故障不回退 S0。真飞书见 [方案 C how-to](how-to-feishu-and-password-mac.md)；HTTPS 远端见 [P4 how-to](how-to-p4-remote-mac.md)。
+开发态设 `CUSTOMER_AGENT_DESKTOP_API_ORIGIN` 和 `CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN` 后 `pnpm dev`。用不同的 `http://127.0.0.1:端口` 或 `https://公网主机名`，禁路径、userinfo、HTTPS 自定义端口和 `accounts.feishu.cn`。均空走 S0，缺一或有误拒启，失败禁回退。打包仅认 userData 的 `synthetic-stack.json`（`synthetic-local`、`product-remote`、`synthetic-offline`）。见[飞书](how-to-feishu-and-password-mac.md)、[开发 HTTPS](how-to-p4-remote-mac.md)、[办公机](how-to-office-machine-product-remote.md)。
 
-Query 的「登录」打开独立受控登录窗（窗标题「登录」）。飞书走系统浏览器（校验后 `openExternal`），账号仍在本窗提交；打开浏览器后再点取消会中止会话交换。成功以 `exchange` 拿到产品会话为准，返回后显示 `{操作者姓名} · 退出`（飞书 `name`，否则用户 id；禁止把 `owner` / `agent` / `coach` 画在查询主路径），悬停可见到期时间；退出立即清除本地会话并尝试远端撤销。加密存储不可用时不登录、不落明文。未登录时输入框占位「登录后查询话术」，点查询不再另写一条「请先合成登录」notice。未登录时点胶囊 Dashboard 图标同样先走「登录」，成功后才打开工作台；取消则不打开。右键 / Tray / 程序坞仍直接打开工作台。失效与失败仍显示在输入框下（危险色）。恢复已登录会话不得残留红字。D2 起登录后可查询复制；不得再写成 D1 之后仍未接通搜索。打包态若设置上述环境变量会拒启；产品远端验收走 userData `synthetic-stack.json`，见 [办公机远端](how-to-office-machine-product-remote.md)，不是这条开发态 env。
+Query 登录窗提交账号或校验飞书地址后 `openExternal` 唤起浏览器。可取消交换。`exchange` 成功才可查、复制。显示 `{操作者姓名} · 退出`（飞书 `name` 或用户 id），隐藏 `owner`、`agent`、`coach`，悬停显到期时间。退出清会话并尝试远端撤销。无加密存储禁登录，禁存明文。
 
-自动化窗口验收：`pnpm --filter @customer-agent/desktop build` 后运行 `pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/product-session.spec.ts`。该测试使用真实 Electron 和合成 HTTP 服务。它覆盖登录窗先出现、飞书和账号成功后进入软件、失败和取消时不打开业务窗口，并校验加密文件生命周期、Query 状态和凭据隔离；不等于真实身份、PG 整链或人工/Windows 验收。
+登录前提示「登录后查询话术」，提交不显「请先合成登录」。胶囊 Dashboard 需登录，右键、Tray、程序坞可直开。失效或失败显框下红字，会话恢复即清。
+
+先 `pnpm --filter @customer-agent/desktop build`，再 `pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/product-session.spec.ts`。Electron 配合成 HTTP 验登录窗先开、飞书和账号登录、失败或取消拦截、加密文件生命周期、Query 状态和凭据隔离。真实身份、PG 整链、人工和 Windows 另验。
 
 ### D2 合成查询与复制验证
 
-沿用 D1 的两个 loopback 配置。登录后即可查询：不要选手动平台/品类/SKU。问句由 MiniMax 规划 intent 路由——发货/地址/售后走全店，活动走活动类，问句点到款名才绑 SKU。有占位符的候选须填写合成订单号或日期后复制。复制成功只表示剪贴板写入，不表示发送。macOS 上收起 Query（复制后、Esc、点狐狸头或再按快捷键）应把键盘还给刚才的应用输入框，不必再点那个窗口。工作台 / 登录窗 / SOP 正开着时不整应用 `app.hide()`。Windows 交还焦点尚未做。
+沿用 D1 的两个 loopback 配置。登录后直接输入问句，无需手选平台、品类或 SKU。MiniMax 按 intent 路由，发货、地址和售后走全店，活动走活动类，点名款式才绑 SKU。有占位符时先填合成订单号或日期。复制成功只表示写入剪贴板，发送由坐席操作。macOS 上复制后、按 Esc、点狐狸头或再按快捷键收起 Query，键盘应直接回到原应用输入框。工作台、登录窗或 SOP 开着时禁止整应用 `app.hide()`。Windows 尚未实现焦点交还。
 
-有 `productAnnounce` 时，**每次**点查询都先 `refreshAnnounce` 再检索，不只在第一次查询或下次登录时对齐公告（租约默认 600s，只靠登录会让坐席继续用旧稿）。lease 未就绪会 `drop('source_gate')`。查询进行中或已有结果时，overlay 必须显示「内容暂不可用，请联系话术师核实」（`source_gate`）或「服务暂不可用，请重试」（`unavailable`），不得空白，也不得画「当前版本已失效」。空闲已登录输入态这两类原因仍静默。只有 `expired` 才画「当前版本已失效，请重新核验」。`refreshAnnounce` 只更新公告租约；仓外 hydrate 快照仍在登录 persist 时回写。hydrate 的 `releaseId` 对不上当前公告时仍是 `STALE`，要点胶囊「登录」回写快照，不要 `stack start`。
+有 `productAnnounce` 时，每次查询先 `refreshAnnounce`。公告租约默认 600s，仅登录时刷新会沿用旧稿。未就绪触发 `drop('source_gate')`。查询中或已有结果时须显示「内容暂不可用，请联系话术师核实」（`source_gate`）或「服务暂不可用，请重试」（`unavailable`）。已登录空闲时两者静默。仅 `expired` 显示「当前版本已失效，请重新核验」。`refreshAnnounce` 只刷新公告租约。登录 persist 回写仓外 hydrate，`releaseId` 与公告不符则 `STALE`，点胶囊「登录」对齐，禁用 `stack start`。
 
-`pnpm --filter @customer-agent/desktop exec vitest run tests/unit/product-search.test.ts` 检查候选归属、隔离、半开有效期、并发复制、取消及事件失败。`pnpm --filter @customer-agent/desktop exec vitest run tests/component/QueryApp.test.tsx` 检查查询中 `source_gate` / `unavailable` 掉租约时的 overlay 文案，且不得出现「当前版本已失效」。`pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/product-session.spec.ts` 在 build 后运行真实 Electron 登录/搜索/复制/退出，HTTP 为合成 double；不是 PG 整链、人工观察或 Windows 实机证据。
+`pnpm --filter @customer-agent/desktop exec vitest run tests/unit/product-search.test.ts` 验证候选归属、隔离、半开有效期、并发复制、取消和事件失败。`pnpm --filter @customer-agent/desktop exec vitest run tests/component/QueryApp.test.tsx` 验掉租约文案。`pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/product-session.spec.ts` 按 D1 构建和取证，验登录、搜索、复制和退出。
 
 ### D5 合成整链验证
 
-`CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api test:e2e:backend` 在同一 SHA 上跑导入→worker→staged→发布→桌面 adapter 查询复制→回退后旧候选 STALE→退出清空会话。组织审核在飞书文档，产品内不再 park 双人复核。桌面 adapter 经 loopback 调用已启动的 API 进程，不经 Dashboard，不等于人工观察、Windows 实机或真实飞书。
+在同一 SHA 运行 `CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api test:e2e:backend`。验证导入、worker、staged、发布、桌面 adapter 查询复制、回退后旧候选 STALE 和退出清空会话。组织审核在飞书文档，此合成导入链不等双人复核，下架仍须双审。adapter 经 loopback 直连已启动的 API。Dashboard、人工、Windows 实机和真实飞书另验。
 
 ## 本机合成栈（M1）
 
-`scripts/synthetic-stack/stack.ts` 启动一套属于本任务的本机合成环境：私有 PostgreSQL 15 cluster（仅 Unix socket，无 TCP 监听）、合成身份提供方、API、worker，并把合成话术通过真实的导入→worker→staged→发布链写入。组织审核在飞书；产品内不再 park 双人复核。
+`scripts/synthetic-stack/stack.ts` 启动隔离 PG15（仅 Unix socket）、合成身份服务、API 和 worker，按 D5 发布合成话术。先跑 `pnpm build:services`，API 入口须为 `apps/api/dist/main.js`。
 
-**`start` 会播种。** 当前本机若已经发布 `rel_6` MENOKIN 话术，不要再 `start`：它会写成合成种子 `rel_7`，桌面 hydrate 对不上就会「内容已变化」。已有栈只 `status` / `stop`；检索开发见 [How to 启动检索浮窗](how-to-run-macos-semantic-query.md)。API 进程必须是 `apps/api/dist/main.js`。
+`start` 首次建库播种，复跑通常沿用发布。已有 MENOKIN `rel_6` 时会播种 `rel_7`，导致 hydrate 不匹配，提示「内容已变化」。此时禁用 `start`，只用 `status` 或 `stop`，检索走[启动检索浮窗](how-to-run-macos-semantic-query.md)。
 
 ```bash
-node scripts/synthetic-stack/stack.ts start     # 准备 + 启动 + 播种 + 自检
-node scripts/synthetic-stack/stack.ts status    # 逐项就绪情况
+node scripts/synthetic-stack/stack.ts start  # 启动并自检
+node scripts/synthetic-stack/stack.ts status
 node scripts/synthetic-stack/stack.ts restart
-node scripts/synthetic-stack/stack.ts stop      # 只停它自己启动的进程
+node scripts/synthetic-stack/stack.ts stop
 node scripts/synthetic-stack/stack.ts destroy   # 再删除隔离 cluster
-node scripts/synthetic-stack/stack.ts desktop           # 打印桌面客户端所需环境
-node scripts/synthetic-stack/stack.ts packaged-profile  # 写入并打印打包态 userData 配置路径
+node scripts/synthetic-stack/stack.ts desktop  # 打印桌面环境
+node scripts/synthetic-stack/stack.ts packaged-profile  # 写配置并打印 userData 配置路径
 ```
 
 | 能证明 | 不能证明 |
 | --- | --- |
-| 本机可重复启动/停止/重启；`/ready` 五项全 ok；登录→查询→复制在真实 PG 内容上跑通；端口占用 fail-closed 且给出可定位原因 | 真实飞书身份、真实客户数据、生产拓扑、Windows 实机 |
-| 停止只处理它自己记录并校验过启动签名的进程；从不连接或清理用户已有的 PostgreSQL 实例 | 其他程序或用户自己启动的服务 |
+| 可重复启停和重启，`/ready` 五项均 ok，登录到复制走 PG，端口冲突拒启并说明原因 | 真飞书、客户数据、生产拓扑、Windows 实机 |
+| 仅停已登记且启动签名吻合的进程，禁连或清理既有 PG | 其他进程 |
 
-数据与状态都在 `~/.customer-agent-synthetic-stack/`（`CUSTOMER_AGENT_STACK_ROOT` 可覆盖），日志在同目录 `logs/`。首次 `start` 会初始化 cluster 并播种；重复 `start` 复用已发布的当前版本，不会每次新增 release。
+`CUSTOMER_AGENT_STACK_ROOT` 默认 `~/.customer-agent-synthetic-stack/`，含数据、状态和 `logs/`。
 
-双击 `启动客服Agent.command` 会先执行 `stack.ts start`，再用 `stack.ts desktop` 解析出的 origin 启动 Electron 客户端。
+`启动客服Agent.command` 跑 `stack.ts start`，按 `desktop` 的 origin 启动 Electron。
 
-桌面客户端消费的唯一配置来源：开发态读 `CUSTOMER_AGENT_DESKTOP_API_ORIGIN` / `CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN`，打包态读应用自身 userData 下的 `synthetic-stack.json`（由 `stack.ts start` / `desktop` / `packaged-profile` 写入）。两者都只接受精确 loopback origin，打包态完全忽略环境变量；文件缺失或非法时打包态 fail-closed 退出，不退回离线 S0。
+桌面按 D1 配置。开发和打包均须精确 loopback origin。`stack.ts start`、`desktop` 或 `packaged-profile` 写入打包态 `synthetic-stack.json`。缺失或非法时禁止接入，离线初始化见 P3。
 
-商品目录的唯一来源是 `apps/desktop/src/shared/synthetic-catalog.ts`；显示名与后端 `product_scope_refs` 是同一份记录。renderer 通过 `product:catalog` 只读 IPC 取得，不自行硬编码 id 或名称。
+`apps/desktop/src/shared/synthetic-catalog.ts` 统一提供商品显示名及后端 `product_scope_refs`。renderer 用只读 `product:catalog` IPC 获取，禁止硬编码 id 或名称。
 
 ### 真实栈端到端
 
@@ -427,7 +432,7 @@ pnpm --filter @customer-agent/desktop build
 pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/synthetic-stack.spec.ts
 ```
 
-它在真实 API + 真实隔离 PG15 上跑 Electron 登录、读取目录、查询、复制、退出；仍不是人工观察，也不覆盖 Dock / Cmd+Tab / 中文输入 / 台前调度。
+Electron 经真实 API 和隔离 PG15 登录、读目录、查询、复制、退出。人工、Dock、Cmd+Tab、中文输入和台前调度另验。
 
 ### M3 业务异常（自动化，不是人工验收）
 
@@ -441,39 +446,34 @@ node scripts/synthetic-stack/anomaly-check.ts
 | --- | --- |
 | 会话撤销后 `/auth/me` 与 `/v1/search` 401，重新登录恢复 | 真实飞书过期、人工点退出 |
 | 停 API 后不可达，`stack start` 后 `/ready` 200 | 真实网络分区、生产拓扑 |
-| 暂停权威来源后搜索 503 fail-closed；恢复只能 `destroy` + `start` | 人工在 Query 里看到的红字文案。查询中 announce `source_gate` / `unavailable` 的 overlay 文案由 `tests/component/QueryApp.test.tsx` 覆盖，不是本命令 |
+| 暂停权威来源后搜索 503 fail-closed；恢复只能 `destroy` + `start` | 人工 Query 红字。查询中的 announce `source_gate` 和 `unavailable` 文案见 D2 的 `tests/component/QueryApp.test.tsx` |
 | 回退后桌面 `ProductSearch.copy` 对旧候选返回 `STALE`（`announce.allows()`） | 裸 `POST /v1/events/adoption` 拒绝旧 release；Mac 人工复制手感 |
 
-人工注入命令：`stack.ts anomaly status|session-revoke|source-suspend <id>`。`source-suspend` 的 id 是 argv[4]。暂停后不得靠 `start` 重新播种恢复。
+用 `stack.ts anomaly status|session-revoke|source-suspend <id>` 注入异常。`source-suspend` 的 id 是 argv[4]。暂停后禁止用 `start` 播种恢复。
 
 ## FAQ P2 Query 接线
 
-入口及实际能力限制见[资料导入开发说明](how-to-develop-content-intake.md#p2-桌面-query-合成入口)。定向验证：
+按[合成入口](how-to-develop-content-intake.md#p2-桌面-query-合成入口)配置独立宿主、来源权限、发布物和会话。M1 标准栈缺 FAQ 路由。在 `apps/desktop` 运行。
 
 ```sh
-pnpm --filter @customer-agent/desktop exec vitest run tests/unit/content-intake-query.test.ts tests/unit/content-intake-query-ipc.test.ts tests/unit/content-intake-usage.test.ts tests/unit/product-runtime-config.test.ts tests/component/QueryApp.test.tsx tests/component/QueryResultsPane.test.tsx
-pnpm --filter @customer-agent/desktop build
-pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/content-intake-query.spec.ts
+pnpm exec vitest run content-intake-query content-intake-usage.test product-runtime-config QueryApp QueryResultsPane
+pnpm build
+pnpm exec playwright test content-intake-query.spec.ts
+# 拆封专项
+pnpm exec vitest run content-intake-query.test -t 'FAQ applicability'
 ```
 
-前者验证 Main 资格、取消、超限与 renderer 告知/迟到结果；后者使用真实 Electron Main/preload、登录窗口和系统剪贴板，HTTP 为自有合成 wire。新 profile 的 Windows GUI、安装包和真实飞书未因此获得证据。
+核对 FAQ 空结果。问句未匹配可修改。空范围按回车清除话术筛选，再按回车才重查。核对店铺、原问句和焦点，旧结果须撤回。仅选 SOP 条件时无清除按钮。读取失败或撤权应报错。
 
+Vitest 验资格、取消、超限、提示、迟到结果、SK-72 换机和定时重启。换机未定、均排除、缺动作、改标题后旧动作或并列均留空。Electron 配合成 HTTP 验 Main、preload、登录窗、剪贴板原文。Windows GUI、包和飞书另验。
 
-**核对 FAQ 的拆封条件。** 常规回归覆盖未拆封退款和已拆封退款。要单独复测这组用例，在仓库根目录运行以下命令。
-
-```sh
-pnpm --filter @customer-agent/desktop exec vitest run tests/unit/content-intake-query.test.ts -t 'FAQ applicability'
-```
-
-上述 Electron 用例在同一店铺分别提交「未拆封商品退款」和「已拆封，用后不适已就医，要求退款」。合成快照起初只有一条退款话术，适用条件是商品未拆封。核对未拆封问句能查到原文，已拆封问句显示空结果且可展开「联系话术师」。再加入一条仅适用于已拆封商品的登记话术，重新查询同一问句。每种状态都应只返回对应话术，复制所得文字应与发布原文一致。
-
-问句未说明拆封状态，或者补充说明状态不确定时，核对界面保留适用说明与联系入口。提交「商品已拆封，想退货」，核对候选不会因为共用一个「货」字而显示发货话术。加入适用的「退货」话术后，核对相同问句能返回该话术。
-
-在同一店铺有「怎么更换收货地址」的合成话术时，提交「会议室投影仪的灯泡怎么更换？」。界面应显示零条结果、没有复制按钮，并能展开「联系话术师」。随后提交「收货地址怎么更换？」，核对合成话术仍能命中。
+- 仅有未拆封稿时，「未拆封商品退款」应命中，「已拆封，用后不适已就医，要求退款」应留空，可展开「联系话术师」。补稿后各自仅命中对应稿。拆封状态不明时保留适用说明和联系入口。
+- 「商品已拆封，想退货」不匹配发货稿，补退货稿后命中。
+- 有「怎么更换收货地址」稿时，「收货地址怎么更换？」应命中。「会议室投影仪的灯泡怎么更换？」无结果和复制按钮，可展开联系入口。
 
 ### W5 候选与安装包联验
 
-在 Node.js 24、项目锁定的 pnpm 和 PostgreSQL 15 环境运行。以下用例通过真实 Electron、loopback API 和临时 PG15 发布 FAQ 及两个名称相同的 SOP，核对发现前后回执数量、组名、点击首开和原请求恢复。
+用 Node 24 和锁定的 pnpm。真实 Electron、loopback API 和临时 PG15 发布 FAQ 及同名 SOP 两份，验发现前后回执数、组名、首击打开和原请求恢复。
 
 ```sh
 pnpm contracts:verify --profile=sopCandidates
@@ -481,9 +481,9 @@ pnpm build
 CUSTOMER_AGENT_SOP_CANDIDATES_E2E=1 pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/sop-candidates-real-stack.spec.ts
 ```
 
-在 macOS、Linux 或 Windows 的 WSL 运行 `pnpm dev:sop-candidates:synthetic`，默认使用有查询权的 `agent`。另起无权会话时追加 `--identity=roster-nogrant`。等待 `READY_SYNTHETIC_ONLY` 并核对 `identity`，在 `expiresAt` 前验收。换身份或重跑时，完全退出应用并停止旧宿主，再启动新宿主并使用新的专用目录。
+在 macOS、Linux 或 Windows WSL 运行 `pnpm dev:sop-candidates:synthetic`，默认 `agent` 可查，无权加 `--identity=roster-nogrant`。等 `READY_SYNTHETIC_ONLY`，核对 `identity`，在 `expiresAt` 前验收。重跑或换身份先退出应用及宿主，换新宿主和新专用目录。
 
-NSIS 会卸载同应用的旧版本，另选目录也会触发。只在一次性 Windows VM 或确认无同应用安装的专用 Windows 环境运行向导。按 [W8](plans/2026-11-19-windows-customer-frontend-task-cards.md#w8--在同一个-windows-安装包验收) 核对 EXE 的 SHA-256 后安装，取消结束页的自动运行。把 `synthetic-stack.json` 复制到新目录 `$testDir`，在 Windows PowerShell 预检回环端口。
+NSIS 即使换目录也会卸载同应用旧版。限一次性 Windows VM 或确认无同应用的专用 Windows。按 [W8](plans/2026-11-19-windows-customer-frontend-task-cards.md#w8--在同一个-windows-安装包验收) 核对 EXE 的 SHA-256，再安装并取消结束页自动运行。将 `synthetic-stack.json` 复制到新目录 `$testDir`，在 Windows PowerShell 预检回环端口。
 
 ```powershell
 $config = Get-Content -Raw -LiteralPath (Join-Path $testDir 'synthetic-stack.json') | ConvertFrom-Json
@@ -491,14 +491,14 @@ curl.exe --noproxy '*' --max-time 5 -s -o NUL -w '%{http_code}\n' "$($config.api
 curl.exe --noproxy '*' --max-time 5 -s -o NUL -w '%{http_code}\n' "$($config.identityOrigin)/authorize"
 ```
 
-确认依次返回 `401` 和 `400`，再运行 `& $appExe "--user-data-dir=$testDir"`，其中 `$appExe` 指向安装后的应用。从狐狸打开 Query，未登录时提交「合成入口」。在独立窗口点「飞书登录」，经系统浏览器完成合成回跳后，核对原问句和焦点。
+预检须依次返回 `401`、`400`。`$appExe` 指向已装应用，运行 `& $appExe "--user-data-dir=$testDir"`。从狐狸打开 Query，登录前提交「合成入口」。在独立窗点「飞书登录」，经系统浏览器合成回跳，验原问句和焦点。
 
-- `agent` 选择「合成示例店」，提交「合成入口」并核对 FAQ 和两个 SOP 候选。点击候选办理后，再查「洁面频次」核对原进度。并行开启同一模板时，重新提交「合成入口」并点击同组候选。
+- `agent` 选「合成示例店」，查「合成入口」，核对 FAQ 和两个 SOP 候选。点候选办理，再查「洁面频次」核对原进度。并行开同模板时，再查「合成入口」并点击同组候选。
 - `roster-nogrant` 登录后提交问句，应看到「查询权限或资料尚未就绪，请联系管理员核对。」
 
 ## FAQ 原生上传与报告
 
-只使用 FAQ loopback 合成 profile；按以下入口验证上传生命周期与实际消费者：
+仅用 FAQ loopback 合成 profile。
 
 ```sh
 pnpm --filter @customer-agent/desktop exec vitest run tests/unit/content-intake-upload.test.ts tests/unit/content-intake-native-files.test.ts tests/unit/content-intake-management.test.ts tests/unit/content-intake-management-ipc.test.ts tests/unit/product-http.test.ts tests/component/intake-management.test.tsx tests/component/intake-upload.test.tsx
@@ -506,20 +506,24 @@ node packages/content-intake/scripts/probe-issue-report.mjs
 pnpm test:intake:desktop
 ```
 
-上述默认使用 XLSX。CSV 的完整真实合成栈单独指定格式，不能用 XLSX 结果替代：
+默认 XLSX。CSV 另跑合成全栈。
 
 ```sh
 pnpm build
 CUSTOMER_AGENT_INTAKE_SYNTHETIC_E2E=1 CUSTOMER_AGENT_INTAKE_PURPOSE_RUNTIME=1 CUSTOMER_AGENT_INTAKE_INPUT_FORMAT=csv pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/content-intake-real-stack.spec.ts
 ```
 
-CSV 用例保留 BOM、逗号、引号及多行正文原字节，回读 `CSV!H3` 的 Excel 报告，再修订、确认发布并由另一普通客服复制相同正文。当前 Mac 开发构建的两格式结果见[CSV 接入证据](../evidence/qa/intake-csv-runtime/README.md)。
+CSV 用例核对 BOM、逗号、引号和多行正文原字节，回读 Excel 报告的 `CSV!H3`。修订发布后换另一普通客服复制同一正文。见[Mac 开发构建的两种格式证据](../evidence/qa/intake-csv-runtime/README.md)。
 
-原生文件选择、报告保存与发布二次确认由 Main 拥有。单元测试覆盖有界文件/报告、停止等待、迟到响应、取消不提交、会话失效与原操作恢复；[实际 Electron 上传测试](../apps/desktop/tests/e2e/content-intake-real-stack.spec.ts)从选择工作簿、阻断报告落盘回读、整批更正与修订，贯穿来源确认、人工质量检查、原生取消/确认直发，再换另一普通客服查询并通过系统剪贴板复制。新候选为 `direct-v1`，没有 review HTTP 请求；测试读取实际数据库，验证审批绑定和审批事实均为0，发布由直发政策记录。原生文件选择和确认响应使用受控替身，文件、HTTP、PostgreSQL 15、Main/preload 与系统剪贴板实际执行；不计作真人点击 macOS 原生对话框、Windows GUI 或真实飞书验收。报告预算 probe 只证明其记录的合成规模，不能将实测最大样例冒充所有可能 XLSX 的数学上界。跨边界改动仍须运行根 lint/typecheck/test/build。
+Main 选文件、存报告、二次确认发布。单测验文件及报告上限、停止等待、迟到响应、取消不提交、会话失效与原操作恢复。
+
+[Electron 上传测试](../apps/desktop/tests/e2e/content-intake-real-stack.spec.ts)验工作簿选择、阻断报告落盘回读、整批更正修订、来源确认、人工质量检查和取消或确认直发。换普通客服查询并复制原文。新候选按 `direct-v1` 政策记录发布。实库核对审批绑定和审批事实均为 0，全程无 review HTTP。
+
+文件、HTTP、PostgreSQL 15、Main/preload 和系统剪贴板均实际执行，文件框和确认框使用受控响应。真人 macOS 原生对话框、Windows GUI 和真实飞书另验。报告预算 probe 的实测仅限记录的合成规模，不能作所有 XLSX 的上界。跨边界改动仍须根 lint/typecheck/test/build。
 
 ## FAQ Mac 安装副本合成验收
 
-先按[打包约束](reference-packaging-and-signing.md)运行 `pnpm package:mac:local`，从实际 DMG/ZIP 解包到专用目录，核对副本与构建 app.asar 摘要，不覆盖已安装应用。既有完整场景可显式选择该副本：
+按[打包约束](reference-packaging-and-signing.md)运行 `pnpm package:mac:local`。从 DMG/ZIP 解包到专用目录，核对副本与构建 app.asar 摘要，避免覆盖已安装应用。用以下命令选中该副本。
 
 ```sh
 CUSTOMER_AGENT_INTAKE_SYNTHETIC_E2E=1 \
@@ -533,29 +537,35 @@ pnpm --filter @customer-agent/desktop exec playwright test \
   tests/e2e/content-intake-shop-directory-real-stack.spec.ts
 ```
 
-五个测试文件共八个场景（上传、权限、四域、回退、店铺）共用 [安装/开发测试启动入口](../apps/desktop/tests/support/intake-electron.ts)。它为自有 userData 以 `0600` 和禁止覆盖方式写 `synthetic-stack.json`，用打包态文件 profile 接到一次性回环 HTTP/PG15，故意把开发环境地址置为不可用，并校验版本、`isPackaged`、实际 executable 与 userData；每个安装场景保存身份及原生显示器几何。没有指定 executable 时沿用既有开发态场景；显式指定空值、相对路径或无效文件则拒绝，不能悄悄改测开发构建。初始化失败由入口关闭自有 Electron，成功后仍由原测试清理应用、PG 和临时目录。解析器属于 API 子进程，不宣称在桌面包内。文件/确认框仍用受控响应；真人 OS 验收、Windows、签名/公证及真实资料另验。
+上传、权限、四域、回退和店铺共五个文件八个场景，均用[安装/开发测试启动入口](../apps/desktop/tests/support/intake-electron.ts)。它在自有 userData 用 `0600` 写入 `synthetic-stack.json`，禁止覆盖，并让包通过文件 profile 连接一次性回环 HTTP/PG15。开发环境地址故意不可用。入口校验版本、`isPackaged`、executable 和 userData，每个安装场景记录身份和原生显示器几何。
 
-本轮另有 CUA 操作真实文件选择与取消/确认系统框的窄探针，最终取消零写入、确认一条发布；这是工具操作的实机证据，不是非开发维护者的人工作业验收。产物、命令、首次路径别名断言失败和不明输入记录见[Mac 包证据](../evidence/qa/intake-mac-package/README.md)。CSV 已在本次重新生成的 0.3.26 本地未签名包中完成独立副本实际闭环，见[CSV 安装副本证据](../evidence/qa/intake-csv-runtime/README.md)。运行上面的副本命令时再显式设置 `CUSTOMER_AGENT_INTAKE_INPUT_FORMAT=csv`；不指定时仍为 XLSX。新 CSV 包的文件/确认框使用受控响应，不继承旧包的 CUA 或人工作业结论。 后续 UI 修正版包已按上述统一入口通过权限、四域、店铺和回退7项，CSV紧凑高度场景另1项通过；[证据](../evidence/qa/intake-ui-mac-package-20261009/README.md)保留标准尺寸未通过和设备PARTIAL。`CUSTOMER_AGENT_INTAKE_INPUT_FORMAT=csv`只控制主上传用例，不把其他场景的XLSX准备改成CSV。
+executable 缺省用开发构建，拒绝空值、相对路径和无效文件。初始化失败仅关自有 Electron，成功由测试清理应用、PG 和临时目录。API 子进程解析。文件和确认框受控，真人 OS、Windows、签名、公证及真实资料另验。
 
+CUA 实测原生选文件、取消零写入、确认发布一条。非开发维护者人工作业另验。[Mac 包证据](../evidence/qa/intake-mac-package/README.md)含产物、命令、首次路径别名断言失败和不明输入。
 
-当前显示环境已能容纳 1180×760：本地提交 `332119e` 重新生成的 0.3.26 DMG 解包副本，以未改动的原版标准尺寸 CSV 测试 1/1 和其余四文件 7/7 完成[Mac 标准尺寸安装态合成补证](../evidence/qa/intake-standard-mac-package-20261009/README.md)。此前 960×600 环境下的失败记录仍保留；新结果只证明自动化合成场景，原生框响应仍由测试控制。
+0.3.26 本地未签名包加 `CUSTOMER_AGENT_INTAKE_INPUT_FORMAT=csv` 仅切换主上传用例，其他和默认均为 XLSX。对话框受控，旧包 CUA 和人工作业证据不适用。见[CSV 安装副本闭环](../evidence/qa/intake-csv-runtime/README.md)。
+
+UI 修正版沿用此入口，权限、四域、店铺、回退过 7 项，紧凑高度 CSV 过 1 项。[证据](../evidence/qa/intake-ui-mac-package-20261009/README.md)保留标准尺寸失败和设备 PARTIAL。
+
+`332119e` 重建 0.3.26 DMG 解包副本，1180×760 下原版 CSV 过 1/1，另四文件 7/7。保留 960×600 失败。仅限合成自动化，对话框受控。见[Mac 标准尺寸安装态补证](../evidence/qa/intake-standard-mac-package-20261009/README.md)。
 
 ## FAQ 统一工作台
 
-`pnpm test:intake:desktop` 包含原上传/回退/权限配置/店铺目录、[四域工作台测试](../apps/desktop/tests/e2e/content-intake-workspace-real-stack.spec.ts)，以及统一工作台的 denied、跨窗口退出和账号管理旅程。实际受限 HTTP/PG15 先发布资料，Electron 的话术库按产品/活动/售前/售后归类读取同一产物；系统同步展示相同发布版本，撤权后刷新清空正文。仅审核管理员只得到账号能力，可完成 list/create/reset/disable 且看不到授权入口。账号验收覆盖口令明确未写入后的重试，以及服务端写入后响应丢失时仅查询原回执，并用新旧口令验证实际登录结果。仅查询管理员不能打开设置或调用账号命令。Dashboard 刷新不能破坏 Query 的既有合法复制资格，禁止走旧公告/内容/话术/SOP适配器。原上传和权限测试还验证跨导航保留未提交输入及预览。完整截图保存在 ignored `.gstack/intake-workspace/`；光暗和最小窗口证据不替代办公 Windows 与人工系统窗验收。
+`pnpm test:intake:desktop` 验上传、回退、权限、店铺和[四域工作台](../apps/desktop/tests/e2e/content-intake-workspace-real-stack.spec.ts)，含 denied、跨窗退出、账号管理。受限 HTTP/PG15 发布后，Electron 按产品、活动、售前、售后读同一产物，系统同步版本一致，撤权刷新清正文。
 
-目录只表示当前店铺、商品、场景条件下可读内容。无条件维度只读通用内容，不能据此声称全库同步。定向边界测试：
+仅有审核权限的管理员可 list/create/reset/disable，隐藏权限入口。口令未写可重试，写后丢响应只查原回执，实测新旧口令登录。仅有查询权限的管理员禁进设置、禁账号命令。Dashboard 刷新保留 Query 合法复制资格，禁用旧公告、内容、话术、SOP adapter。上传和权限页切导航保留输入和预览。光暗及最小窗证据在忽略目录 `.gstack/intake-workspace/`。办公 Windows 和人工系统窗另验。
+
+仅当前店铺、商品和场景可见，未选维度只读通用内容。
 
 ```sh
 pnpm --filter @customer-agent/desktop exec vitest run tests/unit/content-intake-catalog.test.ts tests/unit/content-intake-catalog-ipc.test.ts tests/component/intake-library.test.tsx tests/component/intake-dashboard-shell.test.tsx
 ```
 
-本次证据、命令、跳过项及已知预算失败见[统一工作台记录](../evidence/qa/intake-unified-workspace/README.md)。
-
+证据、命令、跳过项和已知预算失败见[统一工作台记录](../evidence/qa/intake-unified-workspace/README.md)。
 
 ## FAQ 纠正回退
 
-`pnpm test:intake:desktop` 同时运行原生上传闭环和[纠正回退测试](../apps/desktop/tests/e2e/content-intake-rollback-real-stack.spec.ts)。回退用例先经实际上传、来源确认和人工质量检查直发两版，再从工作台预览上一版全部影响，由 Main 原生二次确认：取消时发布数不变，确认后创建新 release；另一普通客服查询、比对并复制历史原文。测试检查未发起任何 review HTTP 请求、数据库审批绑定和审批事实均为0；光暗截图在 `.gstack/intake-synthetic/rollback-*`，等待主题过渡完成且核对无页面横向溢出。原生对话框仍用受控响应，不声称真人 OS 点击或跨平台 GUI 验收。
+`pnpm test:intake:desktop` 跑上传闭环和[纠正回退](../apps/desktop/tests/e2e/content-intake-rollback-real-stack.spec.ts)。实际上传、确认来源、人工检查后直发两版。从工作台预览回退全部影响，Main 二次确认，取消不改发布数，确认创建新 release。换另一普通客服查询、比对和复制历史原文。验无 review HTTP，数据库审批绑定和审批事实均为 0。光暗截图在 `.gstack/intake-synthetic/rollback-*`。等主题过渡完再验无横向溢出。原生框用受控响应，真人 OS 和跨平台 GUI 另验。
 
 定向验证：
 
@@ -565,16 +575,16 @@ pnpm --filter @customer-agent/api test:intake:transactions
 pnpm test:db:integration
 ```
 
-回退只允许当前目录的上一已发布版本，仍须全部实际变化范围的当前资格、来源/内容有效性和基线校验；权限不足走正常纠正候选。新直发无需人工审批，但保留人工质量检查与确认。未知直发只能查询回执或重试原已确认输入，不能换计划；旧协议未知发布/回退只能查原回执，不能重编码为确认直发。混合目录中的旧审批内容仍按其历史政策验证，审批或来源失效不得借直发恢复。上述均为合成证据，不代表真实飞书、Windows GUI、生产装配或正式运行 ACL 已放行。
+只回退至上一发布版。须具备全部变更范围的当前资格，验来源、内容、基线。权限不足走纠正候选。直发免审批仍需人工质检和确认。结果未知只查回执或用原输入重试，禁换计划。旧发布或回退未知只查回执，禁转直发。混合目录旧审批沿用原政策，审批或来源失效禁用直发恢复。真实飞书、Windows GUI、生产装配和正式运行 ACL 另验。
 
 ### SOP 后继合同接收后的合成回归
 
-先运行 `pnpm build:services` 生成当前服务依赖产物，无需构建桌面。然后在仓库根执行：
+仓根先 `pnpm build:services`，无需构建桌面。
 
 ```sh
 pnpm --filter @customer-agent/api test:integration:sop
 ```
 
-该命令明确运行 trusted-stage、media-delivery、row-deletion-candidate、media-capacity 和 pipeline-publication 五个专项，显式开启 `CUSTOMER_AGENT_API_PG15_INTEGRATION=1` 与 `CUSTOMER_AGENT_API_SOP_PG15_INTEGRATION=1`，使用单 worker 串行执行。既有 API `test:integration` 在构建及原有集成测试后调用同一命令，PR 数据库 lane 和 main CI 沿用该入口。SOP 测试、解析包、intake 实现与 API 脚本的改动都会选择该数据库 lane，避免只改测试时再次漏跑。
+单 worker 串行跑 trusted-stage、media-delivery、row-deletion-candidate、media-capacity、pipeline-publication，开启 `CUSTOMER_AGENT_API_PG15_INTEGRATION=1` 和 `CUSTOMER_AGENT_API_SOP_PG15_INTEGRATION=1`。PR 数据库 lane 和 main CI 经 API `test:integration` 在构建、原集成测试后调用。改 SOP 测试、解析包、intake 实现或 API 脚本都触发该 lane。
 
-前四组按 `generatedMigrationCatalogue` 的当前完整清单断言迁移数量，并保留数据库物理状态校验；发布投影组验证实体与投影的原子写入、重放和不可变性。全部资料、身份、PG 集群和存储均为测试自建。实验 reader 仍显式注入，测试通过不代表生产 HTTP/Main 装配已开放。
+前四组按 `generatedMigrationCatalogue` 全量核对迁移数及数据库状态。发布组验实体、投影原子写入、重放和不可变性。测试自建资料、身份、PG 和存储，显式注入实验 reader。生产 HTTP/Main 另审。

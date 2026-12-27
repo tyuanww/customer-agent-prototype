@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import type { PoolClient } from 'pg';
 import { expect, it, vi } from 'vitest';
 vi.mock('../src/product-auth-service.js', () => ({ authenticatedProductSession: () => 'c'.repeat(64) }));
@@ -9,7 +10,8 @@ const actor = { user_id: 'synthetic-user', role: 'agent', auth_mode: 'mock' } as
 
 it.each(['preview'] as const)('rejects continuation qualification before ordinary %s content reads', async method => {
   const protectedRead = vi.fn();
-  const query = async (sql: string) => {
+  const query = async (statement: Statement) => {
+    const sql = queryText(statement);
     if (sql.includes('FROM content_intake.entitlements e')) return { rows: [{ sop_continuation_hash: 'd'.repeat(64),
       shop_id: 'synthetic-shop', context_generation: '1', principal_generation: '0', valid_until: new Date(20000),
       expires_at: new Date(20000), product_ids: [], scenario_ids: [], contract_view: 'graph' }] };

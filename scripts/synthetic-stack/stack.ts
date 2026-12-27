@@ -1,80 +1,52 @@
 #!/usr/bin/env node
-/**
- * Local synthetic stack for the macOS client.
- *
- *   node scripts/synthetic-stack/stack.ts start     prepare + start + seed + verify
- *   node scripts/synthetic-stack/stack.ts start --no-seed
- *       prepare + start only, leaving the synthetic catalog out. Use this for a
- *       stack that serves a real catalog: the demo CSV must never be imported
- *       into it. Skips the seed and the search self-check that asserts it.
- *       Implied, and not needed, when content.env names its own database - a
- *       stack that declares a real database is never seeded, so `restart` cannot
- *       re-enter the seed path just because the flag was left off the command.
- *   node scripts/synthetic-stack/stack.ts start --foreground --no-seed
- *       production mode: keep identity, API and worker attached to this process;
- *       an unexpected child exit fails the service so systemd can restart the group.
- *   node scripts/synthetic-stack/stack.ts start --existing-database [--foreground]
- *       verify the existing applied prefix and start services with existing roles
- *       and configuration. Profile, migrations, bindings and grants are retained.
- *       CUSTOMER_AGENT_PILOT_IDENTITY_MODE=password selects the password service on a test stack.
- *       --runtime-release <absolute-release> pins a clean SHA-named release's
- *       API, identity and worker entries under this controller's supervision.
- *   node scripts/synthetic-stack/stack.ts stop      stop the processes this stack owns
- *   node scripts/synthetic-stack/stack.ts restart
- *   node scripts/synthetic-stack/stack.ts status    report readiness of each piece
- *   node scripts/synthetic-stack/stack.ts destroy   stop, then remove the isolated cluster
- *   node scripts/synthetic-stack/stack.ts desktop           print the desktop client env for this stack
- *   node scripts/synthetic-stack/stack.ts packaged-profile  write/print userData synthetic-stack.json path
- *   node scripts/synthetic-stack/stack.ts anomaly           status | session-revoke | source-suspend <id>
- *
- * Full M3 check (separate entry): node scripts/synthetic-stack/anomaly-check.ts
- *
- * Ownership rules this command enforces:
- *   - It never touches the user's existing PostgreSQL installation or any
- *     process it did not start (see process.ts).
- *   - It fails closed on a busy port instead of moving to another one, because
- *     the desktop client reads the resolved origins from profile.json.
- *   - Re-running `start` on a running stack reports what is already up and only
- *     starts what is missing.
- *
- * Stack-root env files, all optional, each with one job:
- *   feishu.env   Feishu OAuth client and role bindings (flips AUTH_MODE to feishu)
- *   content.env  the content constants a real catalog needs; DATABASE_NAME too
- *   api.env      portable production secrets (profile name, HMAC material).
- *                Derived values - DSNs, paths, ports - are refused, not merged.
- */
+/** Only --existing-database skips both bootstrap and seeding. */
 import { execFileSync, spawn } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyWorkerProbe, workerTarget } from '../../apps/api/src/content-worker-readiness.ts';
 import { catalogReferences } from '../../apps/desktop/src/shared/synthetic-catalog.ts';
 import { SYNTHETIC_SCRIPT_IDS } from './content.ts';
 import { bootstrapDatabase, seedFeishuBindings } from './bootstrap.ts';
 import { bindMenokinTestIdentities } from './menokin-test-binding.ts';
 import {
-  DATABASE_NAME, LOG_DIRECTORY, OBJECT_STORE_DIRECTORY, PG_PORT, PG_SOCKET_DIRECTORY,
+  DATABASE_NAME, DATABASE_ROLES, LOG_DIRECTORY, OBJECT_STORE_DIRECTORY, PG_DATA_DIRECTORY, PG_PORT, PG_SOCKET_DIRECTORY, PID_DIRECTORY,
   PROFILE_FILE, STACK_ROOT, SYNTHETIC_IDENTITIES, ensureStackDirectories,
   loadApiStackConfig, loadContentStackConfig, loadFeishuStackConfig,
   readProfile, shouldSeedSyntheticCatalog, stackEnvironmentForRoot, stackPortPairForRoot,
   stackApiEnvironment, validateStackDatabaseConfig, writeDesktopPackagedProfile, writeProfile,
 } from './profile.ts';
-import type { ContentStackConfig, StackProfile } from './profile.ts';
+import type { ApiStackConfig, ContentStackConfig, FeishuStackConfig, StackProfile } from './profile.ts';
 import {
   SyntheticCluster, clusterVersionText, ensureDatabase, ensureLoginRoles, writeClusterMarker,
 } from './postgres.ts';
 import {
-  forgetProcess, isOwnedProcessLive, portInUse, processCommandLine, readProcess, recordProcess, stopProcess, waitForHttp,
+  forgetProcess, isOwnedProcessLive, portInUse, processCommandLine, readProcess, recordProcess, requireMacListener, stopProcess, waitForHttp,
 } from './process.ts';
 import { loginAs, seedContentIfMissing } from './seed.ts';
 import { anomalyStatus, revokeSessions, suspendSource } from './anomaly.ts';
+import { requirePilotAccounts } from './password-identity-routes.ts';
+import { passwordTarget } from './seat-binding-lookup.ts';
 import { identityProcessEnvironment } from './identity-admission.ts';
 import { verifyAppliedDatabaseMigrations } from '../../packages/database/dist/index.js';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const isMac = process.platform === 'darwin';
+const isLocalMac = () => isMac && stackEnvironmentForRoot(STACK_ROOT) === 'synthetic-local';
 const FOREGROUND_PROCESS_NAME = 'stack-foreground';
+const PILOT_API = 'apps/api/dist/stack-api-main.js';
+const REGISTERED_IDENTITY = '/scripts/synthetic-stack/password-identity-server.ts --registered-only ';
+const STACK_LOCK_FLAGS = 0x20 /* Darwin O_EXLOCK */ | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+let stackLock: FileHandle | undefined;
+
+async function unlockStack(): Promise<void> {
+  const lock = stackLock;
+  stackLock = undefined;
+  await lock?.close();
+}
 
 function log(message: string): void {
   console.info(`[stack] ${message}`);
@@ -85,19 +57,13 @@ function fail(message: string): never {
 }
 
 type ProcessLaunchMode = 'detached' | 'foreground';
+type StartMode = ProcessLaunchMode | 'preflight';
 type DatabaseStartMode = 'prepare' | 'existing-database';
-
-type ChildExit = Readonly<{
-  code: number | null;
-  signal: NodeJS.Signals | null;
-  error?: Error;
-}>;
 
 type SpawnedProcess = Readonly<{
   name: string;
   pid: number;
-  child: ChildProcess;
-  exited: Promise<ChildExit>;
+  exited: Promise<string>;
 }>;
 
 type StartProcessesResult = Readonly<{
@@ -108,7 +74,6 @@ type StartProcessesResult = Readonly<{
 
 function spawnLogged(
   name: string,
-  command: string,
   args: readonly string[],
   environment: NodeJS.ProcessEnv,
   mode: ProcessLaunchMode,
@@ -117,45 +82,41 @@ function spawnLogged(
   ensureStackDirectories();
   const out = openSync(path.join(LOG_DIRECTORY, `${name}.log`), 'a');
   try {
-    const child = spawn(command, [...args], {
+    const child = spawn(process.execPath, args, {
       cwd: runtimeRoot,
       env: environment,
       stdio: ['ignore', out, out],
       detached: mode === 'detached',
     });
     if (child.pid === undefined) fail(`${name}: spawn produced no pid`);
-    const exited = new Promise<ChildExit>((resolve) => {
-      let settled = false;
-      const settle = (result: ChildExit): void => {
-        if (settled) return;
-        settled = true;
-        resolve(result);
-      };
-      child.once('error', (error: Error) => {
+    const exited = new Promise<string>(resolve => {
+      child.once('error', error => {
         log(`${name} process error: ${error.message}`);
-        settle({ code: null, signal: null, error });
+        resolve(`error: ${error.message}`);
       });
-      child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
-        settle({ code, signal });
-      });
+      child.once('exit', (code, signal) => resolve(`code=${String(code)} signal=${String(signal)}`));
     });
     if (mode === 'detached') child.unref();
     try {
-      recordProcess(name, child.pid, `${command} ${args.join(' ')}`);
+      recordProcess(name, child.pid, `${process.execPath} ${args.join(' ')}`);
     } catch (error) {
       child.kill('SIGTERM');
       throw error;
     }
-    return Object.freeze({ name, pid: child.pid, child, exited });
+    return Object.freeze({ name, pid: child.pid, exited });
   } finally {
     closeSync(out);
   }
 }
 
+async function responseObject(response: Response): Promise<Record<string, unknown>> {
+  const value: unknown = await response.json().catch(() => null);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('Expected a JSON object');
+  return value as Record<string, unknown>;
+}
+
 async function readJson(url: string): Promise<Record<string, unknown>> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-  const value: unknown = await response.json().catch(() => ({}));
-  return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
+  return responseObject(await fetch(url, { signal: AbortSignal.timeout(3_000), redirect: 'error' }));
 }
 
 function requireDist(runtimeRoot: string): void {
@@ -167,12 +128,9 @@ function requireDist(runtimeRoot: string): void {
   }
 }
 
-/** The publisher binds build fingerprints and keeps the release immutable.
- * Selecting application entries directly preserves existing authorizations
- * while this controller pins the resolved runtime path for every child. */
+/** Pin all child entries to the same immutable release. */
 function resolveRuntimeRoot(requested: string | undefined): string {
   if (requested === undefined) return repositoryRoot;
-  if (!path.isAbsolute(requested)) fail('--runtime-release requires an absolute release path');
   const root = realpathSync(requested);
   if (!lstatSync(root).isDirectory()) fail('Runtime release must be a directory');
   const environment = { ...process.env };
@@ -228,7 +186,8 @@ function resolveRuntimeRoot(requested: string | undefined): string {
   return root;
 }
 
-async function resolvePort(port: number, name: 'api' | 'identity'): Promise<number> {
+async function checkServicePort(port: number, name: 'api' | 'identity', live: readonly string[]): Promise<void> {
+  if (live.includes(name)) return requireMacListener(name, port);
   if (await portInUse(port)) {
     const environment = stackEnvironmentForRoot(STACK_ROOT);
     const recovery = environment === 'synthetic-local'
@@ -238,21 +197,13 @@ async function resolvePort(port: number, name: 'api' | 'identity'): Promise<numb
       `Port ${String(port)} (${name}, ${environment}) is already in use.${recovery}`,
     );
   }
-  return port;
 }
 
-async function resolveProfile(content: ContentStackConfig | undefined, { reuse }: { reuse: boolean }): Promise<StackProfile> {
-  const existing = readProfile();
-  const environment = stackEnvironmentForRoot(STACK_ROOT);
-  validateStackDatabaseConfig({ stackRoot: STACK_ROOT, content, profile: existing });
-  if (existing && reuse) return existing;
-  const rootEnvironment = environment;
-  const rootPorts = stackPortPairForRoot(STACK_ROOT);
-  const apiPort = await resolvePort(rootPorts.api, 'api');
-  const identityPort = await resolvePort(rootPorts.identity, 'identity');
+function newProfile(content: ContentStackConfig | undefined): StackProfile {
+  const { api: apiPort, identity: identityPort } = stackPortPairForRoot(STACK_ROOT);
   return Object.freeze({
     version: 1,
-    environment: rootEnvironment,
+    environment: stackEnvironmentForRoot(STACK_ROOT),
     createdAt: new Date().toISOString(),
     stackRoot: path.dirname(PROFILE_FILE),
     apiOrigin: `http://127.0.0.1:${String(apiPort)}`,
@@ -289,17 +240,97 @@ function claimForegroundSupervisor(): void {
   recordProcess(FOREGROUND_PROCESS_NAME, process.pid, command);
 }
 
+function desktopIntake(config: ApiStackConfig | undefined): boolean {
+  const mode = config?.CUSTOMER_AGENT_QUERY_MODE;
+  if (mode === 'intake-compat' || (mode === undefined && config?.CUSTOMER_AGENT_PROFILE === 'production')) return true;
+  if (mode === 'unified' || mode === undefined) return false;
+  fail('Invalid API query mode');
+}
+
+function checkIdentityCommand(runtimeRoot: string, args: string[]): void {
+  const command = readProcess('identity')?.command;
+  if (!command?.startsWith(`${process.execPath} ${runtimeRoot}${path.sep}`)) fail('Existing identity belongs to another runtime release');
+  if (command !== `${process.execPath} ${args.join(' ')}`) fail('Changing the identity service requires stopping the existing stack');
+}
+
+async function localWorkerTarget(profile: StackProfile, identity?: string): Promise<string | undefined> {
+  if (!isMac || profile.environment !== 'synthetic-local') return;
+  const cluster = new SyntheticCluster();
+  if (cluster.state() !== 'running') fail('Worker database unavailable');
+  const client = cluster.connect(profile.databaseName, undefined, 3_000);
+  try {
+    await client.connect();
+    if (identity && await passwordTarget(client, cluster.data) !== identity) fail('Identity database changed during startup');
+    const target = await workerTarget(client, { data: cluster.data, login: DATABASE_ROLES.worker });
+    if (identity) {
+      try {
+        const { verifyObjectStore } = await import('../ops/backup-set.mjs');
+        await verifyObjectStore(client, profile);
+      } catch {
+        fail('Pilot object store is missing, invalid or does not match the database');
+      }
+    }
+    return target;
+  } finally { await client.end(); }
+}
+
+async function checkIdentity(profile: StackProfile): Promise<string | undefined> {
+  if (!isMac) return;
+  requireMacListener('identity', profile.identityPort);
+  const record = readProcess('identity');
+  if (!record?.command || processCommandLine(record.pid) !== record.command) fail('Cannot verify identity command');
+  const marker = record.command.lastIndexOf(REGISTERED_IDENTITY);
+  if (marker === -1) return;
+  const response = await fetch(`${profile.identityOrigin}/ready`, {
+    redirect: 'error', signal: AbortSignal.timeout(6_000),
+  }).catch(() => null);
+  if (response?.status !== 204 || readProcess('identity')?.pid !== record.pid) fail('Password identity not ready');
+  requireMacListener('identity', profile.identityPort);
+  const [target] = record.command.slice(marker + REGISTERED_IDENTITY.length).split(' ');
+  const api = readProcess('api');
+  if (api && isOwnedProcessLive(api)) {
+    const command = record.command.slice(0, marker) + '/' + PILOT_API + ' ' + target;
+    if (api.command !== command || processCommandLine(api.pid) !== command) {
+      fail('API database target differs from password identity. Stop the stack and restart with the same release');
+    }
+  }
+  return target;
+}
+
+async function checkWorker(target: string | undefined, starting: boolean): Promise<void> {
+  if (!target) return;
+  const record = readProcess('worker');
+  if (!record || !isOwnedProcessLive(record)
+    || !record.command?.endsWith(`/content-worker-main.js --stack-probe ${target}`)) fail('Worker unavailable or target changed');
+  await verifyWorkerProbe(PID_DIRECTORY, record.pid, target, starting);
+  if (readProcess('worker')?.pid !== record.pid || !isOwnedProcessLive(record)) fail('Worker changed during startup');
+}
+
 async function startProcesses(
   profile: StackProfile,
   content: ContentStackConfig | undefined,
-  mode: ProcessLaunchMode,
+  mode: StartMode,
   runtimeRoot: string,
-  passwordIdentity: boolean,
+  settings: { identityArgs: string[]; apiArgs: string[]; target: string | undefined; feishu: FeishuStackConfig | undefined; apiConfig: ApiStackConfig | undefined; intake: boolean },
 ): Promise<StartProcessesResult> {
+  const { identityArgs, target, feishu, apiConfig, intake } = settings;
+  if (target && !existsSync(path.join(runtimeRoot, 'apps/api/dist/content-worker-readiness.js'))) {
+    fail('Runtime lacks Mac worker readiness support');
+  }
   const messages: string[] = [];
   const live = new Set(liveProcessNames());
-  const spawned: string[] = [];
-  const children: SpawnedProcess[] = [];
+  const spawned: SpawnedProcess[] = [];
+  async function checkApi() {
+    const ready = await waitReady(profile.apiOrigin, profile.environment === 'production' ? undefined : intake, mode === 'preflight' ? 3_000 : undefined);
+    requireMacListener('api', profile.apiPort);
+    return ready;
+  }
+  async function verifiedReady(): Promise<StartProcessesResult> {
+    const ready = await checkApi();
+    await checkWorker(target, spawned.some(child => child.name === 'worker'));
+    await checkIdentity(profile);
+    return { messages, children: mode === 'foreground' ? spawned : [], ready };
+  }
   if (runtimeRoot !== repositoryRoot) {
     for (const name of live) {
       const command = readProcess(name)?.command;
@@ -308,117 +339,110 @@ async function startProcesses(
       }
     }
   }
-  const passwordEntry = path.join(runtimeRoot, 'scripts/synthetic-stack/password-identity-server.ts');
   const delegated = mode === 'detached' && foregroundSupervisorLive();
-  const identityLive = live.has('identity');
-  if (passwordIdentity && (identityLive || delegated)
-    && (!identityLive || readProcess('identity')?.command !== `${process.execPath} ${passwordEntry} ${profile.identityPort}`)) {
-    fail('Changing the identity service requires stopping the existing stack');
-  }
+  if (live.has('identity')) checkIdentityCommand(runtimeRoot, identityArgs);
+  if (delegated && !live.has('identity')) fail('Foreground identity is unavailable');
   if (delegated) {
     messages.push('foreground supervisor already running; leaving child ownership to systemd');
     for (const name of ['identity', 'api', 'worker']) {
       messages.push(live.has(name) ? `${name} already running` : `${name} restart delegated to systemd`);
     }
-    return Object.freeze({ messages: Object.freeze(messages), children: Object.freeze(children), ready: await waitReady(profile.apiOrigin) });
+    return verifiedReady();
   }
   if (mode === 'foreground' && live.size > 0) {
     fail(`foreground start cannot adopt existing processes: ${[...live].sort().join(', ')}`);
   }
-  /** A failed start must not leave the pieces it just launched behind. */
-  const cleanup = async (): Promise<void> => {
-    for (const name of spawned.reverse()) {
-      const result = await stopProcess(name).catch((error: unknown) => `${name}: cleanup failed (${String(error)})`);
-      log(result);
+  const environment = stackApiEnvironment({ profile, content, feishu, apiConfig });
+  const commands = {
+    identity: identityArgs,
+    api: settings.apiArgs,
+    worker: [path.join(runtimeRoot, 'apps/api/dist/content-worker-main.js'), ...(target ? ['--stack-probe', target] : [])],
+  };
+  if (mode === 'preflight') {
+    execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import { parseApiRuntimeConfig, parseApiPrivateBootstrapConfig } from './apps/api/dist/runtime-config.js';
+      parseApiRuntimeConfig(process.env);
+      parseApiPrivateBootstrapConfig(process.env);
+    `], { cwd: runtimeRoot, env: environment, stdio: 'ignore', timeout: 5000 });
+    const result = await verifiedReady();
+    for (const [name, args] of Object.entries(commands)) {
+      const child = readProcess(name);
+      if (!child || processCommandLine(child.pid) !== child.command
+        || child.command !== [process.execPath, ...args].join(' ')) fail('Wrong restart target: ' + name);
     }
+    return result;
+  }
+  const start = (name: keyof typeof commands, env: NodeJS.ProcessEnv) => {
+    if (live.has(name)) {
+      messages.push(`${name} already running`);
+      return;
+    }
+    const child = spawnLogged(name, commands[name], env, mode, runtimeRoot);
+    spawned.push(child);
+    messages.push(`${name} pid ${child.pid}`);
   };
 
   try {
-    const feishu = loadFeishuStackConfig();
-    // Both override files are read before anything is spawned, so a rejected
-    // api.env fails the start outright instead of leaving identity behind.
-    const apiConfig = loadApiStackConfig();
-    const environment = stackApiEnvironment({ profile, content, feishu, apiConfig });
-    const usePasswordIdentity = passwordIdentity || feishu !== undefined;
-    const identityEntry = usePasswordIdentity ? passwordEntry : path.join(runtimeRoot, 'scripts/synthetic-stack/identity-provider.ts');
-    if (!live.has('identity')) {
-      // Both identity servers resolve the accounts file from STACK_ROOT, which defaults
-      // to ~/.customer-agent-synthetic-stack. Passing it explicitly matters when the
-      // operator set CUSTOMER_AGENT_STACK_ROOT: the child would otherwise look in the
-      // default home path (and, with no fallback password, refuse to start).
-      const processInfo = spawnLogged('identity', process.execPath, [identityEntry, String(profile.identityPort)],
-        identityProcessEnvironment(process.env, STACK_ROOT), mode, runtimeRoot);
-      if (mode === 'foreground') children.push(processInfo);
-      spawned.push('identity');
-      messages.push(`identity pid ${String(processInfo.pid)}${usePasswordIdentity ? ' (password)' : ''}`);
-    } else {
-      messages.push('identity already running');
-    }
+    start('identity', identityProcessEnvironment(process.env, STACK_ROOT));
     await waitForHttp(`${profile.identityOrigin}/health`, { timeoutMs: 15_000 });
+    if (identityArgs.includes('--registered-only')) await checkIdentity(profile);
     if (feishu) messages.push(`feishu: ${feishu.clientId} → ${feishu.redirectUri}`);
-    // Key names only: an operator checking "did production config land" needs the
-    // list, and none of these keys' names are secret.
     if (apiConfig) messages.push(`api.env: ${Object.keys(apiConfig).sort().join(', ')}`);
 
-    if (!live.has('api')) {
-      const processInfo = spawnLogged('api', process.execPath, [path.join(runtimeRoot, 'apps/api/dist/main.js')], environment, mode, runtimeRoot);
-      if (mode === 'foreground') children.push(processInfo);
-      spawned.push('api');
-      messages.push(`api pid ${String(processInfo.pid)}`);
-    } else {
-      messages.push('api already running');
-    }
-    await waitForHttp(`${profile.apiOrigin}/health`, { timeoutMs: 30_000 });
+    start('api', environment);
+    await waitForHttp(`${profile.apiOrigin}/health`);
 
-    if (!live.has('worker')) {
-      const processInfo = spawnLogged('worker', process.execPath, [path.join(runtimeRoot, 'apps/api/dist/content-worker-main.js')], environment, mode, runtimeRoot);
-      if (mode === 'foreground') children.push(processInfo);
-      spawned.push('worker');
-      messages.push(`worker pid ${String(processInfo.pid)}`);
-    } else {
-      messages.push('worker already running');
+    if (target && !live.has('worker')) {
+      await checkApi();
+      await checkIdentity(profile);
     }
-    const ready = await waitReady(profile.apiOrigin);
-    return Object.freeze({ messages: Object.freeze(messages), children: Object.freeze(children), ready });
+    start('worker', environment);
+    return await verifiedReady();
   } catch (error) {
-    await cleanup();
+    await stopSpawned(spawned);
     throw error;
   }
 }
 
-async function superviseForegroundProcesses(children: readonly SpawnedProcess[]): Promise<never> {
-  if (children.length === 0) {
-    return new Promise<never>(() => undefined);
+async function stopSpawned(children: readonly SpawnedProcess[]) {
+  for (const { name, pid } of [...children].reverse()) {
+    if (readProcess(name)?.pid !== pid) continue;
+    log(await stopProcess(name).catch((error: unknown) => `${name}: cleanup failed (${String(error)})`));
   }
-  const firstExit = await Promise.race(children.map(async (processInfo) => ({
-    processInfo,
-    exit: await processInfo.exited,
-  })));
-  const detail = firstExit.exit.error
-    ? `error: ${firstExit.exit.error.message}`
-    : `code=${String(firstExit.exit.code)} signal=${String(firstExit.exit.signal)}`;
-  log(`foreground child ${firstExit.processInfo.name} exited (${detail}); stopping the remaining stack`);
-  for (const processInfo of [...children].reverse()) {
-    const result = await stopProcess(processInfo.name).catch((error: unknown) => `${processInfo.name}: cleanup failed (${String(error)})`);
-    log(result);
-  }
-  throw new Error(`foreground child ${firstExit.processInfo.name} exited unexpectedly`);
 }
 
-/** Wait for every readiness check to be `ok`, with a locatable failure reason. */
-async function waitReady(apiOrigin: string, timeoutMs = 60_000): Promise<Record<string, unknown>> {
+async function superviseForegroundProcesses(children: readonly SpawnedProcess[]): Promise<never> {
+  const relock = stackLock !== undefined;
+  if (relock) await unlockStack();
+  log('Foreground supervisor is active; an unexpected child exit will fail this service.');
+  const { name, detail } = await Promise.race(children.map(async child => ({
+    name: child.name, detail: await child.exited,
+  })));
+  // A concurrent stop may need this supervisor to reap its children before unlocking.
+  if (relock) stackLock = await open(STACK_ROOT, STACK_LOCK_FLAGS);
+  log(`foreground child ${name} exited (${detail}); stopping the remaining stack`);
+  await stopSpawned(children);
+  throw new Error(`foreground child ${name} exited unexpectedly`);
+}
+
+async function waitReady(apiOrigin: string, intake: boolean | undefined, timeoutMs = 60_000): Promise<Record<string, unknown>> {
   const deadline = Date.now() + timeoutMs;
   let last = '';
   while (Date.now() < deadline) {
+    let stale = false;
     try {
-      const body = await readJson(`${apiOrigin}/ready`);
+      const response = await fetch(`${apiOrigin}/ready`, { signal: AbortSignal.timeout(3_000), redirect: 'error' });
+      const body = await responseObject(response);
+      stale = intake !== undefined && response.headers.get('x-customer-agent-query-mode') !== (intake ? 'intake-compat' : 'unified');
       last = JSON.stringify(body);
       const checks = body.checks;
-      if (body.status === 'ready' && checks !== null && typeof checks === 'object'
+      if (!stale && response.ok && body.status === 'ready' && checks !== null
+        && typeof checks === 'object' && !Array.isArray(checks) && Object.keys(checks).length
         && Object.values(checks).every((value) => value === 'ok')) return body;
     } catch (error) {
       last = error instanceof Error ? error.message : String(error);
     }
+    if (stale) fail('API query mode differs from configuration; stop the stack before changing modes');
     await new Promise((resolve) => { setTimeout(resolve, 500); });
   }
   fail(`API never became ready: ${last}`);
@@ -450,7 +474,7 @@ async function verifySearch(apiOrigin: string): Promise<readonly string[]> {
         top_k: 3,
       }),
     });
-    const body: Record<string, unknown> = await response.json().catch(() => ({}));
+    const body = await responseObject(response);
     if (response.status !== 200 || body.hit_status !== 'hit') {
       fail(`search self-check failed for ${label} (${queryText}): HTTP ${String(response.status)} ${JSON.stringify(body)}`);
     }
@@ -459,84 +483,131 @@ async function verifySearch(apiOrigin: string): Promise<readonly string[]> {
   return Object.freeze(hits);
 }
 
-async function runStart(foreground: boolean, databaseMode: DatabaseStartMode, runtimeRoot: string, passwordIdentity: boolean): Promise<void> {
+function startSettings() {
+  return {
+    apiConfig: loadApiStackConfig(), content: loadContentStackConfig(),
+    feishu: loadFeishuStackConfig(), existingProfile: readProfile(),
+  };
+}
+
+async function runStart(mode: StartMode, databaseMode: DatabaseStartMode, runtimeRoot: string,
+  passwordIdentity: boolean, settings: ReturnType<typeof startSettings>): Promise<void> {
   requireDist(runtimeRoot);
-  // Read once: `resolveProfile` needs the database name and `stackApiEnvironment`
-  // needs the content constants, and two reads could disagree if the file
-  // changed between them - the profile would end up naming one catalog while the
-  // overrides came from another.
-  const content = loadContentStackConfig();
-  // A stack that serves a real catalog must not import the demo CSV. On a freshly
-  // prepared database the "already published" probe finds nothing, so the seed
-  // would publish synthetic scripts as the live catalog. Everything that asserts
-  // that catalog - the search self-check and the summary lines - goes with it.
-  const noSeed = databaseMode === 'existing-database' || !shouldSeedSyntheticCatalog(process.argv, content?.databaseName);
-  const skipReason = databaseMode === 'existing-database' ? '--existing-database'
+  const { apiConfig, content, feishu, existingProfile } = settings;
+  const existing = databaseMode === 'existing-database';
+  const noSeed = existing || !shouldSeedSyntheticCatalog(process.argv, content?.databaseName);
+  const skipReason = existing ? '--existing-database'
     : process.argv.includes('--no-seed') ? '--no-seed' : 'content.env names its own database';
-  const existingProfile = readProfile();
-  if (databaseMode === 'existing-database' && !existingProfile) fail(`no profile at ${PROFILE_FILE}; existing-database requires a provisioned stack`);
-  const profile = existingProfile ?? await resolveProfile(content, { reuse: true });
-  validateStackDatabaseConfig({ stackRoot: STACK_ROOT, content, profile });
-  if (databaseMode === 'prepare') writeProfile(profile);
+  if (existing && !existingProfile) fail(`no profile at ${PROFILE_FILE}; existing-database requires a provisioned stack`);
+  validateStackDatabaseConfig({ stackRoot: STACK_ROOT, content, profile: existingProfile });
+  const profile = existingProfile ?? newProfile(content);
+  if (!noSeed && isMac && profile.databaseName !== DATABASE_NAME) {
+    fail('Refusing to seed a named database. Use start --existing-database');
+  }
+  const live = existingProfile ? liveProcessNames() : [];
+  await checkServicePort(profile.apiPort, 'api', live);
+  await checkServicePort(profile.identityPort, 'identity', live);
+  if (mode === 'preflight' && (live.length !== 3 || foregroundSupervisorLive())) {
+    fail('Existing restart requires a running detached Mac password stack');
+  }
+  const intake = desktopIntake(apiConfig);
+  if (passwordIdentity) {
+    if (feishu || apiConfig?.CUSTOMER_AGENT_REVIEW_LOGIN_PORT || (apiConfig?.AUTH_SESSION_MODE ?? 'product') !== 'product') {
+      fail('Pilot requires local product sessions without Feishu or review login');
+    }
+    if (Object.keys(apiConfig ?? {}).some(key => /^INTAKE_.*_DATABASE_URL$/u.test(key))) {
+      fail('Pilot intake connections must use the stack database');
+    }
+    requirePilotAccounts(path.join(STACK_ROOT, 'password-accounts.json'));
+  }
+  const pinIdentity = passwordIdentity && isMac;
+  const apiEntry = path.join(runtimeRoot, pinIdentity ? PILOT_API : 'apps/api/dist/main.js');
+  if (pinIdentity && (apiConfig?.CUSTOMER_AGENT_PROFILE === 'production'
+    || !lstatSync(apiEntry, { throwIfNoEntry: false })?.isFile() || realpathSync(apiEntry) !== apiEntry)) {
+    fail('Mac pilot requires a local build with API database target verification');
+  }
+  const identityArgs = (target = profile.databaseName) => [
+    path.join(runtimeRoot, 'scripts/synthetic-stack', passwordIdentity || feishu ? 'password-identity-server.ts' : 'identity-provider.ts'),
+    ...(passwordIdentity ? ['--registered-only', target] : []), String(profile.identityPort),
+  ];
+  if (live.includes('identity') && !pinIdentity) checkIdentityCommand(runtimeRoot, identityArgs());
+  if (passwordIdentity && live.length && !live.includes('identity')) fail('Stop the partial stack before enabling pilot identity');
+  if (!existing && live.includes('api') && profile.environment !== 'production') {
+    await waitReady(profile.apiOrigin, intake, 3_000);
+  }
+  if (!existing) writeProfile(profile);
   log(`stack root: ${profile.stackRoot}`);
   log(`api origin: ${profile.apiOrigin}  identity origin: ${profile.identityOrigin}`);
-  if (databaseMode === 'prepare' && profile.environment !== 'production') {
-    const packagedProfilePath = writeDesktopPackagedProfile(profile);
+  if (!existing && profile.environment !== 'production') {
+    const packagedProfilePath = writeDesktopPackagedProfile(profile, {}, intake);
     log(`packaged desktop profile: ${packagedProfilePath}`);
   }
 
   const cluster = new SyntheticCluster();
-  if (databaseMode === 'existing-database') {
+  if (existing) {
     const marker = path.join(cluster.data, 'SYNTHETIC-STACK-MARKER');
-    if (cluster.state() === 'absent' || !existsSync(marker)
-      || !lstatSync(marker).isFile() || lstatSync(marker).isSymbolicLink()
+    if (cluster.state() === 'absent' || !lstatSync(marker, { throwIfNoEntry: false })?.isFile()
       || !readFileSync(marker, 'utf8').startsWith('This PostgreSQL 15 cluster belongs to scripts/synthetic-stack.\n')) {
       fail('existing-database requires an existing stack-owned PostgreSQL cluster');
     }
   }
-  cluster.ensureRunning();
-  if (databaseMode === 'prepare') writeClusterMarker();
-  log(`postgres: running (version ${clusterVersionText()}, socket ${cluster.socket})`);
-
-  if (databaseMode === 'prepare') {
-    const admin = cluster.connect('postgres');
-    await admin.connect();
-    try { log(await ensureDatabase(cluster, profile.databaseName)); } finally { await admin.end(); }
-  }
-
-  const database = cluster.connect(profile.databaseName);
-  await database.connect();
+  let rollbackDatabase: (() => Promise<void>) | undefined;
+  let processes: StartProcessesResult;
   try {
-    if (databaseMode === 'existing-database') {
-      const report = await verifyAppliedDatabaseMigrations(database);
-      const manifest: unknown = JSON.parse(readFileSync(
-        path.join(runtimeRoot, 'packages/database/migrations/manifest.generated.json'), 'utf8'));
-      if (manifest === null || typeof manifest !== 'object' || !('migrations' in manifest)
-        || !Array.isArray(manifest.migrations) || manifest.migrations.length < 1
-        || manifest.migrations.some((row: unknown, index: number) => row === null || typeof row !== 'object'
-          || !('position' in row) || row.position !== index + 1)) {
-        fail('Runtime release migration manifest is invalid');
-      }
-      if (report.migrationCount < manifest.migrations.length) {
-        fail(`Runtime release requires ${String(manifest.migrations.length)} migrations; applied database has ${String(report.migrationCount)}`);
-      }
-      log(`applied database prefix: ${String(report.migrationCount)} (${report.status})`);
-    } else {
-      for (const step of await bootstrapDatabase(database, { syntheticReferenceData: !noSeed })) log(step);
-      const feishu = loadFeishuStackConfig();
-      if (feishu) log(await seedFeishuBindings(database, feishu.bindings));
-      if (profile.databaseName !== 'customer_agent_formal') log(await bindMenokinTestIdentities(database, profile.databaseName));
-    }
-  } finally { await database.end(); }
+    if (existing && (stackLock || mode === 'preflight')) {
+      const canStart = !live.length && (mode === 'foreground' || (mode === 'detached' && !foregroundSupervisorLive()));
+      await cluster.ensureExistingRunning(canStart ? stop => { rollbackDatabase = stop; } : undefined);
+      if (mode === 'preflight') cluster.checkSettings();
+    } else cluster.ensureRunning(!existing);
+    if (!existing) writeClusterMarker();
+    log(`postgres: running (version ${clusterVersionText()}, socket ${cluster.socket})`);
 
-  if (databaseMode === 'prepare') log(await ensureLoginRoles(cluster, profile.databaseName));
+    if (!existing) log(await ensureDatabase(cluster, profile.databaseName));
 
-  const processes = await startProcesses(profile, content, foreground ? 'foreground' : 'detached', runtimeRoot, passwordIdentity);
+    const database = cluster.connect(profile.databaseName);
+    let identity: string | undefined;
+    await database.connect();
+    try {
+      if (existing) {
+        const report = await verifyAppliedDatabaseMigrations(database);
+        if (pinIdentity) identity = await passwordTarget(database, cluster.data);
+        const manifest: unknown = JSON.parse(readFileSync(
+          path.join(runtimeRoot, 'packages/database/migrations/manifest.generated.json'), 'utf8'));
+        if (manifest === null || typeof manifest !== 'object' || !('migrations' in manifest)
+          || !Array.isArray(manifest.migrations) || manifest.migrations.length < 1
+          || manifest.migrations.some((row: unknown, index: number) => row === null || typeof row !== 'object'
+            || !('position' in row) || row.position !== index + 1)) {
+          fail('Runtime release migration manifest is invalid');
+        }
+        if (report.migrationCount < manifest.migrations.length) {
+          fail(`Runtime release requires ${String(manifest.migrations.length)} migrations; applied database has ${String(report.migrationCount)}`);
+        }
+        log(`applied database prefix: ${String(report.migrationCount)} (${report.status})`);
+      } else {
+        for (const step of await bootstrapDatabase(database, { syntheticReferenceData: !noSeed })) log(step);
+        if (feishu) log(await seedFeishuBindings(database, feishu.bindings));
+        if (profile.databaseName !== 'customer_agent_formal' && (!noSeed || !isMac)) {
+          log(await bindMenokinTestIdentities(database, profile.databaseName));
+        }
+      }
+    } finally { await database.end(); }
+
+    if (!existing) log(await ensureLoginRoles(cluster, profile.databaseName));
+
+    const target = await localWorkerTarget(profile, identity);
+    processes = await startProcesses(profile, content, mode, runtimeRoot,
+      { identityArgs: identityArgs(identity), apiArgs: identity ? [apiEntry, identity] : [apiEntry], target, feishu, apiConfig, intake });
+  } catch (error) {
+    try { await rollbackDatabase?.(); }
+    catch (cleanupError) { log(`postgres: startup cleanup failed (${String(cleanupError)})`); }
+    throw error;
+  }
+  if (mode === 'preflight') return;
   for (const step of processes.messages) log(step);
   log(`ready: ${JSON.stringify(processes.ready.checks)}`);
 
   if (noSeed) {
-    log(`seed: skipped (${skipReason}); this stack serves a real catalog`);
+    log(`seed: skipped (${skipReason})`);
     log(`search self-check skipped (${skipReason})`);
   } else {
     const seeded = await seedContentIfMissing(profile.apiOrigin, { log });
@@ -552,32 +623,46 @@ async function runStart(foreground: boolean, databaseMode: DatabaseStartMode, ru
     log(`identity bindings: ${SYNTHETIC_IDENTITIES.map((identity) => identity.bindingId).join(', ')}`);
   }
   log('');
-  log('Stack is up. Launch the desktop client with:');
-  log(`  ${desktopCommand(profile)}`);
-  if (foreground) {
-    log('Foreground supervisor is active; an unexpected child exit will fail this service.');
-    await superviseForegroundProcesses(processes.children);
-  }
+  if (profile.environment !== 'production') log(`  ${desktopCommand(profile, intake, pinIdentity)}`);
+  if (mode === 'foreground') await superviseForegroundProcesses(processes.children);
 }
 
-async function commandStart(databaseMode: DatabaseStartMode, runtimeRoot: string, passwordIdentity: boolean): Promise<void> {
+async function commandStart(databaseMode: DatabaseStartMode, runtimeRoot: string, explicitPasswordIdentity: boolean,
+  restart: boolean): Promise<void> {
+  const settings = startSettings();
+  const profile = settings.existingProfile;
+  const passwordIdentity = explicitPasswordIdentity || profile?.identityMode === 'password';
+  if (passwordIdentity && databaseMode === 'prepare') fail('Pilot password identity requires start --existing-database');
+  const mac = isLocalMac();
+  if (mac && !profile && (existsSync(PG_DATA_DIRECTORY) || liveProcessNames().length)) {
+    fail('Missing profile for existing stack');
+  }
   const foreground = process.argv.includes('--foreground');
-  if (!foreground) {
-    await runStart(false, databaseMode, runtimeRoot, passwordIdentity);
-    return;
+  const run = (mode: StartMode) => runStart(mode, databaseMode, runtimeRoot, passwordIdentity, settings);
+  if (restart) {
+    if (databaseMode === 'existing-database') {
+      if (!mac || !passwordIdentity || foreground) {
+        fail('Existing restart requires a detached Mac password stack');
+      }
+      await run('preflight');
+    } else if (mac && (foregroundSupervisorLive() || readProcess('identity')?.command?.includes('--registered-only')
+      || (profile && profile.databaseName !== DATABASE_NAME))) {
+      fail('Use stop and start --existing-database');
+    }
+    await commandStop();
   }
+  if (!foreground) return run('detached');
   claimForegroundSupervisor();
-  try {
-    await runStart(true, databaseMode, runtimeRoot, passwordIdentity);
-  } finally {
-    forgetProcess(FOREGROUND_PROCESS_NAME);
-  }
+  try { await run('foreground'); }
+  finally { if (!mac || stackLock) forgetProcess(FOREGROUND_PROCESS_NAME); }
 }
 
-function desktopCommand(profile: StackProfile): string {
+function desktopCommand(profile: StackProfile, intake: boolean, accountOnly: boolean): string {
   return [
     `CUSTOMER_AGENT_DESKTOP_API_ORIGIN=${profile.apiOrigin}`,
     `CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN=${profile.identityOrigin}`,
+    ...(intake ? ['CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE=faq-v2'] : []),
+    ...(accountOnly ? ['CUSTOMER_AGENT_DESKTOP_LOGIN_MODE=account'] : []),
     'pnpm dev',
   ].join(' ');
 }
@@ -603,6 +688,14 @@ async function commandStatus(): Promise<void> {
   }
   const cluster = new SyntheticCluster();
   log(`postgres: ${cluster.state()} (version ${clusterVersionText()})`);
+  if (isMac && profile.environment === 'synthetic-local') {
+    try {
+      await checkWorker(await localWorkerTarget(profile), false);
+      log('worker access: ready');
+    } catch {
+      log('worker access: not ready');
+    }
+  }
   try {
     const health = await readJson(`${profile.apiOrigin}/health`);
     log(`api /health: ${JSON.stringify(health)}`);
@@ -613,6 +706,7 @@ async function commandStatus(): Promise<void> {
   }
   try {
     log(`identity /health: ${JSON.stringify(await readJson(`${profile.identityOrigin}/health`))}`);
+    if (await checkIdentity(profile)) log('password identity ready');
   } catch (error) {
     log(`identity probe failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -628,24 +722,33 @@ async function commandDestroy(): Promise<void> {
   log('Isolated synthetic cluster removed. The user PostgreSQL installation was never touched.');
 }
 
-function commandDesktop(): void {
+async function commandDesktop(packaged = false): Promise<void> {
   const profile = readProfile();
   if (!profile) fail(`no profile at ${PROFILE_FILE}; run "start" first`);
   if (profile.environment === 'production') fail('Production stack has no desktop development handoff');
-  writeDesktopPackagedProfile(profile);
-  process.stdout.write(`${desktopCommand(profile)}\n`);
-}
-
-function commandPackagedProfile(): void {
-  const profile = readProfile();
-  if (!profile) fail(`no profile at ${PROFILE_FILE}; run "start" first`);
-  if (profile.environment === 'production') fail('Production stack cannot write a synthetic desktop profile');
-  process.stdout.write(`${writeDesktopPackagedProfile(profile)}\n`);
+  const intake = desktopIntake(loadApiStackConfig());
+  const live = liveProcessNames();
+  await checkServicePort(profile.apiPort, 'api', live);
+  await checkServicePort(profile.identityPort, 'identity', live);
+  const apiLive = live.includes('api');
+  if (apiLive) await waitReady(profile.apiOrigin, intake, 3_000);
+  const identity = live.length ? await checkIdentity(profile) : undefined;
+  if (profile.identityMode === 'password' && !identity) fail('Start the existing stack with password identity before desktop handoff');
+  if (apiLive) await checkWorker(await localWorkerTarget(profile, identity), false);
+  if (live.length && isMac && !apiLive) fail('API not running');
+  if (identity) {
+    if (await checkIdentity(profile) !== identity) fail('Password identity target changed during desktop handoff');
+    requireMacListener('api', profile.apiPort);
+  }
+  const accountOnly = Boolean(identity);
+  const file = writeDesktopPackagedProfile(profile, {}, intake, accountOnly);
+  process.stdout.write(`${packaged ? file : desktopCommand(profile, intake, accountOnly)}\n`);
 }
 
 async function commandMigrate(): Promise<void> {
-  if (!readProfile()) fail(`no profile at ${PROFILE_FILE}; run "start" first`);
-  const profile = await resolveProfile(undefined, { reuse: true });
+  const profile = readProfile();
+  if (!profile) fail(`no profile at ${PROFILE_FILE}; run "start" first`);
+  validateStackDatabaseConfig({ stackRoot: STACK_ROOT, content: undefined, profile });
   const cluster = new SyntheticCluster();
   if (cluster.state() !== 'running') {
     fail('postgres is not running; migrate leaves the cluster stopped');
@@ -661,39 +764,29 @@ async function commandMigrate(): Promise<void> {
   log('migrate finished');
 }
 
-/**
- * Anomaly commands for the M3 verification pass. They report what changed and
- * how to get back to a healthy stack, so a human never has to guess the
- * recovery path. The source id is argv[4] because argv[3] is the subcommand.
- */
-async function commandAnomaly(action: string | undefined): Promise<void> {
-  const profile = readProfile();
-  if (!profile) fail(`no profile at ${PROFILE_FILE}; run "start" first`);
+function parseAnomaly(action: string | undefined) {
+  if (action === 'status' || action === 'session-revoke') return action;
+  if (action !== 'source-suspend') fail('Usage: stack.ts anomaly <status|source-suspend <id>|session-revoke>');
+  const sourceVersionId = process.argv[4];
+  if (!sourceVersionId) fail('Usage: stack.ts anomaly source-suspend <source_version_id>');
+  return { sourceVersionId };
+}
+
+async function commandAnomaly(action: ReturnType<typeof parseAnomaly>): Promise<void> {
+  if (!readProfile()) fail(`no profile at ${PROFILE_FILE}; run "start" first`);
   if (action === 'status') {
     for (const line of await anomalyStatus()) log(line);
     return;
   }
-  if (action === 'source-suspend') {
-    const sourceVersionId = process.argv[4];
-    if (!sourceVersionId) fail('Usage: stack.ts anomaly source-suspend <source_version_id>');
-    const result = await suspendSource(sourceVersionId);
-    log(`${result.action}: ${result.detail}`);
-    log(`recovery: ${result.recovery}`);
-    return;
-  }
-  if (action === 'session-revoke') {
-    const result = await revokeSessions();
-    log(`${result.action}: ${result.detail}`);
-    log(`recovery: ${result.recovery}`);
-    return;
-  }
-  fail('Usage: stack.ts anomaly <status|source-suspend <id>|session-revoke>');
+  const result = action === 'session-revoke' ? await revokeSessions() : await suspendSource(action.sourceVersionId);
+  log(`${result.action}: ${result.detail}`);
+  log(`recovery: ${result.recovery}`);
 }
 
 async function main(): Promise<void> {
-  const command = process.argv[2];
+  const command = process.argv[2] ?? '';
   const existingDatabase = process.argv.includes('--existing-database');
-  if (existingDatabase && command !== 'start') fail('--existing-database is only supported by start');
+  if (existingDatabase && command !== 'start' && command !== 'restart') fail('Expected start or restart');
   const pilotIdentity = process.env.CUSTOMER_AGENT_PILOT_IDENTITY_MODE;
   const passwordIdentity = pilotIdentity === 'password';
   if ((command === 'start' || command === 'restart') && pilotIdentity !== undefined) {
@@ -711,29 +804,43 @@ async function main(): Promise<void> {
         if (!existingDatabase || runtimeRelease !== undefined || !value || value.startsWith('--')) {
           fail('--runtime-release requires --existing-database and exactly one release path');
         }
+        if (!path.isAbsolute(value)) fail('--runtime-release requires an absolute release path');
         runtimeRelease = value;
         continue;
       }
       if (!allowed.has(option)) fail(`Unknown start option: ${option}`);
     }
   } else if (process.argv.includes('--runtime-release')) {
-    fail('--runtime-release is only supported by start --existing-database');
+    fail('--runtime-release requires start or restart with --existing-database');
   }
-  const runtimeRoot = resolveRuntimeRoot(runtimeRelease);
+  const anomaly = command === 'anomaly' ? parseAnomaly(process.argv[3]) : undefined;
   const databaseMode = existingDatabase ? 'existing-database' : 'prepare';
-  switch (command) {
-    case 'start': await commandStart(databaseMode, runtimeRoot, passwordIdentity); break;
-    case 'stop': await commandStop(); break;
-    case 'restart': await commandStop(); await commandStart(databaseMode, runtimeRoot, passwordIdentity); break;
-    case 'status': await commandStatus(); break;
-    case 'destroy': await commandDestroy(); break;
-    case 'desktop': commandDesktop(); break;
-    case 'packaged-profile': commandPackagedProfile(); break;
-    case 'migrate': await commandMigrate(); break;
-    case 'anomaly': await commandAnomaly(process.argv[3]); break;
-    default:
-      fail('Usage: node scripts/synthetic-stack/stack.ts <start [--no-seed] [--foreground] [--existing-database [--runtime-release <absolute-release>]]|stop|restart|status|destroy|desktop|packaged-profile|migrate|anomaly>');
+  const start = (restart: boolean) => commandStart(databaseMode, resolveRuntimeRoot(runtimeRelease), passwordIdentity, restart);
+  const commands = {
+    start: () => start(false), restart: () => start(true), stop: commandStop, status: commandStatus,
+    destroy: commandDestroy, desktop: () => commandDesktop(), 'packaged-profile': () => commandDesktop(true),
+    migrate: commandMigrate, anomaly: anomaly === undefined ? undefined : () => commandAnomaly(anomaly),
+  };
+  const run = Object.hasOwn(commands, command) ? commands[command as keyof typeof commands] : undefined;
+  if (!run) {
+    fail('Usage: node scripts/synthetic-stack/stack.ts <start [--no-seed] [--foreground] [--existing-database [--runtime-release <absolute-release>]]|stop|restart [--existing-database [--runtime-release <absolute-release>]]|status|destroy|desktop|packaged-profile|migrate|anomaly>');
   }
+  if (command !== 'status' && anomaly !== 'status' && isLocalMac()) {
+    if (!existingDatabase && (command === 'start' || command === 'restart')) {
+      mkdirSync(STACK_ROOT, { recursive: true, mode: 0o700 });
+    }
+    try {
+      stackLock = await open(STACK_ROOT, STACK_LOCK_FLAGS | constants.O_NONBLOCK);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === 'EAGAIN') fail('Stack is busy with another command');
+      if (code !== 'ENOENT') throw error;
+      if (command === 'stop' || command === 'destroy') return log('No stack at ' + STACK_ROOT);
+      fail(`no profile at ${PROFILE_FILE}; ${existingDatabase ? 'existing-database requires a provisioned stack' : 'run "start" first'}`);
+    }
+  }
+  try { await run(); }
+  finally { await unlockStack(); }
 }
 
 void main().catch((error: unknown) => {

@@ -1,4 +1,14 @@
-import { emptyIntakeQueryContext, intakeQueryFailure, type IntakeQueryInvalidationEvent, type IntakeQueryRow, type IntakeSopCandidatesEvent } from '../../src/shared/content-intake-query';
+import type { ProductAnnounceContentUpdate, ProductAnnounceInvalidation } from '../../src/shared/product-announce';
+import {
+  emptyIntakeQueryContext,
+  intakeQueryFailure,
+  type IntakeQueryApi,
+  type IntakeQueryContext,
+  type IntakeQueryInvalidationEvent,
+  type IntakeQueryResult,
+  type IntakeQueryRow,
+  type IntakeSopCandidatesEvent,
+} from '../../src/shared/content-intake-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,8 +25,10 @@ import {
   SCRIPT_INACCURACY_ACTION_LABEL,
   SCRIPT_INACCURACY_RECORDED_STATUS,
 } from '../../src/renderer/features/search/query-view';
+import type { QueryLayoutAck, QueryLayoutRequest } from '../../src/shared/query-layout';
+import type { ProductCopyRequest, ProductInaccuracyRequest, ProductInaccuracyResult, ProductSearchRequest, ProductSearchResult } from '../../src/shared/product-search';
 import { productCatalogEntries } from '../../src/shared/product-catalog';
-import { observeSessionJob } from '../../src/shared/product-session';
+import { observeSessionJob, type ProductSessionApi, type ProductSessionResult } from '../../src/shared/product-session';
 import {
   IDENTITY_FOX_VISUAL_TRANSFORM,
   type OverlayCommand,
@@ -32,7 +44,7 @@ const dismiss = vi.fn();
 const reportUiPhase = vi.fn();
 const reportHandoffMilestone = vi.fn();
 const reportOverlayEvent = vi.fn();
-const reportQueryLayout = vi.fn();
+const reportQueryLayout = vi.fn<(request: QueryLayoutRequest) => Promise<QueryLayoutAck>>();
 const resizeQuery = vi.fn();
 const moveFoxBy = vi.fn();
 const setFoxPeek = vi.fn();
@@ -40,6 +52,8 @@ const sopOpen = vi.fn();
 const sopEntryAvailable = vi.fn();
 const sopResumeAvailable = vi.fn();
 const commandListeners = new Set<(command: OverlayCommand) => void>();
+const queryWindow = { role: 'query', phase: 'SEARCH_INPUT', platform: 'darwin', testHarness: false } as const;
+const queryShortcut = { registered: true, accelerator: 'CommandOrControl+Shift+Space', message: '' };
 
 function dispatchAnimationEnd(target: Element, animationName: string): void {
   const event = new Event('animationend', { bubbles: true });
@@ -55,30 +69,64 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function activateQuery(anchor: 'left' | 'right' = 'left') {
+function dispatchOverlay(...commands: (() => OverlayCommand)[]) {
   act(() => {
     for (const listener of commandListeners) {
-      listener({ type: 'activate-search', anchor, animate: false });
+      for (const create of commands) listener(create());
     }
   });
 }
 
+function lastLayoutRequest() {
+  const request = reportQueryLayout.mock.lastCall?.[0];
+  if (!request) throw new Error('Expected a query layout request');
+  return request;
+}
+
+function dispatchLayoutAck(
+  sessionId: number, sequence: number, height: number,
+  phase: 'EMPTY' | 'RESULTS' = 'RESULTS', resizeEdge: 'bottom' | 'top' = 'bottom',
+) {
+  dispatchOverlay(() => ({
+    type: 'query-layout-ack', sessionId, sequence, height, width: 600, resizeEdge,
+    phase, resultCount: phase === 'EMPTY' ? 0 : 3,
+  }));
+}
+
+function layoutReply(
+  { sessionId, sequence, phase, resultCount }: Pick<QueryLayoutRequest, 'sessionId' | 'sequence' | 'phase' | 'resultCount'>,
+  height: number,
+) {
+  return { ok: true, sessionId, sequence, phase, resultCount, height, width: 600, resizeEdge: 'bottom' as const };
+}
+
+function collapseCommand(anchor: 'left' | 'right' = 'left', animate = false): OverlayCommand {
+  return {
+    type: 'collapse', anchor, dockEdge: 'none', animate,
+    handoffCenterX: anchor === 'left' ? 44 : 556, handoffCenterY: 44, viewport: { width: 600, height: 88 },
+  };
+}
+
+function activateQuery(anchor: 'left' | 'right' = 'left') {
+  dispatchOverlay(() => ({ type: 'activate-search', anchor, animate: false }));
+}
+
 function activateQueryIfParked() {
-  if (screen.getByTestId('query-shell').getAttribute('data-parked') === 'true') {
+  if (queryShell().getAttribute('data-parked') === 'true') {
     activateQuery();
   }
 }
 
 async function waitForInitialSnapshot() {
   await waitFor(() => {
-    expect(screen.getByTestId('query-shell')).not.toHaveAttribute(
+    expect(queryShell()).not.toHaveAttribute(
       'data-window-generation',
       '0',
     );
   });
 }
 
-function activeQuerySnapshot() {
+function activeQuerySnapshot(handoffId = 1) {
   const initial = createInitialOverlayState({
     sessionEpoch: 1,
     generation: 2,
@@ -90,8 +138,97 @@ function activeQuerySnapshot() {
     phase: 'active',
     activeSurface: 'query',
     focusIntent: 'query',
-    handoff: { ...initial.handoff, id: 1, sequence: 1, mode: 'none' },
+    handoff: { ...initial.handoff, id: handoffId, sequence: handoffId, mode: 'none' },
   });
+}
+
+const { click, change, keyDown } = fireEvent;
+const { getByTestId, findByTestId, findByRole, getByRole, findByText, getByText } = screen;
+const sampleId = '11111111-1111-4111-8111-111111111111';
+const sampleQuery = '合成客户问题';
+const reportError = '话术反馈未记录，请联系话术师。';
+const scopeLoading = '正在更新查询范围，请稍后查询。';
+const serviceError = '服务暂不可用，请重试';
+const updateBanner = 'announce-content-updated-banner';
+const sessionReady = 'session-notice-success';
+const firstCopyId = 'copy-button-1';
+const cleanserQuery = '澄芽氨基酸洁面怎么用';
+const staleNotice = '当前版本已失效，请重新核验';
+const lunchQuery = '今天中午虚构星球食堂有没有排骨汤';
+const expiryNotice = '资料资格过期了，请稍后重试。';
+const renderQuery = () => render(<QueryApp />);
+function expectFocus(node: HTMLElement) {
+  expect(node).toHaveFocus();
+}
+function expectValue(node: HTMLElement, value: string) {
+  expect(node).toHaveValue(value);
+}
+function expectVisible(element: HTMLElement) {
+  expect(element).toBeVisible();
+}
+function expectText(node: Element | null, text: string | RegExp) {
+  expect(node).toHaveTextContent(text);
+}
+function expectPresent(element: HTMLElement) {
+  expect(element).toBeInTheDocument();
+}
+function expectAbsent(testId: string) {
+  expect(screen.queryByTestId(testId), testId).not.toBeInTheDocument();
+}
+function expectTextAbsent(text: string | RegExp) {
+  expect(screen.queryByText(text), String(text)).not.toBeInTheDocument();
+}
+const buttonNamed = (name: string | RegExp) => getByRole('button', { name });
+const findFirstCopy = () => findByTestId(firstCopyId);
+const scopeButton = () => buttonNamed('查询范围');
+const loginButton = () => buttonNamed('登录');
+const firstCopyButton = () => getByTestId(firstCopyId);
+const findLogout = () => findByRole('button', { name: /· 退出$/ });
+const resizeGrip = () => getByTestId('query-resize-grip');
+const queryShell = () => getByTestId('query-shell');
+const firstReportButton = () => getByTestId('report-inaccuracy-button-1');
+const questionInput = () => getByTestId('question-input');
+const searchButton = () => getByTestId('search-button');
+
+function renderWithUser() {
+  const user = userEvent.setup();
+  renderQuery();
+  return user;
+}
+function changeQuestion(value: string) {
+  change(questionInput(), { target: { value } });
+}
+function expectShellData(name: string, value: string, shell = queryShell()) {
+  expect(shell).toHaveAttribute(`data-${name}`, value);
+}
+function expectContent(testId: string, content: string) {
+  expect(getByTestId(testId), testId).toHaveTextContent(content);
+}
+function expectNoCalls(mock: unknown) {
+  expect(mock).not.toHaveBeenCalled();
+}
+function expectCalls(mock: unknown, count: number) {
+  expect(mock).toHaveBeenCalledTimes(count);
+}
+function expectOneCall(mock: unknown) {
+  expect(mock).toHaveBeenCalledOnce();
+}
+function expectReportRecorded() {
+  expect(getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
+}
+
+async function renderAndSearch(question: string) {
+  const user = renderWithUser();
+  activateQueryIfParked();
+  await user.type(questionInput(), question);
+  await user.click(searchButton());
+  return user;
+}
+
+async function renderCleanserResults() {
+  const user = renderWithUser();
+  await searchCleanser(user);
+  return user;
 }
 
 async function searchCleanser(
@@ -102,9 +239,59 @@ async function searchCleanser(
     await waitForInitialSnapshot();
   }
   activateQueryIfParked();
-  await user.type(screen.getByTestId('question-input'), '澄芽氨基酸洁面怎么用');
-  await user.click(screen.getByTestId('search-button'));
-  await screen.findByTestId('copy-button-1');
+  await user.type(questionInput(), cleanserQuery);
+  await user.click(searchButton());
+  await findFirstCopy();
+}
+
+function productSearchReply(
+  request: ProductSearchRequest,
+  { noHit = false, queryId = sampleId, telemetryStatus = 'recorded' }: {
+    noHit?: boolean;
+    queryId?: string;
+    telemetryStatus?: 'recorded' | 'collection_disabled';
+  } = {},
+): Extract<ProductSearchResult, { ok: true }> {
+  return {
+    ok: true, sessionEpoch: request.sessionEpoch, generation: request.generation, queryId,
+    hitStatus: noHit ? 'no_hit' : 'hit', releaseId: 'rel-synthetic', telemetryStatus,
+    candidates: noHit ? [] : [{
+      rank: 1, release_id: 'rel-synthetic', script_id: 'script-synthetic', script_version: 1,
+      content_hash: 'a'.repeat(64), title: '合成发货', category: 'presale', answer_text: '合成订单 {订单号}',
+      platform_scope: request.platform === 'douyin' ? ['douyin'] : request.platform === 'qianniu' ? ['qianniu'] : ['qianniu', 'douyin'],
+      product_scope_type: 'storewide', product_scope_refs: [], effective_from: '2026-01-01T00:00:00Z', effective_to: null,
+      intent_taxonomy_version: 'itax_synthetic_v1', intent_id: 'intent_synthetic_shipping', risk_level: 'low',
+      risk_categories: [], has_conflict: false, placeholder_keys: ['order_id'],
+    }],
+  };
+}
+
+function unsignedProductSession() {
+  return {
+    ok: true as const, enabled: true, signedIn: false, sessionEpoch: 1,
+    userId: null, role: null, authMode: null, expiresAt: null, displayName: null,
+  };
+}
+
+function mockProductSession(
+  session: ProductSessionResult | ReturnType<typeof unsignedProductSession>,
+  overrides: Partial<ProductSessionApi> = {},
+) {
+  window.customerAgent!.product = {
+    sessionStatus: vi.fn().mockResolvedValue(session),
+    login: vi.fn(),
+    logout: vi.fn(),
+    onSessionChanged: () => () => {},
+    ...overrides,
+  };
+}
+
+function signedInProductAgent(sessionEpoch: number) {
+  return {
+    ...unsignedProductSession(), signedIn: true, sessionEpoch, userId: 'usr_synthetic_agent',
+    role: 'agent' as const, authMode: 'mock' as const, expiresAt: new Date(Date.now() + 900_000).toISOString(),
+    displayName: 'synthetic_agent',
+  };
 }
 
 describe('QueryApp', () => {
@@ -129,59 +316,15 @@ describe('QueryApp', () => {
     sopResumeAvailable.mockResolvedValue(false);
     reportHandoffMilestone.mockResolvedValue(undefined);
     reportOverlayEvent.mockResolvedValue(null);
-    reportQueryLayout.mockImplementation(async (request: {
-      sessionId: number;
-      sequence: number;
-      phase: 'SEARCH_INPUT' | 'RESULTS' | 'EMPTY' | 'ERROR' | 'COPIED';
-      resultCount: 0 | 1 | 2 | 3;
-    }) => ({
-      ok: true,
-      sessionId: request.sessionId,
-      sequence: request.sequence,
-      phase: request.phase,
-      resultCount: request.resultCount,
-      height: 312,
-      width: 600,
-      resizeEdge: 'bottom',
-    }));
-    resizeQuery.mockImplementation(async (request: { sessionId: number; sequence: number }) => ({
-      ok: true,
-      sessionId: request.sessionId,
-      sequence: request.sequence,
-      phase: 'RESULTS',
-      resultCount: 3,
-      height: 360,
-      width: 600,
-      resizeEdge: 'bottom',
-    }));
+    reportQueryLayout.mockImplementation(async request => layoutReply(request, 312));
+    resizeQuery.mockImplementation(async request => layoutReply({ ...request, phase: 'RESULTS', resultCount: 3 }, 360));
     commandListeners.clear();
     copyText.mockResolvedValue({ ok: true });
     openDashboard.mockResolvedValue({ ok: true });
     getWindowContext.mockResolvedValue({
-      role: 'query',
-      phase: 'SEARCH_INPUT',
-      platform: 'darwin',
-      shortcut: {
-        registered: true,
-        accelerator: 'CommandOrControl+Shift+Space',
-        message: '',
-      },
-      snapshot: overlaySnapshot((() => {
-        const initial = createInitialOverlayState({
-          sessionEpoch: 1,
-          generation: 2,
-          windowGeneration: 1,
-          releaseId: 'rel_synthetic',
-        });
-        return {
-          ...initial,
-          phase: 'active' as const,
-          activeSurface: 'query' as const,
-          focusIntent: 'query' as const,
-          handoff: { ...initial.handoff, id: 1, sequence: 1, mode: 'none' as const },
-        };
-      })()),
-      testHarness: false,
+      ...queryWindow,
+      shortcut: { ...queryShortcut },
+      snapshot: activeQuerySnapshot(),
     });
     window.customerAgent = {
       copyText,
@@ -211,6 +354,19 @@ describe('QueryApp', () => {
     } as typeof window.customerAgent;
   });
 
+  function sendProductReleaseUpdate(
+    listeners: Array<(value: ProductAnnounceContentUpdate) => void>,
+    summary: string | null = null,
+  ) {
+    act(() => {
+      listeners.forEach(listener => listener({
+        sessionEpoch: 10, releaseId: 'rel_25', releaseSeq: 25, summary,
+        domainHashes: { product: 'p', campaign: 'c', presale: 's2', aftersale: 'a' },
+        unreadDomains: ['presale'],
+      }));
+    });
+  }
+
   function connectProduct(options: { noHit?: boolean; searchAllowed?: boolean } = {}) {
     const view = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 10, userId: 'usr_synthetic', role: 'agent' as const, authMode: 'mock' as const, expiresAt: new Date(Date.now() + 800_000).toISOString(), displayName: 'synthetic',
       // The search entry reads this bit, which the server derives from the query source set.
@@ -230,24 +386,15 @@ describe('QueryApp', () => {
       decideNotice: vi.fn(),
       onSessionChanged: () => () => {},
     };
-    const search = vi.fn(async (r: import('../../src/shared/product-search').ProductSearchRequest) => ({
-      ok: true as const, sessionEpoch: r.sessionEpoch, generation: r.generation, queryId: '11111111-1111-4111-8111-111111111111',
-      hitStatus: options.noHit ? 'no_hit' as const : 'hit' as const,
-      releaseId: 'rel-synthetic', telemetryStatus: 'recorded' as 'recorded' | 'collection_disabled',
-      candidates: options.noHit ? [] : [{ rank: 1, release_id: 'rel-synthetic', script_id: 'script-synthetic', script_version: 1,
-        content_hash: 'a'.repeat(64), title: '合成发货', category: 'presale' as const, answer_text: '合成订单 {订单号}',
-        platform_scope: (r.platform === 'douyin' ? ['douyin'] : r.platform === 'qianniu' ? ['qianniu'] : ['qianniu', 'douyin']) as Array<'qianniu' | 'douyin'>,
-        product_scope_type: 'storewide' as const, product_scope_refs: [], effective_from: '2026-01-01T00:00:00Z', effective_to: null,
-        intent_taxonomy_version: 'itax_synthetic_v1', intent_id: 'intent_synthetic_shipping', risk_level: 'low' as const, risk_categories: [], has_conflict: false, placeholder_keys: ['order_id' as const] }],
-    }));
-    const copyAdopt = vi.fn(async (r: import('../../src/shared/product-search').ProductCopyRequest) => ({ ok: true as const, sessionEpoch: r.sessionEpoch, generation: r.generation, copied: true as const, eventStatus: 'recorded' as const }));
+    const search = vi.fn(async (request: ProductSearchRequest) => productSearchReply(request, options));
+    const copyAdopt = vi.fn(async (r: ProductCopyRequest) => ({ ok: true as const, sessionEpoch: r.sessionEpoch, generation: r.generation, copied: true as const, eventStatus: 'recorded' as const }));
     window.customerAgent!.productSearch = {
       search, copyAdopt, cancelSearch: vi.fn(async r => ({ ok: true, ...r, cancelled: true })),
       retrievalPreference: vi.fn(async () => ({ smartEnabled: true })),
       setRetrievalPreference: vi.fn(async (next) => next),
     };
-    const invalidate: Array<(value: { sessionEpoch: number; reason: 'expired' | 'replaced' | 'signed_out' | 'unavailable' | 'source_gate' }) => void> = [];
-    const contentUpdated: Array<(value: import('../../src/shared/product-announce').ProductAnnounceContentUpdate) => void> = [];
+    const invalidate: Array<(value: ProductAnnounceInvalidation) => void> = [];
+    const contentUpdated: Array<(value: ProductAnnounceContentUpdate) => void> = [];
     window.customerAgent!.productAnnounce = {
       refresh: vi.fn(async r => ({ ok: true as const, sessionEpoch: r.sessionEpoch, generation: r.generation, releaseId: 'rel-synthetic', releaseSeq: 13,
         leaseExpiresAt: new Date(Date.now() + 600_000).toISOString(), announcement: { title: '合成公告', summary: '只读', createdAt: '2026-09-09T00:00:00.000Z' } })),
@@ -267,12 +414,23 @@ describe('QueryApp', () => {
     window.customerAgent!.productCatalog = {
       list: vi.fn().mockResolvedValue({ ok: true as const, entries: productCatalogEntries() }),
     };
-    return { search, copyAdopt, invalidate, contentUpdated, escalate, recordTerminal };
+    const invalidateSession = (reason: ProductAnnounceInvalidation['reason']) =>
+      act(async () => { invalidate.forEach(listener => listener({ sessionEpoch: 10, reason })); });
+    return { search, copyAdopt, invalidateSession, contentUpdated, escalate, recordTerminal };
   }
+  async function renderSignedInQuery() {
+    renderQuery();
+    await findLogout();
+  }
+
+  function submitProductShippingQuestion() {
+    changeQuestion('合成发货问题');
+    click(searchButton());
+  }
+
   async function prepareProductQuery() {
-    render(<QueryApp />); await screen.findByRole('button', { name: /· 退出$/ });
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
+    await renderSignedInQuery();
+    submitProductShippingQuestion();
     await waitFor(() => expect(window.customerAgent!.productSearch!.search).toHaveBeenCalled());
   }
   it('refreshes the announcement before every product search', async () => {
@@ -281,12 +439,12 @@ describe('QueryApp', () => {
     const refresh = window.customerAgent!.productAnnounce!.refresh as ReturnType<typeof vi.fn>;
     const before = refresh.mock.calls.length;
     expect(before).toBeGreaterThan(0);
-    fireEvent.click(screen.getByTestId('search-button'));
+    click(searchButton());
     await waitFor(() => expect(refresh.mock.calls.length).toBeGreaterThan(before));
   });
 
   it('projects authoritative snapshots and ignores an older one', async () => {
-    render(<QueryApp />);
+    renderQuery();
     const base = createInitialOverlayState({
       sessionEpoch: 3,
       generation: 8,
@@ -302,12 +460,8 @@ describe('QueryApp', () => {
       generation: 9,
       handoff: { ...base.handoff, id: 2, sequence: 2, mode: 'none' },
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: newer });
-      }
-    });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'RESULTS');
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: newer }));
+    expectShellData('phase', 'RESULTS');
 
     const stale = overlaySnapshot({
       ...base,
@@ -316,12 +470,8 @@ describe('QueryApp', () => {
       contentPhase: 'ERROR',
       generation: 8,
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: stale });
-      }
-    });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'RESULTS');
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: stale }));
+    expectShellData('phase', 'RESULTS');
   });
 
   it('consumes the initial parked snapshot even when its handoff id is zero', async () => {
@@ -332,31 +482,22 @@ describe('QueryApp', () => {
       releaseId: 'rel_synthetic',
     });
     getWindowContext.mockResolvedValue({
-      role: 'query',
+      ...queryWindow,
       phase: 'EMPTY',
-      platform: 'darwin',
-      shortcut: {
-        registered: true,
-        accelerator: 'CommandOrControl+Shift+Space',
-        message: '',
-      },
-      snapshot: overlaySnapshot({
-        ...parked,
-        contentPhase: 'EMPTY',
-      }),
-      testHarness: false,
+      shortcut: { ...queryShortcut },
+      snapshot: overlaySnapshot({ ...parked, contentPhase: 'EMPTY' }),
     });
 
-    render(<QueryApp />);
+    renderQuery();
     await waitFor(() => {
-      expect(screen.getByTestId('query-shell')).toHaveAttribute('data-window-generation', '2');
+      expectShellData('window-generation', '2');
     });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-handoff-id', '0');
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'EMPTY');
+    expectShellData('handoff-id', '0');
+    expectShellData('phase', 'EMPTY');
   });
 
   it('clears stale height and layout readiness when a new opening has no applied layout', () => {
-    render(<QueryApp />);
+    renderQuery();
     const base = createInitialOverlayState({
       sessionEpoch: 3,
       generation: 8,
@@ -381,12 +522,8 @@ describe('QueryApp', () => {
         appliedSize: { width: 600, height: 420 },
       },
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: activeWithHeight });
-      }
-    });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-query-height', '420');
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: activeWithHeight }));
+    expectShellData('query-height', '420');
 
     const reopened = overlaySnapshot({
       ...base,
@@ -398,30 +535,24 @@ describe('QueryApp', () => {
       generation: 10,
       handoff: { ...base.handoff, id: 3, sequence: 3, mode: 'preparing-open' },
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: reopened });
-      }
-    });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-query-height', '88');
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'false');
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: reopened }));
+    expectShellData('query-height', '88');
+    expectShellData('layout-ready', 'false');
   });
 
   it('applies Main cancellation commands instead of treating session invalidation as display-only', () => {
     connectProduct();
-    render(<QueryApp />);
+    renderQuery();
     const cancelSearch = window.customerAgent!.productSearch!.cancelSearch;
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'cancel-query', sessionEpoch: 1, generation: 2 });
-        listener({ type: 'cancel-copy', sessionEpoch: 1, generation: 2 });
-        listener({ type: 'clear-content' });
-      }
-    });
+    dispatchOverlay(
+      () => ({ type: 'cancel-query', sessionEpoch: 1, generation: 2 }),
+      () => ({ type: 'cancel-copy', sessionEpoch: 1, generation: 2 }),
+      () => ({ type: 'clear-content' }),
+    );
 
     expect(cancelSearch).toHaveBeenCalledWith({ sessionEpoch: 1, generation: 2 });
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'SEARCH_INPUT');
+    expectAbsent('result-list');
+    expectShellData('phase', 'SEARCH_INPUT');
   });
 
   it('reports clear-content through the authoritative overlay revision before the next result report', async () => {
@@ -449,16 +580,10 @@ describe('QueryApp', () => {
       });
       if (transition.decision === 'applied') authoritative = transition.state;
     });
-    render(<QueryApp />);
+    renderQuery();
     const snapshot = activeQuerySnapshot();
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: { ...snapshot, contentPhase: 'RESULTS', resultCount: 1, contentRevision: 1 } });
-      }
-    });
-    act(() => {
-      for (const listener of commandListeners) listener({ type: 'clear-content' });
-    });
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: { ...snapshot, contentPhase: 'RESULTS', resultCount: 1, contentRevision: 1 } }));
+    dispatchOverlay(() => ({ type: 'clear-content' }));
 
     expect(authoritative).toMatchObject({ contentPhase: 'SEARCH_INPUT', resultCount: 0, contentRevision: 2 });
     expect(reportUiPhase).toHaveBeenCalledWith('SEARCH_INPUT', 0, expect.objectContaining({ contentRevision: 2 }));
@@ -474,12 +599,10 @@ describe('QueryApp', () => {
 
   it('searches storewide after login without platform or product pickers', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    expect(screen.queryByTestId('announce-banner')).not.toBeInTheDocument();
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('copy-button-1');
+    await renderSignedInQuery();
+    expectAbsent('announce-banner');
+    submitProductShippingQuestion();
+    await findFirstCopy();
     expect(f.search).toHaveBeenCalledWith(expect.objectContaining({
       platform: 'all', productUnscoped: false, productContextType: null, productContextRef: null, platformSource: 'manual',
     }));
@@ -492,107 +615,94 @@ describe('QueryApp', () => {
     const f = connectProduct(); await prepareProductQuery();
     f.search.mockClear();
     const pending = deferred<Awaited<ReturnType<typeof f.search>>>(); const response = f.search.getMockImplementation()!;
-    f.search.mockImplementationOnce(() => pending.promise); fireEvent.click(screen.getByTestId('search-button'));
+    f.search.mockImplementationOnce(() => pending.promise); click(searchButton());
     await waitFor(() => expect(f.search).toHaveBeenCalled());
     const request = f.search.mock.calls[0][0];
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '另一个问题' } });
+    changeQuestion('另一个问题');
     await act(async () => pending.resolve(await response(request)));
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toHaveValue('另一个问题');
+    expectAbsent(firstCopyId);
+    expectValue(questionInput(), '另一个问题');
   });
   it.each(['unrecorded', 'disabled'] as const)('shows copy as copy when the product event is %s', async eventStatus => {
     const f = connectProduct();
     if (eventStatus === 'disabled') { const response = f.search.getMockImplementation()!; f.search.mockImplementation(async r => ({ ...await response(r), telemetryStatus: 'collection_disabled' })); }
-    window.customerAgent!.productSearch!.copyAdopt = vi.fn(async (r: import('../../src/shared/product-search').ProductCopyRequest) => ({ ok: true as const, sessionEpoch: r.sessionEpoch, generation: r.generation, copied: true as const, eventStatus }));
-    await prepareProductQuery(); await screen.findByTestId('copy-button-1');
-    fireEvent.change(screen.getByLabelText('订单号'), { target: { value: 'SYNTHETIC-A' } });
-    fireEvent.click(screen.getByTestId('copy-button-1')); await screen.findByTestId('toast');
-    expect(screen.getByTestId('toast')).toHaveTextContent('已复制');
-    if (eventStatus === 'unrecorded') expect(screen.getByTestId('toast')).toHaveTextContent('事件未记录');
-    if (eventStatus === 'disabled') expect(screen.getByTestId('match-reason-1')).toHaveTextContent('不记录事件');
-    expect(copyText).not.toHaveBeenCalled(); expect(f.search).toHaveBeenCalledTimes(1);
+    window.customerAgent!.productSearch!.copyAdopt = vi.fn(async (r: ProductCopyRequest) => ({ ok: true as const, sessionEpoch: r.sessionEpoch, generation: r.generation, copied: true as const, eventStatus }));
+    await prepareProductQuery(); await findFirstCopy();
+    change(screen.getByLabelText('订单号'), { target: { value: 'SYNTHETIC-A' } });
+    click(firstCopyButton()); await findByTestId('toast');
+    expectContent('toast', '已复制');
+    if (eventStatus === 'unrecorded') expectContent('toast', '事件未记录');
+    if (eventStatus === 'disabled') expectContent('match-reason-1', '不记录事件');
+    expectNoCalls(copyText); expectCalls(f.search, 1);
   });
   it('does not treat source_gate as an expired announcement during search', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    const input = screen.getByTestId('question-input');
-    fireEvent.change(input, { target: { value: '什么时候发货' } });
-    fireEvent.click(screen.getByRole('button', { name: '查询' }));
-    await act(async () => { f.invalidate.forEach(listener => listener({ sessionEpoch: 10, reason: 'source_gate' })); });
-    expect(screen.queryByText('当前版本已失效，请重新核验')).not.toBeInTheDocument();
-    expect(screen.getByText('内容暂不可用，请联系话术师核实')).toBeInTheDocument();
+    await renderSignedInQuery();
+    const input = questionInput();
+    change(input, { target: { value: '什么时候发货' } });
+    click(buttonNamed('查询'));
+    await f.invalidateSession('source_gate');
+    expectTextAbsent(staleNotice);
+    expectPresent(getByText('内容暂不可用，请联系话术师核实'));
   });
 
   it('shows unavailable copy instead of a blank overlay when announce drops during search', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '什么时候发货' } });
-    fireEvent.click(screen.getByRole('button', { name: '查询' }));
-    await act(async () => { f.invalidate.forEach(listener => listener({ sessionEpoch: 10, reason: 'unavailable' })); });
-    expect(screen.queryByText('当前版本已失效，请重新核验')).not.toBeInTheDocument();
-    expect(screen.getByText('服务暂不可用，请重试')).toBeInTheDocument();
+    await renderSignedInQuery();
+    changeQuestion('什么时候发货');
+    click(buttonNamed('查询'));
+    await f.invalidateSession('unavailable');
+    expectTextAbsent(staleNotice);
+    expectPresent(getByText(serviceError));
   });
 
   it('does not treat a replaced session epoch as an expired announcement', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    await act(async () => { f.invalidate.forEach(listener => listener({ sessionEpoch: 10, reason: 'replaced' })); });
-    expect(screen.queryByText('当前版本已失效，请重新核验')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('announce-banner')).not.toBeInTheDocument();
+    await renderSignedInQuery();
+    await f.invalidateSession('replaced');
+    expectTextAbsent(staleNotice);
+    expectAbsent('announce-banner');
   });
   it('clears candidates when the current announcement is invalidated', async () => {
-    const f = connectProduct(); await prepareProductQuery(); fireEvent.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('copy-button-1');
-    expect(screen.queryByTestId('announce-banner')).not.toBeInTheDocument();
-    await act(async () => { f.invalidate.forEach(listener => listener({ sessionEpoch: 10, reason: 'expired' })); });
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
-    expect(screen.getByText('当前版本已失效，请重新核验')).toBeInTheDocument();
-    expect(screen.queryByText('已读')).not.toBeInTheDocument();
+    const f = connectProduct(); await prepareProductQuery(); click(searchButton());
+    await findFirstCopy();
+    expectAbsent('announce-banner');
+    await f.invalidateSession('expired');
+    expectAbsent(firstCopyId);
+    expectPresent(getByText(staleNotice));
+    expectTextAbsent('已读');
     const refresh = window.customerAgent!.productAnnounce!.refresh as ReturnType<typeof vi.fn>;
     refresh.mockClear();
-    fireEvent.click(screen.getByTestId('retry-button'));
+    click(getByTestId('retry-button'));
     await waitFor(() => expect(refresh).toHaveBeenCalled());
-    expect(screen.queryByText('ACK 不是已读')).not.toBeInTheDocument();
+    expectTextAbsent('ACK 不是已读');
   });
   it('keeps an idle signed-in overlay on the announce slot when the lease expires', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    expect(screen.queryByText('ACK 不是已读')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('announce-banner')).not.toBeInTheDocument();
-    await act(async () => { f.invalidate.forEach(listener => listener({ sessionEpoch: 10, reason: 'expired' })); });
-    expect(screen.getByTestId('announce-banner')).toHaveTextContent('当前版本已失效，请重新核验');
-    expect(screen.getByTestId('announce-banner')).toHaveClass('is-invalid');
-    expect(screen.queryByText('查询未完成')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('retry-button')).not.toBeInTheDocument();
+    await renderSignedInQuery();
+    expectTextAbsent('ACK 不是已读');
+    expectAbsent('announce-banner');
+    await f.invalidateSession('expired');
+    expectContent('announce-banner', staleNotice);
+    expect(getByTestId('announce-banner')).toHaveClass('is-invalid');
+    expectTextAbsent('查询未完成');
+    expectAbsent('retry-button');
   });
   it('keeps Top 3 and shows a muted banner when the release changes mid-conversation', async () => {
     const f = connectProduct();
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('copy-button-1');
-    const before = screen.getByTestId('answer-text-1').textContent;
-    act(() => {
-      f.contentUpdated.forEach(listener => listener({
-        sessionEpoch: 10,
-        releaseId: 'rel_25',
-        releaseSeq: 25,
-        summary: '售前已更新（75 条）· 活动沿用 · 产品沿用 · 售后沿用',
-        domainHashes: { product: 'p', campaign: 'c', presale: 's2', aftersale: 'a' },
-        unreadDomains: ['presale'],
-      }));
-    });
+    click(searchButton());
+    await findFirstCopy();
+    const before = getByTestId('answer-text-1').textContent;
+    sendProductReleaseUpdate(f.contentUpdated, '售前已更新（75 条）· 活动沿用 · 产品沿用 · 售后沿用');
     // 软更新不得抽空 Top 3。
-    expect(screen.getByTestId('copy-button-1')).toBeInTheDocument();
-    expect(screen.getByTestId('answer-text-1').textContent).toBe(before);
-    const banner = screen.getByTestId('announce-content-updated-banner');
-    expect(banner).toHaveTextContent('售前话术已更新');
+    expectPresent(firstCopyButton());
+    expect(getByTestId('answer-text-1').textContent).toBe(before);
+    const banner = getByTestId(updateBanner);
+    expectText(banner, '售前话术已更新');
     expect(banner).toHaveClass('is-muted');
     expect(banner).not.toHaveClass('is-invalid');
-    expect(screen.queryByTestId('announce-banner')).not.toBeInTheDocument();
+    expectAbsent('announce-banner');
     expect(reportOverlayEvent).toHaveBeenCalledWith(expect.objectContaining({
       type: 'release-changed',
       releaseId: 'rel_25',
@@ -601,73 +711,45 @@ describe('QueryApp', () => {
     // 横幅可关：点「知道了」即已读并清掉。
     const markRead = window.customerAgent!.productAnnounce!.markRead as ReturnType<typeof vi.fn>;
     markRead.mockClear();
-    fireEvent.click(screen.getByTestId('announce-content-updated-dismiss'));
+    click(getByTestId('announce-content-updated-dismiss'));
     expect(markRead).toHaveBeenCalledWith(['presale']);
-    expect(screen.queryByTestId('announce-content-updated-banner')).not.toBeInTheDocument();
+    expectAbsent(updateBanner);
     // 关掉后 Top 3 仍在。
-    expect(screen.getByTestId('copy-button-1')).toBeInTheDocument();
+    expectPresent(firstCopyButton());
   });
 
   it('does not mark read while the window is hidden, then marks read after it becomes visible', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
+    await renderSignedInQuery();
     const markRead = window.customerAgent!.productAnnounce!.markRead as ReturnType<typeof vi.fn>;
-    const fire = (domains: readonly string[]) => act(() => {
-      f.contentUpdated.forEach(listener => listener({
-        sessionEpoch: 10, releaseId: 'rel_25', releaseSeq: 25, summary: null,
-        domainHashes: { product: 'p', campaign: 'c', presale: 's2', aftersale: 'a' },
-        unreadDomains: domains as import('../../src/shared/library-delta').LibraryDomain[],
-      }));
-    });
-
     vi.useFakeTimers();
     markRead.mockClear();
     // 收起（隐藏）状态下到达：横幅被记住，但不排已读计时。
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'left', dockEdge: 'none', animate: false, handoffCenterX: 44, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-      }
-    });
-    fire(['presale']);
+    dispatchOverlay(collapseCommand);
+    sendProductReleaseUpdate(f.contentUpdated);
     await act(async () => { await vi.advanceTimersByTimeAsync(1_200); });
-    expect(markRead).not.toHaveBeenCalled();
+    expectNoCalls(markRead);
 
     // 展开后 1s 内自动清点（补排计时器，不卡住）。
     vi.useRealTimers();
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', anchor: 'left', animate: false });
-      }
-    });
+    dispatchOverlay(() => ({ type: 'activate-search', anchor: 'left', animate: false }));
     await waitFor(() => expect(markRead).toHaveBeenCalledWith(['presale']), { timeout: 2_000 });
-    expect(screen.queryByTestId('announce-content-updated-banner')).not.toBeInTheDocument();
+    expectAbsent(updateBanner);
   });
 
   it('does not mark read while document.hidden, then arms the 1s timer after visibilitychange', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', anchor: 'left', animate: false });
-      }
-    });
+    await renderSignedInQuery();
+    dispatchOverlay(() => ({ type: 'activate-search', anchor: 'left', animate: false }));
     const markRead = window.customerAgent!.productAnnounce!.markRead as ReturnType<typeof vi.fn>;
     let hidden = true;
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
     try {
       vi.useFakeTimers();
       markRead.mockClear();
-      act(() => {
-        f.contentUpdated.forEach((listener) => listener({
-          sessionEpoch: 10, releaseId: 'rel_25', releaseSeq: 25, summary: null,
-          domainHashes: { product: 'p', campaign: 'c', presale: 's2', aftersale: 'a' },
-          unreadDomains: ['presale'],
-        }));
-      });
+      sendProductReleaseUpdate(f.contentUpdated);
       await act(async () => { await vi.advanceTimersByTimeAsync(1_200); });
-      expect(markRead).not.toHaveBeenCalled();
+      expectNoCalls(markRead);
       hidden = false;
       act(() => { document.dispatchEvent(new Event('visibilitychange')); });
       await act(async () => { await vi.advanceTimersByTimeAsync(1_200); });
@@ -680,38 +762,31 @@ describe('QueryApp', () => {
 
   it('still clears results and shows is-invalid on an expired announcement, never on content-updated', async () => {
     const f = connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    act(() => {
-      f.contentUpdated.forEach(listener => listener({
-        sessionEpoch: 10, releaseId: 'rel_25', releaseSeq: 25, summary: null,
-        domainHashes: { product: 'p', campaign: 'c', presale: 's2', aftersale: 'a' },
-        unreadDomains: ['presale'],
-      }));
-    });
+    await renderSignedInQuery();
+    sendProductReleaseUpdate(f.contentUpdated);
     // content-updated 是软信号：不抽空、以 muted 展示。
-    expect(screen.getByTestId('announce-content-updated-banner')).toHaveClass('is-muted');
-    expect(screen.queryByTestId('announce-banner')).not.toBeInTheDocument();
-    await act(async () => { f.invalidate.forEach(listener => listener({ sessionEpoch: 10, reason: 'expired' })); });
-    expect(screen.getByTestId('announce-banner')).toHaveTextContent('当前版本已失效，请重新核验');
-    expect(screen.getByTestId('announce-banner')).toHaveClass('is-invalid');
-    expect(screen.queryByTestId('announce-content-updated-banner')).not.toBeInTheDocument();
+    expect(getByTestId(updateBanner)).toHaveClass('is-muted');
+    expectAbsent('announce-banner');
+    await f.invalidateSession('expired');
+    expectContent('announce-banner', staleNotice);
+    expect(getByTestId('announce-banner')).toHaveClass('is-invalid');
+    expectAbsent(updateBanner);
   });
 
   it('reports a product network failure without using a matching S0 fixture', async () => {
     const f = connectProduct(); await prepareProductQuery();
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '澄芽氨基酸洁面怎么用' } });
-    f.search.mockRejectedValueOnce(new Error('synthetic network failure')); fireEvent.click(screen.getByTestId('search-button'));
-    await screen.findByText('查询服务暂不可用，请重试'); expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
+    changeQuestion(cleanserQuery);
+    f.search.mockRejectedValueOnce(new Error('synthetic network failure')); click(searchButton());
+    await findByText('查询服务暂不可用，请重试'); expectAbsent(firstCopyId);
   });
   it('clears old order values on new queries and locks placeholders during copying', async () => {
-    const f = connectProduct(); await prepareProductQuery(); fireEvent.click(screen.getByTestId('search-button')); await screen.findByLabelText('订单号');
-    fireEvent.change(screen.getByLabelText('订单号'), { target: { value: 'SYNTHETIC-A' } });
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '第二个订单' } }); fireEvent.click(screen.getByTestId('search-button'));
-    expect(await screen.findByLabelText('订单号')).toHaveValue('');
-    fireEvent.change(screen.getByLabelText('订单号'), { target: { value: 'SYNTHETIC-B' } });
+    const f = connectProduct(); await prepareProductQuery(); click(searchButton()); await screen.findByLabelText('订单号');
+    change(screen.getByLabelText('订单号'), { target: { value: 'SYNTHETIC-A' } });
+    changeQuestion('第二个订单'); click(searchButton());
+    expectValue(await screen.findByLabelText('订单号'), '');
+    change(screen.getByLabelText('订单号'), { target: { value: 'SYNTHETIC-B' } });
     const pending = deferred<Awaited<ReturnType<typeof f.copyAdopt>>>(); const response = f.copyAdopt.getMockImplementation()!;
-    f.copyAdopt.mockImplementationOnce(() => pending.promise); fireEvent.click(screen.getByTestId('copy-button-1'));
+    f.copyAdopt.mockImplementationOnce(() => pending.promise); click(firstCopyButton());
     expect(screen.getByLabelText('订单号')).toBeDisabled();
     expect(f.copyAdopt).toHaveBeenCalledWith(expect.objectContaining({ placeholderValues: { order_id: 'SYNTHETIC-B' } }));
     await act(async () => pending.resolve(await response(f.copyAdopt.mock.calls[0][0])));
@@ -722,122 +797,104 @@ describe('QueryApp', () => {
     // all, and it must say why instead of showing the ordinary no-hit sentence.
     // prepareProductQuery waits for a search call, so this drives the two steps itself.
     const f = connectProduct({ searchAllowed: false });
-    render(<QueryApp />); await screen.findByRole('button', { name: /· 退出$/ });
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
-    expect(await screen.findByText('没有权限，请找人开通。')).toBeInTheDocument();
+    await renderSignedInQuery();
+    submitProductShippingQuestion();
+    expectPresent(await findByText('没有权限，请找人开通。'));
     // The IPC search never ran, so nothing could leak from an unfiltered read.
-    expect(f.search).not.toHaveBeenCalled();
-    expect(screen.queryByTestId('no-hit')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
+    expectNoCalls(f.search);
+    expectAbsent('no-hit');
+    expectAbsent(firstCopyId);
   });
 
   it('offers synthetic help on no-hit without claiming a transfer', async () => {
     const f = connectProduct({ noHit: true });
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('no-hit')).toHaveTextContent('没找到可用话术');
-    expect(screen.getByTestId('help-status')).toHaveTextContent('待核实');
-    expect(screen.queryByTestId('report-inaccuracy-button-1')).not.toBeInTheDocument();
-    expect(screen.queryByText('已转交成功')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('copy-contact-button'));
-    await waitFor(() => expect(screen.getByTestId('help-status')).toHaveTextContent('已复制联系方式'));
+    click(searchButton());
+    expectText(await findByTestId('no-hit'), '没找到可用话术');
+    expectContent('help-status', '待核实');
+    expectAbsent('report-inaccuracy-button-1');
+    expectTextAbsent('已转交成功');
+    click(getByTestId('copy-contact-button'));
+    await waitFor(() => expectContent('help-status', '已复制联系方式'));
     expect(f.escalate).toHaveBeenCalledWith(expect.objectContaining({
-      action: 'copy_contact', queryId: '11111111-1111-4111-8111-111111111111',
+      action: 'copy_contact', queryId: sampleId,
     }));
-    fireEvent.click(screen.getByTestId('open-help-button'));
-    await waitFor(() => expect(screen.getByTestId('help-status')).toHaveTextContent('已打开入口'));
+    click(getByTestId('open-help-button'));
+    await waitFor(() => expectContent('help-status', '已打开入口'));
     expect(f.escalate).toHaveBeenCalledWith(expect.objectContaining({ action: 'open_feishu' }));
-    expect(f.recordTerminal).not.toHaveBeenCalled();
-    expect(screen.queryByText('已转交成功')).not.toBeInTheDocument();
+    expectNoCalls(f.recordTerminal);
+    expectTextAbsent('已转交成功');
   });
 
   it('records no_hit_exit when leaving empty results and surfaces an open failure', async () => {
     const f = connectProduct({ noHit: true });
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('no-hit-help');
+    click(searchButton());
+    await findByTestId('no-hit-help');
     f.escalate.mockResolvedValueOnce({
       ok: true as const, sessionEpoch: 10, generation: 1, escalateId: 'esc_synthetic',
       action: 'open_feishu' as const, opened: false, eventStatus: 'recorded' as const,
     });
-    fireEvent.click(screen.getByTestId('open-help-button'));
-    await screen.findByText('入口未打开');
-    expect(screen.getByTestId('help-status')).toHaveTextContent('待核实');
-    fireEvent.click(screen.getByTestId('no-hit-exit-button'));
+    click(getByTestId('open-help-button'));
+    await findByText('入口未打开');
+    expectContent('help-status', '待核实');
+    click(getByTestId('no-hit-exit-button'));
     expect(f.recordTerminal).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'no_hit_exit' }));
     expect(dismiss).toHaveBeenCalled();
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'left', dockEdge: 'none', animate: false, handoffCenterX: 44, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-      }
-    });
-    expect(f.recordTerminal).toHaveBeenCalledTimes(1);
+    dispatchOverlay(collapseCommand);
+    expectCalls(f.recordTerminal, 1);
   });
 
   it('blocks fixture search in product mode and exposes login/logout without credentials', async () => {
-    const signedOut = { ok: true as const, enabled: true, signedIn: false, sessionEpoch: 1, userId: null, role: null, authMode: null, expiresAt: null, displayName: null, job: null };
-    const signedIn = { ...signedOut, signedIn: true, userId: 'usr_synthetic_agent', role: 'agent' as const, authMode: 'mock' as const, expiresAt: new Date(Date.now() + 900_000).toISOString(), displayName: 'synthetic_agent' };
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedOut),
+    const signedOut = { ...unsignedProductSession(), job: null };
+    const signedIn = { ...signedInProductAgent(1), job: null };
+    mockProductSession(signedOut, {
       login: vi.fn()
         .mockResolvedValueOnce({ ...signedIn, sessionEpoch: 3 })
         .mockResolvedValueOnce({ ...signedIn, sessionEpoch: 5 }),
       logout: vi.fn().mockResolvedValue({ ...signedOut, sessionEpoch: 4 }),
-      onSessionChanged: () => () => {},
-    };
-    render(<QueryApp />);
-    expect(screen.getByTestId('question-input')).toHaveAttribute('placeholder', '登录后查询话术');
-    expect(screen.queryByTestId('session-notice-unsigned')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('validation-error')).not.toBeInTheDocument();
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '澄芽氨基酸洁面怎么用' } });
-    fireEvent.click(screen.getByTestId('search-button'));
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    await screen.findByRole('button', { name: /· 退出$/ });
-    expect(screen.getByTestId('question-input')).toHaveAttribute('placeholder', '输入或粘贴客户问题，回车查询');
-    expect(screen.queryByTestId('session-notice-success')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('validation-error')).not.toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).not.toHaveAttribute('aria-invalid');
+    });
+    renderQuery();
+    expect(questionInput()).toHaveAttribute('placeholder', '登录后查询话术');
+    expectAbsent('session-notice-unsigned');
+    expectAbsent('validation-error');
+    changeQuestion(cleanserQuery);
+    click(searchButton());
+    expectAbsent(firstCopyId);
+    click(loginButton());
+    await findLogout();
+    expect(questionInput()).toHaveAttribute('placeholder', '输入或粘贴客户问题，回车查询');
+    expectAbsent(sessionReady);
+    expectAbsent('validation-error');
+    expect(questionInput()).not.toHaveAttribute('aria-invalid');
     expect(document.body.textContent).not.toContain('access_token');
-    fireEvent.click(screen.getByRole('button', { name: /· 退出$/ }));
-    expect(await screen.findByRole('button', { name: '登录' })).toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toHaveAttribute('placeholder', '登录后查询话术');
-    expect(screen.queryByTestId('session-notice-success')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    expect(await screen.findByRole('button', { name: /· 退出$/ })).toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toHaveAttribute('placeholder', '输入或粘贴客户问题，回车查询');
-    expect(screen.queryByTestId('validation-error')).not.toBeInTheDocument();
+    click(buttonNamed(/· 退出$/));
+    expectPresent(await findByRole('button', { name: '登录' }));
+    expect(questionInput()).toHaveAttribute('placeholder', '登录后查询话术');
+    expectAbsent(sessionReady);
+    click(loginButton());
+    expectPresent(await findLogout());
+    expect(questionInput()).toHaveAttribute('placeholder', '输入或粘贴客户问题，回车查询');
+    expectAbsent('validation-error');
   });
 
   it('shows the release banner after login instead of a failed query', async () => {
-    const signedOut = { ok: true as const, enabled: true, signedIn: false, sessionEpoch: 1, userId: null, role: null, authMode: null, expiresAt: null, displayName: null, job: null };
-    const signedIn = {
-      ...signedOut,
-      signedIn: true,
-      sessionEpoch: 3,
-      userId: 'usr_synthetic_agent',
-      role: 'agent' as const,
-      authMode: 'mock' as const,
-      expiresAt: new Date(Date.now() + 900_000).toISOString(),
-      displayName: 'synthetic_agent',
-    };
-    let sessionListener: (value: import('../../src/shared/product-session').ProductSessionResult) => void = () => {};
-    const invalidate: Array<(value: { sessionEpoch: number; reason: 'signed_out' | 'expired' | 'unavailable' | 'replaced' | 'source_gate' }) => void> = [];
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedOut),
+    const signedOut = { ...unsignedProductSession(), job: null };
+    const signedIn = { ...signedInProductAgent(3), job: null };
+    let sessionListener: (value: ProductSessionResult) => void = () => {};
+    const invalidate: Array<(value: ProductAnnounceInvalidation) => void> = [];
+    mockProductSession(signedOut, {
       login: vi.fn().mockImplementation(async () => {
         sessionListener({ ...signedOut, sessionEpoch: 2 });
         invalidate.forEach((listener) => listener({ sessionEpoch: 2, reason: 'signed_out' }));
         sessionListener(signedIn);
         return signedIn;
       }),
-      logout: vi.fn(),
       onSessionChanged: (handler) => {
         sessionListener = handler;
         return () => {};
       },
-    };
+    });
     window.customerAgent!.productAnnounce = {
       refresh: vi.fn(async (r) => ({
         ok: true as const,
@@ -856,24 +913,23 @@ describe('QueryApp', () => {
       unread: vi.fn(async () => ({ ok: true as const, signedIn: true as const, unread: false, domains: [] as const })),
       markRead: vi.fn(async () => {}),
     };
-    render(<QueryApp />);
-    fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    await screen.findByRole('button', { name: /· 退出$/ });
-    expect(screen.queryByTestId('announce-banner')).not.toBeInTheDocument();
-    expect(screen.queryByText('ACK 不是已读')).not.toBeInTheDocument();
-    expect(screen.queryByText('查询未完成')).not.toBeInTheDocument();
-    expect(screen.queryByText('当前版本已失效，请重新核验')).not.toBeInTheDocument();
+    renderQuery();
+    click(loginButton());
+    await findLogout();
+    expectAbsent('announce-banner');
+    expectTextAbsent('ACK 不是已读');
+    expectTextAbsent('查询未完成');
+    expectTextAbsent(staleNotice);
   });
 
   it('restores a signed-in session without a residual invalid banner', async () => {
     connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    expect(screen.queryByTestId('validation-error')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('session-notice-success')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('session-notice-unsigned')).not.toBeInTheDocument();
-    expect(screen.queryByText('合成登录成功，可以直接查询')).not.toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).not.toHaveAttribute('aria-invalid');
+    await renderSignedInQuery();
+    expectAbsent('validation-error');
+    expectAbsent(sessionReady);
+    expectAbsent('session-notice-unsigned');
+    expectTextAbsent('合成登录成功，可以直接查询');
+    expect(questionInput()).not.toHaveAttribute('aria-invalid');
   });
 
   it('does not show the collection notice dialog and does not require a decision before search', async () => {
@@ -891,113 +947,96 @@ describe('QueryApp', () => {
       decided_at: null,
     });
     window.customerAgent!.product!.decideNotice = vi.fn();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    expect(screen.queryByTestId('notice-backdrop')).not.toBeInTheDocument();
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
+    await renderSignedInQuery();
+    expectAbsent('notice-backdrop');
+    submitProductShippingQuestion();
     await waitFor(() => expect(f.search).toHaveBeenCalled());
-    expect(window.customerAgent!.product!.decideNotice).not.toHaveBeenCalled();
+    expectNoCalls(window.customerAgent!.product!.decideNotice);
   });
 
   it('lets search run while the collection notice is still loading', async () => {
     const f = connectProduct();
     const pending = deferred<import('../../src/shared/product-notice').ProductNoticeResult>();
     window.customerAgent!.product!.currentNotice = vi.fn().mockReturnValue(pending.promise);
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    expect(screen.queryByTestId('notice-backdrop')).not.toBeInTheDocument();
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
+    await renderSignedInQuery();
+    expectAbsent('notice-backdrop');
+    submitProductShippingQuestion();
     await waitFor(() => expect(f.search).toHaveBeenCalled());
   });
 
   it('distinguishes expiry and login failure from unsigned guidance', async () => {
-    const signedOut = { ok: true as const, enabled: true, signedIn: false, sessionEpoch: 1, userId: null, role: null, authMode: null, expiresAt: null, displayName: null, job: null };
-    const signedIn = { ...signedOut, signedIn: true, sessionEpoch: 8, userId: 'usr_synthetic_agent', role: 'agent' as const, authMode: 'mock' as const, expiresAt: new Date(Date.now() + 900_000).toISOString(), displayName: 'synthetic_agent' };
-    let listener: (value: import('../../src/shared/product-session').ProductSessionResult) => void = () => {};
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedIn),
+    const signedOut = { ...unsignedProductSession(), job: null };
+    const signedIn = { ...signedInProductAgent(8), job: null };
+    let listener: (value: ProductSessionResult) => void = () => {};
+    mockProductSession(signedIn, {
       login: vi.fn().mockResolvedValue({
         ok: false as const,
         sessionEpoch: 10,
         code: 'UNAVAILABLE' as const,
-        message: '服务暂不可用，请重试',
+        message: serviceError,
       }),
-      logout: vi.fn(),
       onSessionChanged: handler => { listener = handler; return () => {}; },
-    };
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
+    });
+    await renderSignedInQuery();
     act(() => listener({ ...signedOut, sessionEpoch: 9 }));
-    expect(await screen.findByTestId('session-notice-expired')).toHaveTextContent('登录已失效，请重新登录');
-    expect(screen.queryByTestId('validation-error')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '登录' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    expect(await screen.findByTestId('session-notice-failed')).toHaveTextContent('服务暂不可用，请重试');
-    expect(screen.queryByTestId('session-notice-success')).not.toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).not.toHaveAttribute('aria-invalid');
+    expectText(await findByTestId('session-notice-expired'), '登录已失效，请重新登录');
+    expectAbsent('validation-error');
+    expectPresent(loginButton());
+    click(loginButton());
+    expectText(await findByTestId('session-notice-failed'), serviceError);
+    expectAbsent(sessionReady);
+    expect(questionInput()).not.toHaveAttribute('aria-invalid');
   });
 
   it('treats a restored unauthorized session as expired rather than login success', async () => {
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue({
-        ok: false as const,
-        sessionEpoch: 1,
-        code: 'UNAUTHORIZED' as const,
-        message: '请先登录，或重新登录后继续',
-      }),
-      login: vi.fn(),
-      logout: vi.fn(),
-      onSessionChanged: () => () => {},
-    };
-    render(<QueryApp />);
-    expect(await screen.findByTestId('session-notice-expired')).toHaveTextContent('登录已失效，请重新登录');
-    expect(screen.queryByTestId('session-notice-success')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('validation-error')).not.toBeInTheDocument();
+    mockProductSession({
+      ok: false,
+      sessionEpoch: 1,
+      code: 'UNAUTHORIZED',
+      message: '请先登录，或重新登录后继续',
+    });
+    renderQuery();
+    expectText(await findByTestId('session-notice-expired'), '登录已失效，请重新登录');
+    expectAbsent(sessionReady);
+    expectAbsent('validation-error');
   });
 
   it('ignores delayed old session events without clearing current UI', async () => {
-    const pending = deferred<import('../../src/shared/product-session').ProductSessionResult>();
-    const signedOut = { ok: true as const, enabled: true, signedIn: false, sessionEpoch: 1, userId: null, role: null, authMode: null, expiresAt: null, displayName: null, job: null };
-    const signedIn = { ...signedOut, signedIn: true, sessionEpoch: 3, userId: 'usr_synthetic_agent', role: 'agent' as const, authMode: 'mock' as const, expiresAt: new Date(Date.now() + 900_000).toISOString(), displayName: 'synthetic_agent' };
-    let listener: (value: import('../../src/shared/product-session').ProductSessionResult) => void = () => {};
+    const pending = deferred<ProductSessionResult>();
+    const signedOut = { ...unsignedProductSession(), job: null };
+    const signedIn = { ...signedInProductAgent(3), job: null };
+    let listener: (value: ProductSessionResult) => void = () => {};
     window.customerAgent!.product = { sessionStatus: () => pending.promise, login: vi.fn().mockResolvedValue(signedIn), logout: vi.fn().mockResolvedValue(signedOut), onSessionChanged: handler => { listener = handler; return () => {}; } };
-    render(<QueryApp />);
-    fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    await screen.findByRole('button', { name: /· 退出$/ });
+    renderQuery();
+    click(loginButton());
+    await findLogout();
     await act(async () => { pending.resolve(signedOut); });
     act(() => listener(signedOut));
-    expect(screen.getByRole('button', { name: /· 退出$/ })).toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).not.toHaveAttribute('placeholder', '登录后查询话术');
+    expectPresent(buttonNamed(/· 退出$/));
+    expect(questionInput()).not.toHaveAttribute('placeholder', '登录后查询话术');
   });
 
   it('keeps login clickable and retries when the authorization page was missed', async () => {
-    const signedOut = { ok: true as const, enabled: true, signedIn: false, sessionEpoch: 1, userId: null, role: null, authMode: null, expiresAt: null, displayName: null, job: null };
+    const signedOut = { ...unsignedProductSession(), job: null };
     const signedIn = { ...signedOut, signedIn: true, sessionEpoch: 4, userId: 'usr_synthetic_owner', role: 'owner' as const, authMode: 'mock' as const, expiresAt: new Date(Date.now() + 900_000).toISOString(), displayName: '管理员' };
-    const first = deferred<import('../../src/shared/product-session').ProductSessionResult>();
-    const second = deferred<import('../../src/shared/product-session').ProductSessionResult>();
+    const first = deferred<ProductSessionResult>();
+    const second = deferred<ProductSessionResult>();
     const login = vi.fn()
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(second.promise);
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedOut),
-      login,
-      logout: vi.fn(),
-      onSessionChanged: () => () => {},
-    };
-    render(<QueryApp />);
-    fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    expect(await screen.findByTestId('session-notice-waiting')).toHaveTextContent('请在登录页完成授权。如果没有点到授权，可以再次点击登录。');
-    const again = screen.getByRole('button', { name: '登录' });
+    mockProductSession(signedOut, { login });
+    renderQuery();
+    click(loginButton());
+    expectText(await findByTestId('session-notice-waiting'), '请在登录页完成授权。如果没有点到授权，可以再次点击登录。');
+    const again = loginButton();
     expect(again).toBeEnabled();
-    fireEvent.click(again);
-    await waitFor(() => expect(login).toHaveBeenCalledTimes(2));
+    click(again);
+    await waitFor(() => expectCalls(login, 2));
     await act(async () => { second.resolve(signedIn); });
-    expect(await screen.findByRole('button', { name: /· 退出$/ })).toBeInTheDocument();
+    expectPresent(await findLogout());
     await act(async () => { first.resolve({ ...signedOut, sessionEpoch: 2 }); });
-    expect(screen.getByRole('button', { name: /· 退出$/ })).toBeInTheDocument();
-    expect(screen.queryByTestId('session-notice-waiting')).not.toBeInTheDocument();
+    expectPresent(buttonNamed(/· 退出$/));
+    expectAbsent('session-notice-waiting');
   });
 
   afterEach(() => {
@@ -1007,109 +1046,87 @@ describe('QueryApp', () => {
   });
 
   it('focuses and selects existing query text when the overlay expands', async () => {
-    render(<QueryApp />);
-    const input = screen.getByTestId('question-input') as HTMLInputElement;
-    fireEvent.change(input, { target: { value: '澄芽洁面' } });
+    renderQuery();
+    const input = questionInput() as HTMLInputElement;
+    change(input, { target: { value: '澄芽洁面' } });
     for (const listener of commandListeners) {
       listener({ type: 'activate-search', anchor: 'left', animate: true });
     }
     await waitFor(() => {
-      expect(input).toHaveFocus();
+      expectFocus(input);
     });
     expect(input.selectionStart).toBe(0);
     expect(input.selectionEnd).toBe('澄芽洁面'.length);
   });
 
   it('reconciles passive focus when the normal opening animation finishes', () => {
-    render(<QueryApp />);
-    const input = screen.getByTestId('question-input') as HTMLInputElement;
-    const fox = screen.getByTestId('capsule-fox') as HTMLButtonElement;
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', anchor: 'left', animate: true });
-      }
-    });
+    renderQuery();
+    const input = questionInput() as HTMLInputElement;
+    const fox = getByTestId('capsule-fox') as HTMLButtonElement;
+    dispatchOverlay(() => ({ type: 'activate-search', anchor: 'left', animate: true }));
     fox.focus();
-    expect(fox).toHaveFocus();
+    expectFocus(fox);
     dispatchAnimationEnd(document.querySelector('.glass-shell') as Element, 'query-shell-unfold');
-    expect(input).toHaveFocus();
+    expectFocus(input);
   });
 
   it('does not steal focus after the user interacts during opening', () => {
-    render(<QueryApp />);
-    const fox = screen.getByTestId('capsule-fox') as HTMLButtonElement;
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', anchor: 'left', animate: true });
-      }
-    });
+    renderQuery();
+    const fox = getByTestId('capsule-fox') as HTMLButtonElement;
+    dispatchOverlay(() => ({ type: 'activate-search', anchor: 'left', animate: true }));
     fireEvent.pointerDown(fox, { pointerId: 1, button: 0 });
     fox.focus();
     dispatchAnimationEnd(document.querySelector('.glass-shell') as Element, 'query-shell-unfold');
-    expect(fox).toHaveFocus();
+    expectFocus(fox);
   });
 
   it('reconciles passive focus through the opening watchdog fallback', () => {
     vi.useFakeTimers();
-    render(<QueryApp />);
-    const input = screen.getByTestId('question-input') as HTMLInputElement;
-    const fox = screen.getByTestId('capsule-fox') as HTMLButtonElement;
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', anchor: 'left', animate: true });
-      }
-    });
+    renderQuery();
+    const input = questionInput() as HTMLInputElement;
+    const fox = getByTestId('capsule-fox') as HTMLButtonElement;
+    dispatchOverlay(() => ({ type: 'activate-search', anchor: 'left', animate: true }));
     fox.focus();
-    expect(fox).toHaveFocus();
+    expectFocus(fox);
 
     act(() => {
       vi.advanceTimersByTime(400);
     });
 
-    expect(input).toHaveFocus();
+    expectFocus(input);
   });
 
   it('restores native-window focus without selecting and overwriting an entered question', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    const input = screen.getByTestId('question-input') as HTMLInputElement;
+    const user = renderWithUser();
+    const input = questionInput() as HTMLInputElement;
     for (const listener of commandListeners) {
       listener({ type: 'activate-search', anchor: 'left', animate: false });
     }
     await waitFor(() => expect(input).toHaveFocus());
-    fireEvent.change(input, { target: { value: '已有问题' } });
+    change(input, { target: { value: '已有问题' } });
     input.setSelectionRange('已有问题'.length, '已有问题'.length);
 
     fireEvent(window, new Event('focus'));
     await user.keyboard('继续');
 
-    expect(input).toHaveValue('已有问题继续');
+    expectValue(input, '已有问题继续');
   });
 
   it('synchronizes a display-driven anchor change without restarting the query session', async () => {
-    render(<QueryApp />);
-    const shell = screen.getByTestId('query-shell');
-    const input = screen.getByTestId('question-input') as HTMLInputElement;
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', anchor: 'left', animate: false });
-      }
-    });
-    fireEvent.change(input, { target: { value: '保留中的问题' } });
+    renderQuery();
+    const shell = queryShell();
+    const input = questionInput() as HTMLInputElement;
+    dispatchOverlay(() => ({ type: 'activate-search', anchor: 'left', animate: false }));
+    change(input, { target: { value: '保留中的问题' } });
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'sync-query-anchor', anchor: 'right' });
-      }
-    });
+    dispatchOverlay(() => ({ type: 'sync-query-anchor', anchor: 'right' }));
 
-    expect(shell).toHaveAttribute('data-anchor', 'right');
-    expect(input).toHaveValue('保留中的问题');
+    expectShellData('anchor', 'right', shell);
+    expectValue(input, '保留中的问题');
   });
 
   it('arms the hidden shared-element frame before opening and accepts typing after a close/reopen', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
+    const user = renderWithUser();
     const base = createInitialOverlayState({
       sessionEpoch: 1,
       generation: 2,
@@ -1123,13 +1140,9 @@ describe('QueryApp', () => {
       focusIntent: 'query',
       handoff: { ...base.handoff, id: 10, sequence: 10, mode: 'none' },
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: beforeOpening });
-      }
-    });
-    const shell = screen.getByTestId('query-shell');
-    const input = screen.getByTestId('question-input');
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: beforeOpening }));
+    const shell = queryShell();
+    const input = questionInput();
     const clickedTransform = { a: 1.04, b: 0.08, c: -0.08, d: 1.04, e: 3, f: -4 };
 
     act(() => {
@@ -1152,13 +1165,9 @@ describe('QueryApp', () => {
       contentPhase: 'SEARCH_INPUT',
       handoff: { ...base.handoff, id: 11, sequence: 11, mode: 'preparing-open' },
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: opening11 });
-      }
-    });
-    expect(shell).toHaveAttribute('data-parked', 'true');
-    expect(shell).toHaveAttribute('data-opening', 'false');
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: opening11 }));
+    expectShellData('parked', 'true', shell);
+    expectShellData('opening', 'false', shell);
     expect(shell.style.getPropertyValue('--query-handoff-fox-a')).toBe('1.04');
     expect(shell.style.getPropertyValue('--query-handoff-fox-b')).toBe('0.08');
     expect(shell.style.getPropertyValue('--query-handoff-fox-e')).toBe('3');
@@ -1167,13 +1176,9 @@ describe('QueryApp', () => {
       expect(reportHandoffMilestone).toHaveBeenCalledWith(11, 'open-armed', expect.any(Object)),
     );
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', handoffId: 11, anchor: 'right', animate: true });
-      }
-    });
-    expect(shell).toHaveAttribute('data-parked', 'false');
-    expect(shell).toHaveAttribute('data-opening', 'true');
+    dispatchOverlay(() => ({ type: 'activate-search', handoffId: 11, anchor: 'right', animate: true }));
+    expectShellData('parked', 'false', shell);
+    expectShellData('opening', 'true', shell);
     await waitFor(() => expect(input).toHaveFocus());
     dispatchAnimationEnd(document.querySelector('.glass-shell') as Element, 'query-shell-unfold');
     expect(reportHandoffMilestone).toHaveBeenCalledWith(11, 'open-finished', expect.any(Object));
@@ -1200,14 +1205,10 @@ describe('QueryApp', () => {
       contentPhase: 'SEARCH_INPUT',
       handoff: { ...base.handoff, id: 12, sequence: 12, mode: 'closing' },
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: closing12 });
-      }
-    });
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: closing12 }));
     expect(input).not.toHaveFocus();
     dispatchAnimationEnd(document.querySelector('.glass-shell') as Element, 'query-shell-fold');
-    expect(shell).toHaveAttribute('data-parked', 'true');
+    expectShellData('parked', 'true', shell);
     await waitFor(() =>
       expect(reportHandoffMilestone).toHaveBeenCalledWith(12, 'close-finished', expect.any(Object)),
     );
@@ -1232,27 +1233,19 @@ describe('QueryApp', () => {
       contentPhase: 'SEARCH_INPUT',
       handoff: { ...base.handoff, id: 13, sequence: 13, mode: 'preparing-open' },
     });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot: opening13 });
-      }
-    });
+    dispatchOverlay(() => ({ type: 'overlay-snapshot', snapshot: opening13 }));
     await waitFor(() =>
       expect(reportHandoffMilestone).toHaveBeenCalledWith(13, 'open-armed', expect.any(Object)),
     );
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', handoffId: 13, anchor: 'right', animate: false });
-      }
-    });
+    dispatchOverlay(() => ({ type: 'activate-search', handoffId: 13, anchor: 'right', animate: false }));
     await waitFor(() => expect(input).toHaveFocus());
     await user.keyboard('重开立即输入');
-    expect(input).toHaveValue('重开立即输入');
+    expectValue(input, '重开立即输入');
   });
 
   it('reports a queued handoff frame with the identity that matches the handoff', async () => {
-    render(<QueryApp />);
-    await waitFor(() => expect(getWindowContext).toHaveBeenCalledOnce());
+    renderQuery();
+    await waitFor(() => expectOneCall(getWindowContext));
 
     const base = createInitialOverlayState({
       sessionEpoch: 1,
@@ -1319,14 +1312,13 @@ describe('QueryApp', () => {
   });
 
   it('collapses when the capsule fox is clicked, but keeps drag as movement only', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    const fox = screen.getByTestId('capsule-fox');
+    const user = renderWithUser();
+    const fox = getByTestId('capsule-fox');
 
     expect(fox).toHaveAccessibleName('点击收起查询，拖拽移动查询窗');
-    expect(screen.getByTestId('query-fox-focus-ring')).toBeInTheDocument();
+    expectPresent(getByTestId('query-fox-focus-ring'));
     await user.click(fox);
-    expect(dismiss).toHaveBeenCalledTimes(1);
+    expectCalls(dismiss, 1);
     expect(dismiss).toHaveBeenCalledWith(true);
 
     dismiss.mockClear();
@@ -1351,46 +1343,37 @@ describe('QueryApp', () => {
       screenY: 36,
     });
     expect(moveFoxBy).toHaveBeenCalled();
-    expect(dismiss).not.toHaveBeenCalled();
+    expectNoCalls(dismiss);
   });
 
   it('replays entry motion and exposes an explicit mirrored closing state', async () => {
-    render(<QueryApp />);
-    const shell = screen.getByTestId('query-shell');
+    renderQuery();
+    const shell = queryShell();
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', anchor: 'right', animate: true });
-      }
-    });
-    await waitFor(() => expect(shell).toHaveAttribute('data-opening', 'true'));
-    expect(shell).toHaveAttribute('data-anchor', 'right');
-    expect(shell).toHaveAttribute('data-open-duration-ms', '260');
+    dispatchOverlay(() => ({ type: 'activate-search', anchor: 'right', animate: true }));
+    await waitFor(() => expectShellData('opening', 'true', shell));
+    expectShellData('anchor', 'right', shell);
+    expectShellData('open-duration-ms', '260', shell);
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'right', dockEdge: 'right', animate: true, handoffCenterX: 600, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-      }
-    });
-    expect(shell).toHaveAttribute('data-opening', 'false');
-    expect(shell).toHaveAttribute('data-closing', 'true');
-    expect(shell).toHaveAttribute('data-close-duration-ms', '200');
+    dispatchOverlay(() => ({ type: 'collapse', anchor: 'right', dockEdge: 'right', animate: true, handoffCenterX: 600, handoffCenterY: 44, viewport: { width: 600, height: 88 } }));
+    expectShellData('opening', 'false', shell);
+    expectShellData('closing', 'true', shell);
+    expectShellData('close-duration-ms', '200', shell);
   });
 
   it('shows an explicit empty-query hint and does not invent results', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('validation-error')).toHaveTextContent(EMPTY_QUERY_MESSAGE);
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
+    const user = renderWithUser();
+    await user.click(searchButton());
+    expectText(await findByTestId('validation-error'), EMPTY_QUERY_MESSAGE);
+    expectAbsent('result-list');
     expect(reportUiPhase).toHaveBeenCalledWith('SEARCH_INPUT', 0, expect.any(Object));
   });
 
   it('defaults smart retrieval ON and can turn it off without hiding the input', async () => {
     const user = userEvent.setup();
     connectProduct();
-    render(<QueryApp />);
-    const toggle = await screen.findByTestId('deep-thinking-toggle');
+    renderQuery();
+    const toggle = await findByTestId('deep-thinking-toggle');
     reportUiPhase.mockClear();
 
     expect(toggle).toHaveAttribute('aria-checked', 'true');
@@ -1399,26 +1382,26 @@ describe('QueryApp', () => {
     expect(toggle).not.toHaveTextContent('ON');
     expect(toggle).not.toHaveTextContent('OFF');
     expect(toggle.querySelector('.smart-toggle-thumb')).not.toBeNull();
-    expect(screen.getByText('智能检索')).toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toBeInTheDocument();
+    expectPresent(getByText('智能检索'));
+    expectPresent(questionInput());
 
     await user.click(toggle);
     expect(toggle).toHaveAttribute('aria-checked', 'false');
     expect(toggle).not.toHaveTextContent('OFF');
-    expect(screen.getByTestId('question-input')).toBeInTheDocument();
+    expectPresent(questionInput());
     expect(window.customerAgent?.productSearch?.setRetrievalPreference).toHaveBeenCalledWith({ smartEnabled: false });
-    expect(reportUiPhase).not.toHaveBeenCalled();
-    expect(copyText).not.toHaveBeenCalled();
-    expect(openDashboard).not.toHaveBeenCalled();
+    expectNoCalls(reportUiPhase);
+    expectNoCalls(copyText);
+    expectNoCalls(openDashboard);
   });
 
   it('does not show DEMO · 合成数据 on live script cards', async () => {
     const f = connectProduct();
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('copy-button-1');
-    expect(screen.queryByText('DEMO · 合成数据')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('env-badges')).not.toBeInTheDocument();
+    click(searchButton());
+    await findFirstCopy();
+    expectTextAbsent('DEMO · 合成数据');
+    expectAbsent('env-badges');
     expect(f.search).toHaveBeenCalled();
   });
 
@@ -1428,11 +1411,11 @@ describe('QueryApp', () => {
     window.customerAgent!.productSearch!.setRetrievalPreference = vi.fn(async () => {
       throw new Error('preference write failed');
     });
-    render(<QueryApp />);
-    const toggle = await screen.findByTestId('deep-thinking-toggle');
+    renderQuery();
+    const toggle = await findByTestId('deep-thinking-toggle');
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'));
     expect(toggle).not.toHaveTextContent('OFF');
-    fireEvent.click(toggle);
+    click(toggle);
     expect(toggle).toHaveAttribute('aria-checked', 'true');
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'));
   });
@@ -1441,17 +1424,15 @@ describe('QueryApp', () => {
     const f = connectProduct();
     const pending = deferred<Awaited<ReturnType<typeof f.search>>>();
     f.search.mockImplementationOnce(() => pending.promise);
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
+    await renderSignedInQuery();
+    submitProductShippingQuestion();
     await waitFor(() => expect(f.search).toHaveBeenCalled());
     const cancelSearch = window.customerAgent!.productSearch!.cancelSearch as ReturnType<typeof vi.fn>;
     cancelSearch.mockClear();
-    fireEvent.click(screen.getByTestId('deep-thinking-toggle'));
+    click(getByTestId('deep-thinking-toggle'));
     expect(cancelSearch).toHaveBeenCalled();
     pending.resolve({
-      ok: true, sessionEpoch: 10, generation: 1, queryId: '11111111-1111-4111-8111-111111111111',
+      ok: true, sessionEpoch: 10, generation: 1, queryId: sampleId,
       hitStatus: 'hit', releaseId: 'rel-synthetic', telemetryStatus: 'recorded', candidates: [],
     });
   });
@@ -1460,24 +1441,21 @@ describe('QueryApp', () => {
     const f = connectProduct();
     const pending = deferred<{ smartEnabled: boolean }>();
     window.customerAgent!.productSearch!.setRetrievalPreference = vi.fn(() => pending.promise);
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
-    fireEvent.click(screen.getByTestId('deep-thinking-toggle'));
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
-    expect(f.search).not.toHaveBeenCalled();
+    await renderSignedInQuery();
+    click(getByTestId('deep-thinking-toggle'));
+    submitProductShippingQuestion();
+    expectNoCalls(f.search);
     await act(async () => pending.resolve({ smartEnabled: false }));
     await waitFor(() => expect(f.search).toHaveBeenCalled());
   });
 
   it('keeps the same fixture ranking after toggling smart retrieval', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
+    const user = renderWithUser();
     activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '澄芽氨基酸洁面怎么用');
-    await user.click(screen.getByTestId('deep-thinking-toggle'));
-    await user.click(screen.getByTestId('deep-thinking-toggle'));
-    await user.click(screen.getByTestId('search-button'));
+    await user.type(questionInput(), cleanserQuery);
+    await user.click(getByTestId('deep-thinking-toggle'));
+    await user.click(getByTestId('deep-thinking-toggle'));
+    await user.click(searchButton());
 
     const cards = await screen.findAllByTestId(/script-card-[123]/);
     expect(cards).toHaveLength(3);
@@ -1489,208 +1467,171 @@ describe('QueryApp', () => {
   });
 
   it('exposes distinct SEARCHING, RESULTS, COPIED and EMPTY fox states', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    const fox = screen.getByTestId('capsule-fox');
+    const user = renderWithUser();
+    const fox = getByTestId('capsule-fox');
 
     activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '澄芽氨基酸洁面怎么用');
-    await user.click(screen.getByTestId('search-button'));
+    await user.type(questionInput(), cleanserQuery);
+    await user.click(searchButton());
     expect(fox).toHaveAttribute('data-fox-state', 'SEARCHING');
-    await screen.findByTestId('copy-button-1');
+    await findFirstCopy();
     expect(fox).toHaveAttribute('data-fox-state', 'RESULTS');
-    await user.click(screen.getByTestId('copy-button-1'));
-    expect(await screen.findByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
+    await user.click(firstCopyButton());
+    expectText(await findByTestId('toast'), COPY_SUCCESS_MESSAGE);
     expect(fox).toHaveAttribute('data-fox-state', 'COPIED');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'left', dockEdge: 'none', animate: false, handoffCenterX: 44, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-        listener({ type: 'activate-search', anchor: 'left', animate: true });
-      }
-    });
+    dispatchOverlay(
+      collapseCommand,
+      () => ({ type: 'activate-search', anchor: 'left', animate: true }),
+    );
     activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '今天中午虚构星球食堂有没有排骨汤');
-    await user.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('no-hit');
+    await user.type(questionInput(), lunchQuery);
+    await user.click(searchButton());
+    await findByTestId('no-hit');
     expect(fox).toHaveAttribute('data-fox-state', 'EMPTY');
   });
 
   it('does not submit while a Chinese IME composition is active', async () => {
-    render(<QueryApp />);
+    renderQuery();
     activateQueryIfParked();
-    const input = screen.getByTestId('question-input');
-    fireEvent.change(input, { target: { value: '澄' } });
+    const input = questionInput();
+    change(input, { target: { value: '澄' } });
     fireEvent.compositionStart(input);
-    fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 });
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
+    keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 });
+    expectAbsent('result-list');
     fireEvent.compositionEnd(input);
-    fireEvent.change(input, { target: { value: '澄芽氨基酸洁面怎么用' } });
-    fireEvent.keyDown(input, { key: 'Enter', isComposing: false, keyCode: 13 });
-    expect(await screen.findByTestId('script-card-1')).toBeInTheDocument();
+    change(input, { target: { value: cleanserQuery } });
+    keyDown(input, { key: 'Enter', isComposing: false, keyCode: 13 });
+    expectPresent(await findByTestId('script-card-1'));
   });
 
   it('reports RESULTS with 1, 2, and 3 candidates for the demo queries', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
+    const user = renderWithUser();
     openQuerySession(4);
 
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '面膜过敏怎么办' } });
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('script-card-1')).toBeVisible();
-    expect(screen.queryByTestId('script-card-2')).not.toBeInTheDocument();
+    changeQuestion('面膜过敏怎么办');
+    await user.click(searchButton());
+    expectVisible(await findByTestId('script-card-1'));
+    expectAbsent('script-card-2');
     expect(reportUiPhase).toHaveBeenCalledWith('RESULTS', 1, expect.any(Object));
 
-    fireEvent.change(screen.getByTestId('question-input'), {
+    change(questionInput(), {
       target: { value: '澄芽洁面和雾屿精华能一起用吗' },
     });
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('script-card-2')).toBeVisible();
-    expect(screen.queryByTestId('script-card-3')).not.toBeInTheDocument();
+    await user.click(searchButton());
+    expectVisible(await findByTestId('script-card-2'));
+    expectAbsent('script-card-3');
     expect(reportUiPhase).toHaveBeenCalledWith('RESULTS', 2, expect.any(Object));
 
-    fireEvent.change(screen.getByTestId('question-input'), {
-      target: { value: '澄芽氨基酸洁面怎么用' },
+    change(questionInput(), {
+      target: { value: cleanserQuery },
     });
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('script-card-3')).toBeVisible();
+    await user.click(searchButton());
+    expectVisible(await findByTestId('script-card-3'));
     expect(reportUiPhase).toHaveBeenCalledWith('RESULTS', 3, expect.any(Object));
     await waitFor(() => expect(reportQueryLayout).toHaveBeenCalled());
-    const layoutRequest = reportQueryLayout.mock.calls.at(-1)?.[0] as {
-      desiredHeight: number;
-      phase: string;
-      resultCount: number;
-      sequence: number;
-    };
+    const layoutRequest = lastLayoutRequest();
     expect(layoutRequest.phase).toBe('RESULTS');
     expect(layoutRequest.resultCount).toBe(3);
     expect(Number.isFinite(layoutRequest.desiredHeight)).toBe(true);
     expect(layoutRequest.desiredHeight).toBeGreaterThan(0);
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('role', 'separator');
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('aria-orientation', 'horizontal');
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('aria-valuenow', '312');
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('data-edge', 'bottom');
-    expect(screen.getByTestId('result-content')).toBeInTheDocument();
+    expect(resizeGrip()).toHaveAttribute('role', 'separator');
+    expect(resizeGrip()).toHaveAttribute('aria-orientation', 'horizontal');
+    expect(resizeGrip()).toHaveAttribute('aria-valuenow', '312');
+    expect(resizeGrip()).toHaveAttribute('data-edge', 'bottom');
+    expectPresent(getByTestId('result-content'));
   });
 
   it('shows a stable Top 3 without numeric match scores', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
+    await renderCleanserResults();
 
-    const list = screen.getByTestId('result-list');
+    const list = getByTestId('result-list');
     const cards = within(list).getAllByTestId(/script-card-/);
     expect(cards).toHaveLength(3);
-    expect(screen.getByTestId('script-card-1')).toHaveClass('is-lead');
-    expect(screen.getByTestId('match-reason-1')).toHaveTextContent('精确问法');
+    expect(getByTestId('script-card-1')).toHaveClass('is-lead');
+    expectContent('match-reason-1', '精确问法');
     expect(list.textContent).not.toContain('匹配分');
     expect(list.textContent).not.toMatch(/匹配分\s*\d+/);
-    expect(copyText).not.toHaveBeenCalled();
+    expectNoCalls(copyText);
   });
 
   it('shows the allergy SOP banner between the heading and cards for the gold query', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '过敏了怎么办');
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('script-card-1')).toBeVisible();
-    const heading = screen.getByText('候选话术');
-    const banner = await screen.findByTestId('sop-entry-banner');
-    const firstCard = screen.getByTestId('script-card-1');
+    const user = await renderAndSearch('过敏了怎么办');
+    expectVisible(await findByTestId('script-card-1'));
+    const heading = getByText('候选话术');
+    const banner = await findByTestId('sop-entry-banner');
+    const firstCard = getByTestId('script-card-1');
     expect(heading.compareDocumentPosition(banner) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(banner.compareDocumentPosition(firstCard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(banner).toHaveTextContent('过敏可走售后流程 · 建议先要凭证');
-    expect(screen.getByTestId('open-allergy-sop')).toHaveTextContent('打开过敏售后流程');
-    await user.click(screen.getByTestId('open-allergy-sop'));
+    expectText(banner, '过敏可走售后流程 · 建议先要凭证');
+    expectContent('open-allergy-sop', '打开过敏售后流程');
+    await user.click(getByTestId('open-allergy-sop'));
     expect(sopOpen).toHaveBeenCalledWith('allergy-aftersale-demo');
-    expect(await screen.findByTestId('open-allergy-sop')).toHaveTextContent('继续过敏售后流程');
+    expectText(await findByTestId('open-allergy-sop'), '继续过敏售后流程');
   });
 
   it('does not show the SOP button for usage-plus-allergy or empty results', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '怎么用过敏');
-    await user.click(screen.getByTestId('search-button'));
+    const user = await renderAndSearch('怎么用过敏');
     await waitFor(() => {
-      expect(screen.queryByTestId('open-allergy-sop')).not.toBeInTheDocument();
+      expectAbsent('open-allergy-sop');
     });
 
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '今天中午虚构星球食堂有没有排骨汤' } });
-    await user.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('no-hit');
-    expect(screen.queryByTestId('open-allergy-sop')).not.toBeInTheDocument();
+    changeQuestion(lunchQuery);
+    await user.click(searchButton());
+    await findByTestId('no-hit');
+    expectAbsent('open-allergy-sop');
   });
 
   it('keeps 少发/长痘 on aftersale Top 3 without a SOP button', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '月白防晒长痘了');
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('script-card-1')).toBeVisible();
-    expect(screen.queryByTestId('open-allergy-sop')).not.toBeInTheDocument();
+    await renderAndSearch('月白防晒长痘了');
+    expectVisible(await findByTestId('script-card-1'));
+    expectAbsent('open-allergy-sop');
   });
 
   it('renders the original synthetic aftersales wording for a natural category question', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '面膜过敏怎么办');
-    await user.click(screen.getByTestId('search-button'));
+    await renderAndSearch('面膜过敏怎么办');
 
-    const lead = await screen.findByTestId('script-card-1');
+    const lead = await findByTestId('script-card-1');
     const expected = SYNTHETIC_SCRIPTS.find((item) => item.scriptId === 'syn-after-002');
     expect(expected).toBeDefined();
     expect(within(lead).getByTestId('answer-text-1')).toHaveTextContent(
       expected?.answerText ?? '',
     );
-    expect(within(lead).getByTestId('match-reason-1')).toHaveTextContent('品类问题');
-    expect(screen.queryByTestId('no-hit')).not.toBeInTheDocument();
+    expectText(within(lead).getByTestId('match-reason-1'), '品类问题');
+    expectAbsent('no-hit');
     expect(lead.textContent).not.toContain('匹配分');
   });
 
   it('keeps result cards mounted long enough to play the closing fade', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
+    await renderCleanserResults();
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'left', dockEdge: 'none', animate: true, handoffCenterX: 44, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-      }
-    });
+    dispatchOverlay(() => collapseCommand('left', true));
 
-    expect(screen.getByTestId('question-input')).toHaveValue('');
-    expect(screen.getByTestId('result-list')).toBeInTheDocument();
+    expectValue(questionInput(), '');
+    expectPresent(getByTestId('result-list'));
     await waitFor(() => expect(screen.queryByTestId('result-list')).not.toBeInTheDocument());
   });
 
   it('shows searching feedback before revealing results', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '澄芽氨基酸洁面怎么用');
-    await user.click(screen.getByTestId('search-button'));
+    await renderAndSearch(cleanserQuery);
 
-    expect(screen.getByTestId('searching-indicator')).toHaveTextContent('检索中');
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('aria-busy', 'true');
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
-    expect(await screen.findByTestId('script-card-3')).toBeVisible();
+    expectContent('searching-indicator', '检索中');
+    expect(queryShell()).toHaveAttribute('aria-busy', 'true');
+    expectAbsent('result-list');
+    expectVisible(await findByTestId('script-card-3'));
   });
 
   it('uses a synchronous single-flight guard for same-tick duplicate search submissions', async () => {
-    render(<QueryApp />);
+    renderQuery();
     await waitForInitialSnapshot();
-    const input = screen.getByTestId('question-input');
-    fireEvent.change(input, { target: { value: '澄芽氨基酸洁面怎么用' } });
+    const input = questionInput();
+    change(input, { target: { value: cleanserQuery } });
 
-    fireEvent.click(screen.getByTestId('search-button'));
-    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
+    click(searchButton());
+    keyDown(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
 
-    expect(screen.getByTestId('searching-indicator')).toBeInTheDocument();
-    expect(await screen.findByTestId('script-card-3')).toBeVisible();
+    expectPresent(getByTestId('searching-indicator'));
+    expectVisible(await findByTestId('script-card-3'));
     expect(
       reportUiPhase.mock.calls.filter(([nextPhase]) => nextPhase === 'SEARCH_INPUT'),
     ).toHaveLength(1);
@@ -1699,59 +1640,51 @@ describe('QueryApp', () => {
 
   it('cancels a pending search when the question changes so old results cannot mismatch the input', async () => {
     vi.useFakeTimers();
-    render(<QueryApp />);
-    const input = screen.getByTestId('question-input');
-    fireEvent.change(input, { target: { value: '澄芽氨基酸洁面怎么用' } });
-    fireEvent.click(screen.getByTestId('search-button'));
-    expect(screen.getByTestId('searching-indicator')).toBeInTheDocument();
+    renderQuery();
+    const input = questionInput();
+    change(input, { target: { value: cleanserQuery } });
+    click(searchButton());
+    expectPresent(getByTestId('searching-indicator'));
 
-    fireEvent.change(input, { target: { value: '今天中午虚构星球食堂有没有排骨汤' } });
-    expect(screen.queryByTestId('searching-indicator')).not.toBeInTheDocument();
+    change(input, { target: { value: lunchQuery } });
+    expectAbsent('searching-indicator');
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(400);
     });
-    expect(input).toHaveValue('今天中午虚构星球食堂有没有排骨汤');
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('no-hit')).not.toBeInTheDocument();
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'SEARCH_INPUT');
+    expectValue(input, lunchQuery);
+    expectAbsent('result-list');
+    expectAbsent('no-hit');
+    expectShellData('phase', 'SEARCH_INPUT');
   });
 
   it('uses number keys to copy the matching result but never hijacks input typing', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
+    await renderCleanserResults();
     const second = SYNTHETIC_SCRIPTS.find((item) => item.scriptId === 'syn-prod-001-care');
     expect(second).toBeDefined();
 
-    fireEvent.keyDown(window, { key: '2', code: 'Digit2' });
+    keyDown(window, { key: '2', code: 'Digit2' });
     await waitFor(() => expect(copyText).toHaveBeenCalledWith(second?.answerText));
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'left', dockEdge: 'none', animate: false, handoffCenterX: 44, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-      }
-    });
+    dispatchOverlay(collapseCommand);
     copyText.mockClear();
-    const input = screen.getByTestId('question-input');
-    fireEvent.keyDown(input, { key: '1', code: 'Digit1' });
-    expect(copyText).not.toHaveBeenCalled();
+    const input = questionInput();
+    keyDown(input, { key: '1', code: 'Digit1' });
+    expectNoCalls(copyText);
   });
 
   it('does not hijack numeric typing when the user returns to the input from RESULTS', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
-    const input = screen.getByTestId('question-input');
+    const user = await renderCleanserResults();
+    const input = questionInput();
 
     fireEvent.pointerDown(input);
     await user.click(input);
     await user.type(input, '1');
 
-    expect(copyText).not.toHaveBeenCalled();
-    expect(input).toHaveValue('澄芽氨基酸洁面怎么用1');
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'SEARCH_INPUT');
+    expectNoCalls(copyText);
+    expectValue(input, '澄芽氨基酸洁面怎么用1');
+    expectAbsent('result-list');
+    expectShellData('phase', 'SEARCH_INPUT');
     expect(reportUiPhase).toHaveBeenLastCalledWith(
       'SEARCH_INPUT',
       0,
@@ -1760,75 +1693,61 @@ describe('QueryApp', () => {
   });
 
   it('supports Numpad selection while blocking repeat, modifiers, and IME key events', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
+    await renderCleanserResults();
     const second = SYNTHETIC_SCRIPTS.find((item) => item.scriptId === 'syn-prod-001-care');
     expect(second).toBeDefined();
 
-    fireEvent.keyDown(window, { key: '1', code: 'Digit1', repeat: true });
-    fireEvent.keyDown(window, { key: '1', code: 'Digit1', ctrlKey: true });
-    fireEvent.keyDown(window, { key: '1', code: 'Digit1', metaKey: true });
-    fireEvent.keyDown(window, { key: '1', code: 'Digit1', altKey: true });
-    fireEvent.keyDown(window, { key: '1', code: 'Digit1', shiftKey: true });
-    fireEvent.keyDown(window, {
+    keyDown(window, { key: '1', code: 'Digit1', repeat: true });
+    keyDown(window, { key: '1', code: 'Digit1', ctrlKey: true });
+    keyDown(window, { key: '1', code: 'Digit1', metaKey: true });
+    keyDown(window, { key: '1', code: 'Digit1', altKey: true });
+    keyDown(window, { key: '1', code: 'Digit1', shiftKey: true });
+    keyDown(window, {
       key: '1',
       code: 'Digit1',
       isComposing: true,
       keyCode: 229,
     });
-    expect(copyText).not.toHaveBeenCalled();
+    expectNoCalls(copyText);
 
-    fireEvent.keyDown(window, { key: '2', code: 'Numpad2' });
+    keyDown(window, { key: '2', code: 'Numpad2' });
     await waitFor(() => expect(copyText).toHaveBeenCalledWith(second?.answerText));
   });
 
   it('ignores a number shortcut when that result rank does not exist', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '月白防晒闷痘吗');
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('script-card-2')).toBeVisible();
-    expect(screen.queryByTestId('script-card-3')).not.toBeInTheDocument();
+    await renderAndSearch('月白防晒闷痘吗');
+    expectVisible(await findByTestId('script-card-2'));
+    expectAbsent('script-card-3');
 
-    fireEvent.keyDown(window, { key: '3', code: 'Numpad3' });
-    expect(copyText).not.toHaveBeenCalled();
+    keyDown(window, { key: '3', code: 'Numpad3' });
+    expectNoCalls(copyText);
   });
 
   it('auto-dismisses only after successful copy feedback', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
-    await user.click(screen.getByTestId('copy-button-1'));
-    expect(await screen.findByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
-    expect(dismiss).not.toHaveBeenCalled();
+    const user = await renderCleanserResults();
+    await user.click(firstCopyButton());
+    expectText(await findByTestId('toast'), COPY_SUCCESS_MESSAGE);
+    expectNoCalls(dismiss);
     await waitFor(() => expect(dismiss).toHaveBeenCalledWith(true), { timeout: 1_500 });
   });
 
   it('locks every copy entry point during COPIED feedback', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
-    await user.click(screen.getByTestId('copy-button-1'));
-    expect(await screen.findByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
+    const user = await renderCleanserResults();
+    await user.click(firstCopyButton());
+    expectText(await findByTestId('toast'), COPY_SUCCESS_MESSAGE);
 
-    expect(screen.getByTestId('copy-button-2')).toBeDisabled();
-    fireEvent.click(screen.getByTestId('copy-button-2'));
-    fireEvent.keyDown(window, { key: '2', code: 'Digit2' });
-    expect(copyText).toHaveBeenCalledTimes(1);
+    expect(getByTestId('copy-button-2')).toBeDisabled();
+    click(getByTestId('copy-button-2'));
+    keyDown(window, { key: '2', code: 'Digit2' });
+    expectCalls(copyText, 1);
   });
 
   it('never surfaces expired campaign copy in the result list', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '青禾会员日积分怎么兑');
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('no-hit')).toHaveTextContent('没找到可用话术');
-    expect(screen.queryByTestId('no-hit-help')).not.toBeInTheDocument();
-    expect(screen.queryByText(/QINGHE_EXPIRED_DEMO_BODY/)).not.toBeInTheDocument();
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
+    await renderAndSearch('青禾会员日积分怎么兑');
+    expectText(await findByTestId('no-hit'), '没找到可用话术');
+    expectAbsent('no-hit-help');
+    expectTextAbsent(/QINGHE_EXPIRED_DEMO_BODY/);
+    expectAbsent('result-list');
   });
 
   it('copies original answer text and only says 已复制', async () => {
@@ -1836,51 +1755,45 @@ describe('QueryApp', () => {
     const cleanser = SYNTHETIC_SCRIPTS.find((item) => item.scriptId === 'syn-prod-001');
     expect(cleanser).toBeDefined();
 
-    render(<QueryApp />);
+    renderQuery();
     await searchCleanser(user);
-    await user.click(screen.getByTestId('copy-button-1'));
+    await user.click(firstCopyButton());
 
     await waitFor(() => {
       expect(copyText).toHaveBeenCalledWith(cleanser?.answerText);
     });
-    expect(await screen.findByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
-    expect(screen.queryByText('已发送')).not.toBeInTheDocument();
-    expect(screen.queryByText('已采纳')).not.toBeInTheDocument();
+    expectText(await findByTestId('toast'), COPY_SUCCESS_MESSAGE);
+    expectTextAbsent('已发送');
+    expectTextAbsent('已采纳');
     expect(reportUiPhase).toHaveBeenCalledWith('COPIED', 3, expect.any(Object));
   });
 
   it('shows a hairline 话术不准 control on query results', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
+    await renderCleanserResults();
 
-    const report = screen.getByTestId('report-inaccuracy-button-1');
-    expect(report).toHaveTextContent(SCRIPT_INACCURACY_ACTION_LABEL);
+    const report = firstReportButton();
+    expectText(report, SCRIPT_INACCURACY_ACTION_LABEL);
     expect(report).toHaveClass('retry-btn');
     expect(report).not.toHaveClass('copy-btn');
-    expect(screen.getByTestId('report-inaccuracy-button-2')).toHaveClass('retry-btn');
-    expect(screen.getByTestId('report-inaccuracy-button-3')).toHaveClass('retry-btn');
-    expect(screen.getByTestId('copy-button-1')).toHaveTextContent('复制话术');
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
+    expect(getByTestId('report-inaccuracy-button-2')).toHaveClass('retry-btn');
+    expect(getByTestId('report-inaccuracy-button-3')).toHaveClass('retry-btn');
+    expectText(firstCopyButton(), '复制话术');
+    expectAbsent('report-status-1');
   });
 
   it('records a local inaccuracy report for high-risk scripts without claiming it was processed', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '面膜过敏怎么办');
-    await user.click(screen.getByTestId('search-button'));
+    const user = await renderAndSearch('面膜过敏怎么办');
 
-    const lead = await screen.findByTestId('script-card-1');
-    expect(within(lead).getByTestId('risk-1')).toHaveTextContent('高风险');
+    const lead = await findByTestId('script-card-1');
+    expectText(within(lead).getByTestId('risk-1'), '高风险');
     await user.click(within(lead).getByTestId('report-inaccuracy-button-1'));
 
-    expect(within(lead).getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
+    expectText(within(lead).getByTestId('report-status-1'), SCRIPT_INACCURACY_RECORDED_STATUS);
     expect(within(lead).getByTestId('report-inaccuracy-button-1')).toBeDisabled();
-    expect(screen.getByTestId('capsule-fox')).toHaveAttribute('data-fox-state', 'RESULTS');
-    expect(screen.queryByTestId('toast')).not.toBeInTheDocument();
-    expect(copyText).not.toHaveBeenCalled();
-    expect(dismiss).not.toHaveBeenCalled();
+    expect(getByTestId('capsule-fox')).toHaveAttribute('data-fox-state', 'RESULTS');
+    expectAbsent('toast');
+    expectNoCalls(copyText);
+    expectNoCalls(dismiss);
     expect(reportUiPhase).not.toHaveBeenCalledWith(
       'COPIED',
       expect.anything(),
@@ -1896,21 +1809,21 @@ describe('QueryApp', () => {
     const cleanser = SYNTHETIC_SCRIPTS.find((item) => item.scriptId === 'syn-prod-001');
     expect(cleanser).toBeDefined();
 
-    render(<QueryApp />);
+    renderQuery();
     await searchCleanser(user);
-    await user.click(screen.getByTestId('report-inaccuracy-button-1'));
-    expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
+    await user.click(firstReportButton());
+    expectReportRecorded();
 
-    await user.click(screen.getByTestId('copy-button-1'));
+    await user.click(firstCopyButton());
     await waitFor(() => {
       expect(copyText).toHaveBeenCalledWith(cleanser?.answerText);
     });
-    expect(await screen.findByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
-    expect(screen.getByTestId('copy-button-1')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
-    expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
-    expect(screen.queryByText('已发送')).not.toBeInTheDocument();
-    expect(screen.queryByText('已采纳')).not.toBeInTheDocument();
-    expect(screen.queryByText('已处理')).not.toBeInTheDocument();
+    expectText(await findByTestId('toast'), COPY_SUCCESS_MESSAGE);
+    expectText(firstCopyButton(), COPY_SUCCESS_MESSAGE);
+    expectReportRecorded();
+    expectTextAbsent('已发送');
+    expectTextAbsent('已采纳');
+    expectTextAbsent('已处理');
     expect(reportUiPhase).toHaveBeenCalledWith('COPIED', 3, expect.any(Object));
   });
 
@@ -1920,37 +1833,35 @@ describe('QueryApp', () => {
       ok: true as const, sessionEpoch: request.sessionEpoch, generation: request.generation, recorded: true,
     }));
     await prepareProductQuery();
-    await screen.findByTestId('copy-button-1');
+    await findFirstCopy();
 
-    fireEvent.click(screen.getByTestId('report-inaccuracy-button-1'));
+    click(firstReportButton());
     await waitFor(() => {
-      expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
+      expectReportRecorded();
     });
-    expect(f.copyAdopt).not.toHaveBeenCalled();
-    expect(f.escalate).not.toHaveBeenCalled();
-    expect(f.recordTerminal).not.toHaveBeenCalled();
-    expect(copyText).not.toHaveBeenCalled();
-    expect(screen.queryByTestId('toast')).not.toBeInTheDocument();
+    expectNoCalls(f.copyAdopt);
+    expectNoCalls(f.escalate);
+    expectNoCalls(f.recordTerminal);
+    expectNoCalls(copyText);
+    expectAbsent('toast');
   });
 
   it('scopes a local inaccuracy record to the current query session', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
-    await user.click(screen.getByTestId('report-inaccuracy-button-1'));
-    expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
-    await user.click(screen.getByTestId('report-inaccuracy-button-1'));
-    expect(screen.getByTestId('report-inaccuracy-button-1')).toBeDisabled();
+    const user = await renderCleanserResults();
+    await user.click(firstReportButton());
+    expectReportRecorded();
+    await user.click(firstReportButton());
+    expect(firstReportButton()).toBeDisabled();
 
     await searchCleanser(user);
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
-    expect(screen.getByTestId('report-inaccuracy-button-1')).not.toBeDisabled();
+    expectAbsent('report-status-1');
+    expect(firstReportButton()).not.toBeDisabled();
   });
 
   it('calls reportInaccuracy only for live UUID query ids', async () => {
     const f = connectProduct();
     const reportInaccuracy = vi.fn(async (
-      request: import('../../src/shared/product-search').ProductInaccuracyRequest,
+      request: ProductInaccuracyRequest,
     ) => ({
       ok: true as const,
       sessionEpoch: request.sessionEpoch,
@@ -1959,63 +1870,31 @@ describe('QueryApp', () => {
     }));
     window.customerAgent!.productSearch!.reportInaccuracy = reportInaccuracy;
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('report-inaccuracy-button-1'));
+    click(firstReportButton());
     await waitFor(() => expect(reportInaccuracy).toHaveBeenCalledWith(expect.objectContaining({
-      queryId: '11111111-1111-4111-8111-111111111111',
+      queryId: sampleId,
       scriptId: 'script-synthetic',
     })));
-    expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
+    expectReportRecorded();
 
     reportInaccuracy.mockClear();
-    f.search.mockImplementation(async (request) => ({
-      ok: true as const,
-      sessionEpoch: request.sessionEpoch,
-      generation: request.generation,
-      queryId: 'local-not-a-uuid',
-      hitStatus: 'hit' as const,
-      releaseId: 'rel-synthetic',
-      telemetryStatus: 'recorded' as const,
-      candidates: [{
-        rank: 1, release_id: 'rel-synthetic', script_id: 'script-synthetic', script_version: 1,
-        content_hash: 'a'.repeat(64), title: '合成发货', category: 'presale' as const,
-        answer_text: '合成订单 {订单号}', platform_scope: ['qianniu', 'douyin'] as Array<'qianniu' | 'douyin'>,
-        product_scope_type: 'storewide' as const, product_scope_refs: [],
-        effective_from: '2026-01-01T00:00:00Z', effective_to: null,
-        intent_taxonomy_version: 'itax_synthetic_v1', intent_id: 'intent_synthetic_shipping',
-        risk_level: 'low' as const, risk_categories: [], has_conflict: false, placeholder_keys: ['order_id' as const],
-      }],
-    }));
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '另一发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('report-inaccuracy-button-1');
-    fireEvent.click(screen.getByTestId('report-inaccuracy-button-1'));
-    expect(await screen.findByText('话术反馈未记录，请联系话术师。')).toBeInTheDocument();
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
-    expect(reportInaccuracy).not.toHaveBeenCalled();
+    f.search.mockImplementation(async request =>
+      productSearchReply({ ...request, platform: 'all' }, { queryId: 'local-not-a-uuid' }));
+    changeQuestion('另一发货问题');
+    click(searchButton());
+    await findByTestId('report-inaccuracy-button-1');
+    click(firstReportButton());
+    expectPresent(await findByText(reportError));
+    expectAbsent('report-status-1');
+    expectNoCalls(reportInaccuracy);
   });
 
   it('still invokes reportInaccuracy for collection_disabled UUID queries', async () => {
     const f = connectProduct();
-    f.search.mockImplementation(async (request) => ({
-      ok: true as const,
-      sessionEpoch: request.sessionEpoch,
-      generation: request.generation,
-      queryId: '11111111-1111-4111-8111-111111111111',
-      hitStatus: 'hit' as const,
-      releaseId: 'rel-synthetic',
-      telemetryStatus: 'collection_disabled' as const,
-      candidates: [{
-        rank: 1, release_id: 'rel-synthetic', script_id: 'script-synthetic', script_version: 1,
-        content_hash: 'a'.repeat(64), title: '合成发货', category: 'presale' as const,
-        answer_text: '合成订单 {订单号}', platform_scope: ['qianniu', 'douyin'] as Array<'qianniu' | 'douyin'>,
-        product_scope_type: 'storewide' as const, product_scope_refs: [],
-        effective_from: '2026-01-01T00:00:00Z', effective_to: null,
-        intent_taxonomy_version: 'itax_synthetic_v1', intent_id: 'intent_synthetic_shipping',
-        risk_level: 'low' as const, risk_categories: [], has_conflict: false, placeholder_keys: ['order_id' as const],
-      }],
-    }));
+    f.search.mockImplementation(async request =>
+      productSearchReply({ ...request, platform: 'all' }, { telemetryStatus: 'collection_disabled' }));
     const reportInaccuracy = vi.fn(async (
-      request: import('../../src/shared/product-search').ProductInaccuracyRequest,
+      request: ProductInaccuracyRequest,
     ) => ({
       ok: true as const,
       sessionEpoch: request.sessionEpoch,
@@ -2024,19 +1903,19 @@ describe('QueryApp', () => {
     }));
     window.customerAgent!.productSearch!.reportInaccuracy = reportInaccuracy;
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('report-inaccuracy-button-1'));
+    click(firstReportButton());
     await waitFor(() => expect(reportInaccuracy).toHaveBeenCalledWith(expect.objectContaining({
-      queryId: '11111111-1111-4111-8111-111111111111',
+      queryId: sampleId,
       scriptId: 'script-synthetic',
     })));
-    expect(await screen.findByText('话术反馈未记录，请联系话术师。')).toBeInTheDocument();
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
+    expectPresent(await findByText(reportError));
+    expectAbsent('report-status-1');
   });
 
   it.each(['failure', 'rejection'] as const)('explains when an inaccuracy report has a %s', async failure => {
     connectProduct();
     const reportInaccuracy = vi.fn(async (
-      request: import('../../src/shared/product-search').ProductInaccuracyRequest,
+      request: ProductInaccuracyRequest,
     ) => {
       if (failure === 'rejection') throw new Error('synthetic unavailable');
       return {
@@ -2049,170 +1928,143 @@ describe('QueryApp', () => {
     });
     window.customerAgent!.productSearch!.reportInaccuracy = reportInaccuracy;
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('report-inaccuracy-button-1'));
+    click(firstReportButton());
     await waitFor(() => expect(reportInaccuracy).toHaveBeenCalled());
-    expect(await screen.findByText('话术反馈结果未确认，请联系话术师。')).toBeInTheDocument();
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
-    expect(screen.getByTestId('report-inaccuracy-button-1')).not.toBeDisabled();
+    expectPresent(await findByText('话术反馈结果未确认，请联系话术师。'));
+    expectAbsent('report-status-1');
+    expect(firstReportButton()).not.toBeDisabled();
   });
 
   it('does not claim a product report was recorded when the reporting capability is missing', async () => {
     connectProduct();
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('report-inaccuracy-button-1'));
-    expect(await screen.findByText('话术反馈未记录，请联系话术师。')).toBeInTheDocument();
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
+    click(firstReportButton());
+    expectPresent(await findByText(reportError));
+    expectAbsent('report-status-1');
   });
 
   it('does not attach a late report failure to a newer query', async () => {
     const f = connectProduct();
-    const pending = deferred<import('../../src/shared/product-search').ProductInaccuracyResult>();
+    const pending = deferred<ProductInaccuracyResult>();
     window.customerAgent!.productSearch!.reportInaccuracy = vi.fn(() => pending.promise);
     await prepareProductQuery();
-    fireEvent.click(screen.getByTestId('report-inaccuracy-button-1'));
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '另一发货问题' } });
-    fireEvent.click(screen.getByTestId('search-button'));
-    await waitFor(() => expect(f.search).toHaveBeenCalledTimes(2));
+    click(firstReportButton());
+    changeQuestion('另一发货问题');
+    click(searchButton());
+    await waitFor(() => expectCalls(f.search, 2));
     await act(async () => pending.resolve({ ok: false, sessionEpoch: 10, generation: 1,
       code: 'UNAVAILABLE', message: '服务暂不可用' }));
-    expect(screen.queryByText('话术反馈结果未确认，请联系话术师。')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
+    expectTextAbsent('话术反馈结果未确认，请联系话术师。');
+    expectAbsent('report-status-1');
   });
 
   it('dismisses with Esc after copy without implying the reply was sent', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
-    await user.click(screen.getByTestId('copy-button-1'));
-    await screen.findByTestId('toast');
-    fireEvent.keyDown(window, { key: 'Escape' });
+    const user = await renderCleanserResults();
+    await user.click(firstCopyButton());
+    await findByTestId('toast');
+    keyDown(window, { key: 'Escape' });
     expect(dismiss).toHaveBeenCalledWith(true);
-    expect(screen.queryByText('已发送')).not.toBeInTheDocument();
+    expectTextAbsent('已发送');
   });
 
   it('does not accept typed digits after collapse until search is activated again', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
+    const user = renderWithUser();
     activateQuery();
-    await user.type(screen.getByTestId('question-input'), '123');
-    expect(screen.getByTestId('question-input')).toHaveValue('123');
+    await user.type(questionInput(), '123');
+    expectValue(questionInput(), '123');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'collapse',
-          anchor: 'left',
-          dockEdge: 'none',
-          animate: false,
-          handoffCenterX: 44,
-          handoffCenterY: 44,
-          viewport: { width: 600, height: 88 },
-        });
-      }
-    });
+    dispatchOverlay(collapseCommand);
 
-    const input = screen.getByTestId('question-input');
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-parked', 'true');
-    expect(input).toHaveValue('');
+    const input = questionInput();
+    expectShellData('parked', 'true');
+    expectValue(input, '');
     expect(input).toHaveAttribute('readonly');
-    fireEvent.keyDown(window, { key: '4', code: 'Digit4' });
-    fireEvent.keyDown(input, { key: '5', code: 'Digit5' });
-    fireEvent.keyDown(input, { key: '6', code: 'Digit6' });
-    expect(input).toHaveValue('');
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-parked', 'true');
+    keyDown(window, { key: '4', code: 'Digit4' });
+    keyDown(input, { key: '5', code: 'Digit5' });
+    keyDown(input, { key: '6', code: 'Digit6' });
+    expectValue(input, '');
+    expectShellData('parked', 'true');
   });
 
   it('clears customer text and transient results when the overlay collapses', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
-    await user.click(screen.getByTestId('copy-button-1'));
-    await screen.findByTestId('toast');
+    const user = await renderCleanserResults();
+    await user.click(firstCopyButton());
+    await findByTestId('toast');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'left', dockEdge: 'none', animate: false, handoffCenterX: 44, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-      }
-    });
+    dispatchOverlay(collapseCommand);
 
-    expect(screen.getByTestId('question-input')).toHaveValue('');
-    expect(screen.queryByTestId('result-pane')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('toast')).not.toBeInTheDocument();
+    expectValue(questionInput(), '');
+    expectAbsent('result-pane');
+    expectAbsent('toast');
   });
 
   it('shows a recoverable copy error with retry', async () => {
     const user = userEvent.setup();
     copyText.mockResolvedValue({ ok: false, message: '复制失败，请重试' });
-    render(<QueryApp />);
+    renderQuery();
     await searchCleanser(user);
-    await user.click(screen.getByTestId('copy-button-1'));
-    expect(await screen.findByTestId('error-state')).toHaveTextContent('复制失败，请重试');
-    expect(screen.getByTestId('retry-button')).toBeInTheDocument();
+    await user.click(firstCopyButton());
+    expectText(await findByTestId('error-state'), '复制失败，请重试');
+    expectPresent(getByTestId('retry-button'));
   });
 
   it('never auto-dismisses after a failed copy', async () => {
     const user = userEvent.setup();
     copyText.mockResolvedValue({ ok: false, message: '复制失败，请重试' });
-    render(<QueryApp />);
+    renderQuery();
     await searchCleanser(user);
     vi.useFakeTimers();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId('copy-button-1'));
+      click(firstCopyButton());
       await Promise.resolve();
     });
-    expect(screen.getByTestId('error-state')).toHaveTextContent('复制失败，请重试');
+    expectContent('error-state', '复制失败，请重试');
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
-    expect(dismiss).not.toHaveBeenCalled();
-    expect(screen.getByTestId('error-state')).toBeInTheDocument();
+    expectNoCalls(dismiss);
+    expectPresent(getByTestId('error-state'));
   });
 
   it('cancels an old success-dismiss timer when a new session opens', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await searchCleanser(user);
+    await renderCleanserResults();
     vi.useFakeTimers();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId('copy-button-1'));
+      click(firstCopyButton());
       await Promise.resolve();
     });
-    expect(screen.getByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'left', dockEdge: 'none', animate: false, handoffCenterX: 44, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-        listener({ type: 'activate-search', anchor: 'left', animate: true });
-      }
-    });
-    fireEvent.change(screen.getByTestId('question-input'), {
+    expectContent('toast', COPY_SUCCESS_MESSAGE);
+    dispatchOverlay(
+      collapseCommand,
+      () => ({ type: 'activate-search', anchor: 'left', animate: true }),
+    );
+    change(questionInput(), {
       target: { value: '新会话问题' },
     });
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
-    expect(dismiss).not.toHaveBeenCalled();
-    expect(screen.getByTestId('question-input')).toHaveValue('新会话问题');
-    expect(screen.queryByTestId('toast')).not.toBeInTheDocument();
+    expectNoCalls(dismiss);
+    expectValue(questionInput(), '新会话问题');
+    expectAbsent('toast');
   });
 
   it('ignores a late copy promise after collapse and reopen', async () => {
     const user = userEvent.setup();
     const lateCopy = deferred<{ ok: true } | { ok: false; message: string }>();
     copyText.mockReturnValueOnce(lateCopy.promise);
-    render(<QueryApp />);
+    renderQuery();
     await searchCleanser(user);
-    fireEvent.click(screen.getByTestId('copy-button-1'));
+    click(firstCopyButton());
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'collapse', anchor: 'right', dockEdge: 'none', animate: false, handoffCenterX: 556, handoffCenterY: 44, viewport: { width: 600, height: 88 } });
-        listener({ type: 'activate-search', anchor: 'right', animate: true });
-      }
-    });
-    fireEvent.change(screen.getByTestId('question-input'), {
+    dispatchOverlay(
+      () => collapseCommand('right'),
+      () => ({ type: 'activate-search', anchor: 'right', animate: true }),
+    );
+    change(questionInput(), {
       target: { value: '重开后的问题' },
     });
     await act(async () => {
@@ -2221,82 +2073,71 @@ describe('QueryApp', () => {
       await Promise.resolve();
     });
 
-    expect(screen.getByTestId('question-input')).toHaveValue('重开后的问题');
-    expect(screen.queryByTestId('toast')).not.toBeInTheDocument();
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'SEARCH_INPUT');
-    expect(dismiss).not.toHaveBeenCalled();
+    expectValue(questionInput(), '重开后的问题');
+    expectAbsent('toast');
+    expectShellData('phase', 'SEARCH_INPUT');
+    expectNoCalls(dismiss);
   });
 
   it('rejects a 2001-character query without searching the fixture', async () => {
-    render(<QueryApp />);
-    fireEvent.change(screen.getByTestId('question-input'), {
+    renderQuery();
+    change(questionInput(), {
       target: { value: '啊'.repeat(MAX_QUERY_CHARS + 1) },
     });
-    fireEvent.click(screen.getByTestId('search-button'));
-    expect(await screen.findByTestId('validation-error')).toHaveTextContent(QUERY_TOO_LONG_MESSAGE);
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
+    click(searchButton());
+    expectText(await findByTestId('validation-error'), QUERY_TOO_LONG_MESSAGE);
+    expectAbsent('result-list');
   });
 
   it('shows the shortcut fallback when registration failed', async () => {
     getWindowContext.mockResolvedValue({
-      role: 'query',
-      phase: 'SEARCH_INPUT',
-      platform: 'darwin',
+      ...queryWindow,
       shortcut: {
+        ...queryShortcut,
         registered: false,
-        accelerator: 'CommandOrControl+Shift+Space',
         message: '全局快捷键 ⌘⇧空格 注册失败，可能被系统或其他软件占用。请点击狐狸头打开查询窗。',
       },
-      testHarness: false,
     });
-    render(<QueryApp />);
-    expect(await screen.findByTestId('shortcut-fallback')).toHaveTextContent('注册失败');
+    renderQuery();
+    expectText(await findByTestId('shortcut-fallback'), '注册失败');
   });
 
   it('clears the shortcut fallback when Main reports successful registration', async () => {
-    const accelerator = 'CommandOrControl+Shift+Space';
+    const { accelerator } = queryShortcut;
     getWindowContext.mockResolvedValue({
-      role: 'query', phase: 'SEARCH_INPUT', platform: 'darwin', testHarness: false,
+      ...queryWindow,
       shortcut: { registered: false, accelerator, message: '快捷键注册失败' },
       snapshot: activeQuerySnapshot(),
     });
-    render(<QueryApp />);
-    expect(await screen.findByTestId('shortcut-fallback')).toHaveTextContent('快捷键注册失败');
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'shortcut-status', registered: true, accelerator, message: '' });
-      }
-    });
-    expect(screen.queryByTestId('shortcut-fallback')).not.toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toBeEnabled();
-    expect(screen.getByTestId('search-button')).toBeEnabled();
+    renderQuery();
+    expectText(await findByTestId('shortcut-fallback'), '快捷键注册失败');
+    dispatchOverlay(() => ({ type: 'shortcut-status', registered: true, accelerator, message: '' }));
+    expectAbsent('shortcut-fallback');
+    expect(questionInput()).toBeEnabled();
+    expect(searchButton()).toBeEnabled();
   });
 
   it.each([true, false])('keeps live shortcut registered=%s when the older context arrives', async (registered) => {
     const context = deferred<WindowContext>();
     getWindowContext.mockReturnValue(context.promise);
-    render(<QueryApp />);
+    renderQuery();
     const shortcut = {
       registered,
-      accelerator: 'CommandOrControl+Shift+Space',
+      accelerator: queryShortcut.accelerator,
       message: registered ? '' : '快捷键不可用，请点击打开',
     };
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'shortcut-status', ...shortcut });
-      }
-    });
+    dispatchOverlay(() => ({ type: 'shortcut-status', ...shortcut }));
     await act(async () => {
       context.resolve({
-        role: 'query', phase: 'SEARCH_INPUT', platform: 'darwin', testHarness: false,
+        ...queryWindow,
         shortcut: { ...shortcut, registered: !registered, message: '旧状态' },
         snapshot: activeQuerySnapshot(),
       });
     });
     if (registered) {
-      expect(screen.queryByTestId('shortcut-fallback')).not.toBeInTheDocument();
+      expectAbsent('shortcut-fallback');
     } else {
-      expect(screen.getByTestId('shortcut-fallback')).toHaveTextContent(shortcut.message);
+      expectContent('shortcut-fallback', shortcut.message);
     }
   });
 
@@ -2307,38 +2148,26 @@ describe('QueryApp', () => {
     'renders the %s shortcut label from the window context platform',
     async (platform, shortcutLabel) => {
       getWindowContext.mockResolvedValue({
-        role: 'query',
-        phase: 'SEARCH_INPUT',
+        ...queryWindow,
         platform,
-        shortcut: {
-          registered: true,
-          accelerator: 'CommandOrControl+Shift+Space',
-          message: '',
-        },
-        testHarness: false,
+        shortcut: { ...queryShortcut },
       });
 
-      render(<QueryApp />);
+      renderQuery();
 
-      await waitFor(() => expect(getWindowContext).toHaveBeenCalledTimes(1));
+      await waitFor(() => expectCalls(getWindowContext, 1));
       expect(document.getElementById('query-guidance')).toBeNull();
-      expect(screen.queryByText(shortcutLabel)).not.toBeInTheDocument();
+      expectTextAbsent(shortcutLabel);
     },
   );
 
-  it('measures shortcut and status banners as independent layout owners', async () => {
+  it.each(['EMPTY', 'ERROR'])('measures shortcut and %s banners as independent layout owners', async (phase) => {
     getWindowContext.mockResolvedValue({
-      role: 'query',
-      phase: 'SEARCH_INPUT',
-      platform: 'darwin',
-      shortcut: {
-        registered: false,
-        accelerator: 'CommandOrControl+Shift+Space',
-        message: '全局快捷键注册失败',
-      },
+      ...queryWindow,
+      shortcut: { ...queryShortcut, registered: false, message: '全局快捷键注册失败' },
       snapshot: activeQuerySnapshot(),
-      testHarness: false,
     });
+    if (phase === 'ERROR') copyText.mockResolvedValue({ ok: false, message: '复制失败，请重试' });
     const offsetHeight = vi
       .spyOn(HTMLElement.prototype, 'offsetHeight', 'get')
       .mockImplementation(function measuredHeight(this: HTMLElement) {
@@ -2368,22 +2197,26 @@ describe('QueryApp', () => {
       });
 
     try {
-      const user = userEvent.setup();
-      render(<QueryApp />);
-      expect(await screen.findByTestId('shortcut-fallback')).toBeVisible();
-      activateQueryIfParked();
-      await user.type(screen.getByTestId('question-input'), '今天中午虚构星球食堂有没有排骨汤');
-      await user.click(screen.getByTestId('search-button'));
-      expect(await screen.findByTestId('no-hit')).toBeVisible();
-      expect(screen.getByTestId('shortcut-fallback')).toBeVisible();
+      const user = renderWithUser();
+      expectVisible(await findByTestId('shortcut-fallback'));
+      if (phase === 'ERROR') {
+        await searchCleanser(user);
+        await user.click(firstCopyButton());
+      } else {
+        activateQueryIfParked();
+        await user.type(questionInput(), lunchQuery);
+        await user.click(searchButton());
+      }
+      expectVisible(await findByTestId(phase === 'ERROR' ? 'error-state' : 'no-hit'));
+      expectVisible(getByTestId('shortcut-fallback'));
       await waitFor(() => {
-        const emptyRequest = reportQueryLayout.mock.calls
-          .map(([request]) => request as { phase: string; desiredHeight: number })
+        const layoutRequest = reportQueryLayout.mock.calls
+          .map(([request]) => request)
           .reverse()
-          .find((request) => request.phase === 'EMPTY');
+          .find((request) => request.phase === phase);
         // Intrinsic is 88 + 24 + 80 + 12 = 204. The DOM branch must instead
         // use the lower status-banner edge: 284 - shellTop 40 + 12 = 256.
-        expect(emptyRequest?.desiredHeight).toBe(256);
+        expect(layoutRequest?.desiredHeight).toBe(256);
       });
     } finally {
       boundingClientRect.mockRestore();
@@ -2393,218 +2226,91 @@ describe('QueryApp', () => {
 
   it('keeps manual search usable when getWindowContext rejects', async () => {
     getWindowContext.mockRejectedValueOnce(new Error('window context unavailable'));
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    await waitFor(() => expect(getWindowContext).toHaveBeenCalledTimes(1));
-    expect(screen.queryByTestId('shortcut-fallback')).not.toBeInTheDocument();
+    const user = renderWithUser();
+    await waitFor(() => expectCalls(getWindowContext, 1));
+    expectAbsent('shortcut-fallback');
     await searchCleanser(user, false);
-    expect(screen.getByTestId('copy-button-1')).toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toBeEnabled();
-    expect(reportUiPhase).not.toHaveBeenCalled();
-  });
-
-  it('measures shortcut and ERROR banners as independent layout owners', async () => {
-    getWindowContext.mockResolvedValue({
-      role: 'query',
-      phase: 'SEARCH_INPUT',
-      platform: 'darwin',
-      shortcut: {
-        registered: false,
-        accelerator: 'CommandOrControl+Shift+Space',
-        message: '全局快捷键注册失败',
-      },
-      snapshot: activeQuerySnapshot(),
-      testHarness: false,
-    });
-    copyText.mockResolvedValue({ ok: false, message: '复制失败，请重试' });
-    const offsetHeight = vi
-      .spyOn(HTMLElement.prototype, 'offsetHeight', 'get')
-      .mockImplementation(function measuredHeight(this: HTMLElement) {
-        if (this.classList.contains('query-capsule')) return 88;
-        if (this.classList.contains('shortcut-banner')) return 24;
-        if (this.classList.contains('status-banner')) return 80;
-        return 0;
-      });
-    const domRect = (top: number, bottom: number) => ({
-      x: 0,
-      y: top,
-      top,
-      bottom,
-      left: 0,
-      right: 0,
-      width: 0,
-      height: Math.max(0, bottom - top),
-      toJSON: () => ({}),
-    }) as DOMRect;
-    const boundingClientRect = vi
-      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
-      .mockImplementation(function measuredRect(this: HTMLElement) {
-        if (this.classList.contains('query-shell')) return domRect(40, 40);
-        if (this.classList.contains('shortcut-banner')) return domRect(208, 232);
-        if (this.classList.contains('status-banner')) return domRect(204, 284);
-        return domRect(200, 248);
-      });
-
-    try {
-      const user = userEvent.setup();
-      render(<QueryApp />);
-      expect(await screen.findByTestId('shortcut-fallback')).toBeVisible();
-      await searchCleanser(user);
-      await user.click(screen.getByTestId('copy-button-1'));
-      expect(await screen.findByTestId('error-state')).toBeVisible();
-      expect(screen.getByTestId('shortcut-fallback')).toBeVisible();
-      await waitFor(() => {
-        const errorRequest = reportQueryLayout.mock.calls
-          .map(([request]) => request as { phase: string; desiredHeight: number })
-          .reverse()
-          .find((request) => request.phase === 'ERROR');
-        expect(errorRequest?.desiredHeight).toBe(256);
-      });
-    } finally {
-      boundingClientRect.mockRestore();
-      offsetHeight.mockRestore();
-    }
+    expectPresent(firstCopyButton());
+    expect(questionInput()).toBeEnabled();
+    expectNoCalls(reportUiPhase);
   });
 
   it('starts login from the dashboard entry when unsigned, then opens the dashboard', async () => {
     const user = userEvent.setup();
-    const signedOut = {
-      ok: true as const,
-      enabled: true,
-      signedIn: false,
-      sessionEpoch: 1,
-      userId: null,
-      role: null,
-      authMode: null,
-      expiresAt: null,
-      displayName: null,
-    };
-    const signedIn = {
-      ...signedOut,
-      signedIn: true,
-      sessionEpoch: 2,
-      userId: 'usr_synthetic_agent',
-      role: 'agent' as const,
-      authMode: 'mock' as const,
-      expiresAt: new Date(Date.now() + 900_000).toISOString(),
-      displayName: 'synthetic_agent',
-    };
+    const signedOut = unsignedProductSession();
+    const signedIn = signedInProductAgent(2);
     const pending = deferred<typeof signedIn>();
     const login = vi.fn().mockReturnValue(pending.promise);
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedOut),
-      login,
-      logout: vi.fn(),
-      onSessionChanged: () => () => {},
-    };
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: '登录' });
+    mockProductSession(signedOut, { login });
+    renderQuery();
+    await findByRole('button', { name: '登录' });
 
-    await user.click(screen.getByTestId('open-dashboard'));
-    expect(login).toHaveBeenCalledOnce();
-    expect(openDashboard).not.toHaveBeenCalled();
+    await user.click(getByTestId('open-dashboard'));
+    expectOneCall(login);
+    expectNoCalls(openDashboard);
     await act(async () => pending.resolve(signedIn));
-    await screen.findByRole('button', { name: /· 退出$/ });
-    await waitFor(() => expect(openDashboard).toHaveBeenCalledTimes(1));
+    await findLogout();
+    await waitFor(() => expectCalls(openDashboard, 1));
   });
 
   it('opens the dashboard after an in-flight login when the dashboard entry is clicked second', async () => {
     const user = userEvent.setup();
-    const signedOut = {
-      ok: true as const,
-      enabled: true,
-      signedIn: false,
-      sessionEpoch: 1,
-      userId: null,
-      role: null,
-      authMode: null,
-      expiresAt: null,
-      displayName: null,
-    };
-    const signedIn = {
-      ...signedOut,
-      signedIn: true,
-      sessionEpoch: 2,
-      userId: 'usr_synthetic_agent',
-      role: 'agent' as const,
-      authMode: 'mock' as const,
-      expiresAt: new Date(Date.now() + 900_000).toISOString(),
-      displayName: 'synthetic_agent',
-    };
+    const signedOut = unsignedProductSession();
+    const signedIn = signedInProductAgent(2);
     const pending = deferred<typeof signedIn>();
     const login = vi.fn().mockReturnValue(pending.promise);
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedOut),
-      login,
-      logout: vi.fn(),
-      onSessionChanged: () => () => {},
-    };
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: '登录' });
+    mockProductSession(signedOut, { login });
+    renderQuery();
+    await findByRole('button', { name: '登录' });
 
-    await user.click(screen.getByRole('button', { name: '登录' }));
-    expect(login).toHaveBeenCalledOnce();
-    await user.click(screen.getByTestId('open-dashboard'));
-    expect(login).toHaveBeenCalledOnce();
-    expect(openDashboard).not.toHaveBeenCalled();
+    await user.click(loginButton());
+    expectOneCall(login);
+    await user.click(getByTestId('open-dashboard'));
+    expectOneCall(login);
+    expectNoCalls(openDashboard);
     await act(async () => pending.resolve(signedIn));
-    await waitFor(() => expect(openDashboard).toHaveBeenCalledTimes(1));
+    await waitFor(() => expectCalls(openDashboard, 1));
   });
 
   it('does not open the dashboard when login from the dashboard entry fails', async () => {
     const user = userEvent.setup();
-    const signedOut = {
-      ok: true as const,
-      enabled: true,
-      signedIn: false,
-      sessionEpoch: 1,
-      userId: null,
-      role: null,
-      authMode: null,
-      expiresAt: null,
-      displayName: null,
-    };
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedOut),
+    const signedOut = unsignedProductSession();
+    mockProductSession(signedOut, {
       login: vi.fn().mockRejectedValue(new Error('login window failed')),
-      logout: vi.fn(),
-      onSessionChanged: () => () => {},
-    };
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: '登录' });
+    });
+    renderQuery();
+    await findByRole('button', { name: '登录' });
 
-    await user.click(screen.getByTestId('open-dashboard'));
+    await user.click(getByTestId('open-dashboard'));
     await waitFor(() => expect(window.customerAgent?.product?.login).toHaveBeenCalledOnce());
-    expect(openDashboard).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: '登录' })).toBeInTheDocument();
+    expectNoCalls(openDashboard);
+    expectPresent(loginButton());
   });
 
   it('opens the dashboard without logging in again when already signed in', async () => {
     const user = userEvent.setup();
     connectProduct();
-    render(<QueryApp />);
-    await screen.findByRole('button', { name: /· 退出$/ });
+    await renderSignedInQuery();
     const login = window.customerAgent?.product?.login as ReturnType<typeof vi.fn>;
     login.mockClear();
 
-    await user.click(screen.getByTestId('open-dashboard'));
-    expect(login).not.toHaveBeenCalled();
-    expect(openDashboard).toHaveBeenCalledTimes(1);
+    await user.click(getByTestId('open-dashboard'));
+    expectNoCalls(login);
+    expectCalls(openDashboard, 1);
   });
 
   it('offers a secondary dashboard entry that does not search', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
-    const dashboardEntry = screen.getByTestId('open-dashboard');
+    const user = renderWithUser();
+    const dashboardEntry = getByTestId('open-dashboard');
     expect(dashboardEntry).toHaveAccessibleName('打开运营工作台');
     expect(dashboardEntry).toHaveAttribute('title', '打开运营工作台');
     expect(dashboardEntry).not.toHaveTextContent('工作台');
     expect(dashboardEntry.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
 
     await user.click(dashboardEntry);
-    expect(openDashboard).toHaveBeenCalledTimes(1);
-    expect(copyText).not.toHaveBeenCalled();
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
+    expectCalls(openDashboard, 1);
+    expectNoCalls(copyText);
+    expectAbsent('result-list');
   });
 
   it('keeps query usable and offers retry feedback when dashboard opening fails', async () => {
@@ -2612,194 +2318,110 @@ describe('QueryApp', () => {
     openDashboard
       .mockResolvedValueOnce({ ok: false, message: '工作台未打开，请重试。查询窗口仍保持可用。' })
       .mockResolvedValueOnce({ ok: true });
-    render(<QueryApp />);
+    renderQuery();
 
-    await user.click(screen.getByTestId('open-dashboard'));
-    expect(await screen.findByTestId('error-state')).toHaveTextContent('工作台未打开，请重试');
-    expect(screen.getByTestId('question-input')).toBeVisible();
-    expect(screen.queryByTestId('result-list')).not.toBeInTheDocument();
+    await user.click(getByTestId('open-dashboard'));
+    expectText(await findByTestId('error-state'), '工作台未打开，请重试');
+    expectVisible(questionInput());
+    expectAbsent('result-list');
 
-    await user.click(screen.getByTestId('retry-button'));
-    expect(openDashboard).toHaveBeenCalledTimes(2);
+    await user.click(getByTestId('retry-button'));
+    expectCalls(openDashboard, 2);
     await waitFor(() => {
-      expect(screen.queryByTestId('error-state')).not.toBeInTheDocument();
+      expectAbsent('error-state');
     });
   });
 
   it('does not pretend success when dashboard opening rejects', async () => {
     const user = userEvent.setup();
     openDashboard.mockRejectedValueOnce(new Error('dashboard failed'));
-    render(<QueryApp />);
+    renderQuery();
 
-    await user.click(screen.getByTestId('open-dashboard'));
-    expect(await screen.findByTestId('error-state')).toHaveTextContent('工作台未打开，请重试');
-    expect(screen.getByTestId('question-input')).toBeVisible();
+    await user.click(getByTestId('open-dashboard'));
+    expectText(await findByTestId('error-state'), '工作台未打开，请重试');
+    expectVisible(questionInput());
   });
 
   function openQuerySession(handoffId: number) {
-    const base = createInitialOverlayState({
-      sessionEpoch: 1,
-      generation: 2,
-      windowGeneration: 1,
-      releaseId: 'rel_synthetic',
-    });
-    const snapshot = overlaySnapshot({
-      ...base,
-      phase: 'active',
-      activeSurface: 'query',
-      focusIntent: 'query',
-      handoff: { ...base.handoff, id: handoffId, sequence: handoffId, mode: 'none' },
-    });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'overlay-snapshot', snapshot });
-        listener({
-          type: 'prepare-search',
-          handoffId,
-          anchor: 'left',
-          handoffCenterX: 44,
-          handoffCenterY: 44,
-          viewport: { width: 600, height: 88 },
-          foxVisualTransform: IDENTITY_FOX_VISUAL_TRANSFORM,
-        });
-      }
-    });
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({ type: 'activate-search', handoffId, anchor: 'left', animate: false });
-      }
-    });
+    dispatchOverlay(
+      () => ({ type: 'overlay-snapshot', snapshot: activeQuerySnapshot(handoffId) }),
+      () => ({
+        type: 'prepare-search',
+        handoffId,
+        anchor: 'left',
+        handoffCenterX: 44,
+        handoffCenterY: 44,
+        viewport: { width: 600, height: 88 },
+        foxVisualTransform: IDENTITY_FOX_VISUAL_TRANSFORM,
+      }),
+    );
+    dispatchOverlay(() => ({ type: 'activate-search', handoffId, anchor: 'left', animate: false }));
   }
 
   it('ignores stale layout ACKs from another session and keeps the new session waiting', async () => {
-    const pending = deferred<{
-      ok: boolean;
-      sessionId: number;
-      sequence: number;
-      phase: 'RESULTS';
-      resultCount: 3;
-      height: number;
-      resizeEdge: 'bottom';
-    }>();
-    reportQueryLayout.mockImplementation(() => pending.promise);
-    const user = userEvent.setup();
-    render(<QueryApp />);
+    reportQueryLayout.mockReturnValue(new Promise(() => {}));
+    const user = renderWithUser();
     openQuerySession(4);
     activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '澄芽氨基酸洁面怎么用');
-    await user.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('script-card-1');
+    await user.type(questionInput(), cleanserQuery);
+    await user.click(searchButton());
+    await findByTestId('script-card-1');
     await waitFor(() =>
-      expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'false'),
+      expectShellData('layout-ready', 'false'),
     );
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'query-layout-ack',
-          sessionId: 1,
-          sequence: 1,
-          phase: 'RESULTS',
-          resultCount: 3,
-          height: 620,
-          width: 600,
-          resizeEdge: 'bottom',
-        });
-      }
-    });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'false');
-    expect(screen.getByTestId('query-resize-grip')).not.toHaveAttribute('aria-valuenow', '620');
+    dispatchLayoutAck(1, 1, 620);
+    expectShellData('layout-ready', 'false');
+    expect(resizeGrip()).not.toHaveAttribute('aria-valuenow', '620');
 
     openQuerySession(9);
     activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '澄芽氨基酸洁面怎么用');
-    await user.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('script-card-1');
+    await user.type(questionInput(), cleanserQuery);
+    await user.click(searchButton());
+    await findByTestId('script-card-1');
     await waitFor(() =>
-      expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'false'),
+      expectShellData('layout-ready', 'false'),
     );
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'query-layout-ack',
-          sessionId: 4,
-          sequence: 2,
-          phase: 'RESULTS',
-          resultCount: 3,
-          height: 620,
-          width: 600,
-          resizeEdge: 'bottom',
-        });
-      }
-    });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'false');
+    dispatchLayoutAck(4, 2, 620);
+    expectShellData('layout-ready', 'false');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'query-layout-ack',
-          sessionId: 9,
-          sequence: 3,
-          phase: 'RESULTS',
-          resultCount: 3,
-          height: 430,
-          width: 600,
-          resizeEdge: 'top',
-        });
-      }
-    });
+    dispatchLayoutAck(9, 3, 430, 'RESULTS', 'top');
     await waitFor(() =>
-      expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'true'),
+      expectShellData('layout-ready', 'true'),
     );
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('aria-valuenow', '430');
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('data-edge', 'top');
+    expect(resizeGrip()).toHaveAttribute('aria-valuenow', '430');
+    expect(resizeGrip()).toHaveAttribute('data-edge', 'top');
   });
 
-  it('rejects a second resize pointer, rolls back cancel after height changes, then allows another drag', async () => {
-    let liveHeight = 312;
-    resizeQuery.mockImplementation(async (request: {
-      type: string;
-      sessionId: number;
-      sequence: number;
-      deltaY?: number;
-    }) => {
-      if (request.type === 'update') {
-        liveHeight = 400;
-      }
-      if (request.type === 'cancel') {
-        liveHeight = 312;
-      }
-      return {
-        ok: true,
-        sessionId: request.sessionId,
-        sequence: request.sequence,
-        phase: 'RESULTS' as const,
-        resultCount: 3 as const,
-        height: liveHeight,
-        width: 600,
-        resizeEdge: 'bottom' as const,
-      };
+  function mockPointerResize() {
+    let height = 312;
+    resizeQuery.mockImplementation(async request => {
+      if (request.type === 'update') height = 400;
+      if (request.type === 'cancel') height = 312;
+      return layoutReply({ ...request, phase: 'RESULTS', resultCount: 3 }, height);
     });
-    const user = userEvent.setup();
-    render(<QueryApp />);
+  }
+
+  function captureResizePointers(grip: HTMLElement) {
+    const captured = new Set<number>();
+    Object.assign(grip, {
+      setPointerCapture(id: number) { captured.add(id); },
+      hasPointerCapture(id: number) { return captured.has(id); },
+      releasePointerCapture(id: number) { captured.delete(id); },
+    });
+    return captured;
+  }
+
+  it('rejects a second resize pointer, rolls back cancel after height changes, then allows another drag', async () => {
+    mockPointerResize();
+    const user = renderWithUser();
     openQuerySession(4);
     await searchCleanser(user);
     await waitFor(() =>
-      expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'true'),
+      expectShellData('layout-ready', 'true'),
     );
-    const grip = screen.getByTestId('query-resize-grip');
-    const captured = new Set<number>();
-    Object.assign(grip, {
-      setPointerCapture(id: number) {
-        captured.add(id);
-      },
-      hasPointerCapture(id: number) {
-        return captured.has(id);
-      },
-      releasePointerCapture(id: number) {
-        captured.delete(id);
-      },
-    });
+    const grip = resizeGrip();
+    const captured = captureResizePointers(grip);
     let pendingFrame: FrameRequestCallback | null = null;
     const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
       pendingFrame = callback;
@@ -2830,11 +2452,10 @@ describe('QueryApp', () => {
   });
 
   it('includes the final two-axis pointer movement even when the resize frame has not run', async () => {
-    const user = userEvent.setup();
-    render(<QueryApp />);
+    const user = renderWithUser();
     openQuerySession(4);
     await searchCleanser(user);
-    const corner = screen.getByTestId('query-resize-bottom-right');
+    const corner = getByTestId('query-resize-bottom-right');
     function firePointer(type: string, x: number, y: number, buttons: number) {
       const event = new MouseEvent(type, { bubbles: true, screenX: x, screenY: y, buttons });
       Object.defineProperty(event, 'pointerId', { value: 8 });
@@ -2848,116 +2469,45 @@ describe('QueryApp', () => {
     expect(resizeQuery.mock.calls.filter((call) => call[0].type === 'end')).toHaveLength(1);
   });
 
-  it('applies a matching fallback ACK then lets the next natural layout succeed', async () => {
-    const pending = deferred<{
-      ok: boolean;
-      sessionId: number;
-      sequence: number;
-      phase: 'RESULTS';
-      resultCount: 3;
-      height: number;
-      resizeEdge: 'bottom';
-    }>();
-    reportQueryLayout.mockImplementation(() => pending.promise);
-    const user = userEvent.setup();
-    render(<QueryApp />);
+  it('requests result bounds without a frame and reveals results after a matching ACK', async () => {
+    reportQueryLayout.mockReturnValue(new Promise(() => {}));
+    const user = renderWithUser();
     openQuerySession(4);
     activateQueryIfParked();
-    await user.type(screen.getByTestId('question-input'), '澄芽氨基酸洁面怎么用');
-    await user.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('script-card-3');
-    await waitFor(() =>
-      expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'false'),
-    );
+    await user.type(questionInput(), cleanserQuery);
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(0);
+    try {
+      await user.click(searchButton());
+      await findByTestId('script-card-3');
+      expectShellData('layout-ready', 'false');
+      expect(queryShell()).toHaveClass('is-awaiting-layout');
+      expect(reportQueryLayout).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: 4, sequence: 1, phase: 'RESULTS', resultCount: 3 }),
+      );
+      const request = lastLayoutRequest();
+      expect(reportUiPhase).toHaveBeenLastCalledWith('RESULTS', 3, request.identity);
+    } finally {
+      raf.mockRestore();
+    }
+    dispatchLayoutAck(4, 2, 240, 'EMPTY');
+    expectShellData('layout-ready', 'false');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'query-layout-ack',
-          sessionId: 4,
-          sequence: 2,
-          phase: 'EMPTY',
-          resultCount: 0,
-          height: 240,
-          width: 600,
-          resizeEdge: 'bottom',
-        });
-      }
-    });
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'false');
+    dispatchLayoutAck(4, 2, 430);
+    expectShellData('layout-ready', 'true');
+    expect(queryShell()).not.toHaveClass('is-awaiting-layout');
+    expect(resizeGrip()).toHaveAttribute('aria-valuenow', '430');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'query-layout-ack',
-          sessionId: 4,
-          sequence: 2,
-          phase: 'RESULTS',
-          resultCount: 3,
-          height: 430,
-          width: 600,
-          resizeEdge: 'bottom',
-        });
-      }
-    });
-    await waitFor(() =>
-      expect(screen.getByTestId('query-shell')).toHaveAttribute('data-layout-ready', 'true'),
-    );
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('aria-valuenow', '430');
+    dispatchLayoutAck(4, 2, 620);
+    expect(resizeGrip()).toHaveAttribute('aria-valuenow', '430');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'query-layout-ack',
-          sessionId: 4,
-          sequence: 2,
-          phase: 'RESULTS',
-          resultCount: 3,
-          height: 620,
-          width: 600,
-          resizeEdge: 'bottom',
-        });
-      }
-    });
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('aria-valuenow', '430');
+    dispatchLayoutAck(4, 1, 340);
+    expect(resizeGrip()).toHaveAttribute('aria-valuenow', '430');
 
-    act(() => {
-      for (const listener of commandListeners) {
-        listener({
-          type: 'query-layout-ack',
-          sessionId: 4,
-          sequence: 1,
-          phase: 'RESULTS',
-          resultCount: 3,
-          height: 340,
-          width: 600,
-          resizeEdge: 'bottom',
-        });
-      }
-    });
-    expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('aria-valuenow', '430');
-
-    reportQueryLayout.mockImplementation(async (request: {
-      sessionId: number;
-      sequence: number;
-      phase: 'RESULTS';
-      resultCount: 3;
-    }) => ({
-      ok: true,
-      sessionId: request.sessionId,
-      sequence: request.sequence,
-      phase: request.phase,
-      resultCount: request.resultCount,
-      height: 480,
-      width: 600,
-      resizeEdge: 'bottom' as const,
-    }));
-    await user.click(screen.getByTestId('search-button'));
-    await waitFor(() => expect(reportQueryLayout).toHaveBeenCalled());
-    const nextRequest = reportQueryLayout.mock.calls.at(-1)?.[0] as { sequence: number };
-    expect(nextRequest.sequence).toBe(3);
-    await waitFor(() =>
-      expect(screen.getByTestId('query-resize-grip')).toHaveAttribute('aria-valuenow', '480'),
+    reportQueryLayout.mockImplementation(async request => layoutReply(request, 480));
+    await user.click(searchButton());
+    await waitFor(() => expect(resizeGrip()).toHaveAttribute('aria-valuenow', '480'));
+    expect(reportQueryLayout).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sessionId: 4, sequence: 3, phase: 'RESULTS', resultCount: 3 }),
     );
   });
 
@@ -2965,46 +2515,12 @@ describe('QueryApp', () => {
     { buttons: 1, operation: 'cancel', height: 312 },
     { buttons: 0, operation: 'end', height: 400 },
   ] as const)('finishes a resize with $operation when capture is lost with buttons=$buttons', async ({ buttons, operation, height }) => {
-    let liveHeight = 312;
-    resizeQuery.mockImplementation(async (request: {
-      type: string;
-      sessionId: number;
-      sequence: number;
-    }) => {
-      if (request.type === 'update') {
-        liveHeight = 400;
-      }
-      if (request.type === 'cancel') {
-        liveHeight = 312;
-      }
-      return {
-        ok: true,
-        sessionId: request.sessionId,
-        sequence: request.sequence,
-        phase: 'RESULTS' as const,
-        resultCount: 3 as const,
-        height: liveHeight,
-        width: 600,
-        resizeEdge: 'bottom' as const,
-      };
-    });
-    const user = userEvent.setup();
-    render(<QueryApp />);
+    mockPointerResize();
+    const user = renderWithUser();
     openQuerySession(4);
     await searchCleanser(user);
-    const grip = screen.getByTestId('query-resize-grip');
-    const captured = new Set<number>();
-    Object.assign(grip, {
-      setPointerCapture(id: number) {
-        captured.add(id);
-      },
-      hasPointerCapture(id: number) {
-        return captured.has(id);
-      },
-      releasePointerCapture(id: number) {
-        captured.delete(id);
-      },
-    });
+    const grip = resizeGrip();
+    const captured = captureResizePointers(grip);
     let pendingFrame: FrameRequestCallback | null = null;
     const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
       pendingFrame = callback;
@@ -3036,44 +2552,254 @@ describe('QueryApp', () => {
     expect(resizeQuery.mock.calls.filter((call) => call[0].type === 'begin')).toHaveLength(2);
     raf.mockRestore();
   });
-  function connectFaqQuery() {
-    connectProduct();
-    const context = { ok: true as const, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' };
-    const access = vi.fn().mockResolvedValue(context);
-    const search = vi.fn().mockResolvedValue({ ok: true, rows: [] });
-    const copy = vi.fn().mockResolvedValue({ ok: true, copied: true });
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn(), access, selectConditions: vi.fn(), selectShop: vi.fn(), search,
-      copy, cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }), onInvalidated: () => () => {},
-    };
-    return { access, search, copy };
+  function faqContext(overrides: Partial<IntakeQueryContext> = {}) {
+    return { ok: true as const, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a', ...overrides };
   }
 
-  function faqRow(rank: IntakeQueryRow['rank'], riskNote = ''): IntakeQueryRow {
+  function mockFaqQuery(mode = vi.fn<IntakeQueryApi['mode']>().mockResolvedValue({ ok: true, enabled: true })) {
+    const mocks = {
+      mode,
+      access: vi.fn<IntakeQueryApi['access']>().mockResolvedValue(faqContext()),
+      selectConditions: vi.fn(),
+      selectShop: vi.fn<IntakeQueryApi['selectShop']>(),
+      search: vi.fn<IntakeQueryApi['search']>(),
+      copy: vi.fn<IntakeQueryApi['copy']>(),
+      cancel: vi.fn<IntakeQueryApi['cancel']>().mockResolvedValue({ ok: true, cancelled: true }),
+    };
+    const api: IntakeQueryApi & typeof mocks = { ...mocks, onInvalidated: () => () => {} };
+    window.customerAgent!.intakeQuery = api;
+    return api;
+  }
+
+  function connectFaqQuery() {
+    connectProduct();
+    const api = mockFaqQuery(vi.fn());
+    api.search.mockResolvedValue(faqSearchReply());
+    api.copy.mockResolvedValue({ ok: true, copied: true });
+    return api;
+  }
+
+  function faqSignedIn() {
     return {
-      kind: 'intake', key: `faq-key-${rank}`, rank, title: `合成标题 ${rank}`,
-      answerText: `合成正文 ${rank}\n保留换行`, applicabilityNote: '只用于合成演示', riskNote,
-      releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z',
+      ok: true, enabled: true, signedIn: true, sessionEpoch: 1, userId: 'synthetic', role: 'agent',
+      authMode: 'mock', expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席',
+    } as const;
+  }
+
+  function mockFaqProduct(session = faqSignedIn()) {
+    const onSessionChanged: ProductSessionApi['onSessionChanged'] = () => () => {};
+    const product = {
+      sessionStatus: vi.fn().mockResolvedValue(session),
+      login: vi.fn(),
+      logout: vi.fn(),
+      currentNotice: vi.fn(),
+      decideNotice: vi.fn(),
+      onSessionChanged,
+    };
+    window.customerAgent!.product = product;
+    return product;
+  }
+
+  const faqNoticeDecidedAt = '2026-01-01T00:00:00Z';
+
+  function acceptedFaqNotice() {
+    return { ok: true, sessionEpoch: 1, version: 'v1', decision: 'accepted', decided_at: faqNoticeDecidedAt } as const;
+  }
+
+  function faqNotice(decision: 'accepted' | null) {
+    return {
+      ok: true, sessionEpoch: 1, decision, decided_at: decision ? faqNoticeDecidedAt : null,
+      notice: { version: 'v1', content: '合成告知', content_hash: 'a'.repeat(64), published_at: '2026-01-01T00:00:00Z' },
     };
   }
+
+  function mockFaqProductWithNotice(decision: 'accepted' | null, session = faqSignedIn()) {
+    const product = mockFaqProduct(session);
+    product.currentNotice.mockResolvedValue(faqNotice(decision));
+    if (decision === null) product.decideNotice.mockResolvedValue(acceptedFaqNotice());
+    return product;
+  }
+
+  function captureFaqInvalidation(api: IntakeQueryApi) {
+    let invalidate: (event: IntakeQueryInvalidationEvent) => void = () => {};
+    api.onInvalidated = listener => { invalidate = listener; return () => {}; };
+    return (event: IntakeQueryInvalidationEvent) => invalidate(event);
+  }
+
+  function captureFaqSopCandidates(api: IntakeQueryApi) {
+    let receive: (event: IntakeSopCandidatesEvent) => void = () => {};
+    api.onSopCandidates = listener => { receive = listener; return () => {}; };
+    return (event: IntakeSopCandidatesEvent) => act(() => receive(event));
+  }
+
+  function renderFaqQuery() {
+    render(<QueryApp intake />);
+    activateQuery();
+  }
+
+  async function renderFaqQueryWithAccess(access: IntakeQueryApi['access']) {
+    renderFaqQuery();
+    await waitFor(() => expectOneCall(access));
+  }
+
+  async function renderReadyFaqQuery() {
+    renderFaqQuery();
+    await waitForFaqSearchEnabled();
+  }
+
+  function waitForFaqSearchEnabled() {
+    return waitFor(() => expect(searchButton()).toBeEnabled());
+  }
+
+  function customerQuestion() {
+    return screen.getByRole<HTMLInputElement>('textbox', { name: '客户问题' });
+  }
+
+  async function submitFaqQuestion(user: ReturnType<typeof userEvent.setup>, question = sampleQuery) {
+    const input = customerQuestion();
+    await user.type(input, `${question}{Enter}`);
+    return input;
+  }
+
+  function clickFaqSearch(user: ReturnType<typeof userEvent.setup>, question: string) {
+    changeQuestion(question);
+    return user.click(searchButton());
+  }
+
+  function faqSearchContextId(search: ReturnType<typeof mockFaqQuery>['search'], index = 0) {
+    return search.mock.calls[index][0].contextId;
+  }
+
+  function faqSearchReply(...rows: IntakeQueryRow[]) {
+    return { ok: true as const, rows };
+  }
+
+  function faqRow(rank: IntakeQueryRow['rank'], overrides: Partial<Omit<IntakeQueryRow, 'kind' | 'rank'>> = {}): IntakeQueryRow {
+    return {
+      kind: 'intake', key: `faq-key-${rank}`, rank, title: `合成标题 ${rank}`,
+      answerText: `合成正文 ${rank}\n保留换行`, applicabilityNote: '只用于合成演示', riskNote: '',
+      releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z', ...overrides,
+    };
+  }
+
+  it.each(['applied', 'pending'])('keeps new FAQ cards waiting with a %s placeholder layout', async (placeholderState) => {
+    const user = userEvent.setup();
+    const { copy, search } = connectFaqQuery();
+    const reply = deferred<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>();
+    search.mockReturnValue(reply.promise);
+    reportQueryLayout.mockReturnValue(new Promise(() => {}));
+    render(<QueryApp intake />);
+    await waitForInitialSnapshot();
+    await waitForFaqSearchEnabled();
+    await clickFaqSearch(user, '合成问句');
+
+    function projectLayout(request: QueryLayoutRequest, ackSequence: number, height: number, sequence = ackSequence) {
+      const base = activeQuerySnapshot();
+      dispatchOverlay(() => ({
+        type: 'overlay-snapshot',
+        snapshot: {
+          ...base, contentPhase: 'RESULTS', resultCount: request.resultCount,
+          contentRevision: request.identity.contentRevision,
+          layout: { ...base.layout, handoffId: request.sessionId, sequence, ackSequence,
+            desiredHeight: request.desiredHeight, appliedSize: height ? { width: 600, height } : null },
+        },
+      }));
+    }
+    await waitFor(() => expect(reportQueryLayout).toHaveBeenCalledWith(expect.objectContaining({ resultCount: 0 })));
+    expect(screen.queryByTestId('query-resize-grip')).toBeNull();
+    const placeholder = lastLayoutRequest();
+    const shell = queryShell();
+    if (placeholderState === 'applied') {
+      projectLayout(placeholder, placeholder.sequence, 240);
+      expectShellData('layout-ready', 'true', shell);
+      expectShellData('query-height', '240', shell);
+    } else {
+      projectLayout(placeholder, placeholder.sequence - 1, 0);
+    }
+
+    await act(async () => reply.resolve(faqSearchReply(faqRow(1), faqRow(2), faqRow(3))));
+    expectPresent(getByTestId('script-card-3'));
+    const result = lastLayoutRequest();
+    expect(result).toMatchObject({ resultCount: 3, sequence: placeholder.sequence + 1 });
+    if (placeholderState === 'pending') projectLayout(placeholder, placeholder.sequence, 240);
+    projectLayout(result, placeholder.sequence, 240);
+    expect(shell).toHaveClass('is-awaiting-layout');
+    expectShellData('layout-ready', 'false', shell);
+    projectLayout(result, placeholder.sequence, 240, result.sequence);
+    await waitFor(() => expect(getByTestId('result-pane')).toHaveFocus());
+    expectShellData('layout-ready', 'false', shell);
+    await user.keyboard('1');
+    expectNoCalls(copy);
+
+    projectLayout(result, result.sequence, 620);
+    expectShellData('query-height', '620', shell);
+    expectShellData('layout-ready', 'true', shell);
+    expect(shell).not.toHaveClass('is-awaiting-layout');
+    expect(firstCopyButton()).toBeEnabled();
+    expectPresent(resizeGrip());
+    projectLayout(result, placeholder.sequence, 240);
+    expectShellData('query-height', '620', shell);
+    await user.keyboard('1');
+    expect(copy).toHaveBeenCalledExactlyOnceWith({ key: 'faq-key-1' });
+  });
+
+  it.each([true, false])('shows the empty FAQ scope and clears only active FAQ filters (%s)', async filtered => {
+    const user = userEvent.setup();
+    const api = connectFaqQuery();
+    const menu = { ...faqContext({ products: [{ id: 'p', label: '商品甲' }], productIds: filtered ? ['p'] : [] }),
+      workflow: { faqAvailable: true, filters: { products: [], productIds: [],
+        scenarios: [{ id: 's', label: '场景乙' }], scenarioIds: ['s'] } } };
+    api.access.mockResolvedValue(menu);
+    api.selectConditions.mockResolvedValue({ ...menu, productIds: [] });
+    api.search.mockResolvedValueOnce({ ok: true, rows: [], emptyScope: true });
+    const sendCandidates = captureFaqSopCandidates(api);
+    await renderFaqQueryWithAccess(api.access);
+    await clickFaqSearch(user, '原合成问题');
+    const message = await findByTestId('no-hit');
+    expectText(message, '当前查询范围内没有可用话术');
+    expectText(message, '联系话术师');
+    expect(within(message).queryByRole('button', { name: '修改问句' })).toBeNull();
+    if (!filtered) {
+      expect(within(message).queryByRole('button', { name: '清除话术筛选' })).toBeNull();
+      expectNoCalls(api.selectConditions);
+      return;
+    }
+    expect(api.search).toHaveBeenCalledExactlyOnceWith({ queryText: '原合成问题', contextId: expect.any(String) });
+    const contextId = faqSearchContextId(api.search);
+    sendCandidates({ contextId, candidates: [{ key: '29454f4e-75cf-4d3c-a64a-90e8d161806e', label: '合成换货流程' }] });
+    expectVisible(await findByRole('button', { name: '合成换货流程' }));
+    await user.click(buttonNamed('清除话术筛选'));
+    expect(api.selectConditions).toHaveBeenCalledExactlyOnceWith({ productIds: [], scenarioIds: [] });
+    expectOneCall(api.search);
+    expectNoCalls(api.copy);
+    expectFocus(questionInput());
+    expectValue(questionInput(), '原合成问题');
+    expectVisible(await findByTestId('intake-query-filters'));
+    expect(screen.getByRole('combobox')).toHaveValue('shop-a');
+    expectVisible(screen.getByText('SOP 场景 · 已选 1'));
+    expect(screen.queryByRole('button', { name: '合成换货流程' })).toBeNull();
+    expectAbsent('no-hit');
+    await user.keyboard('{Enter}');
+    expectText(await findByTestId('no-hit'), '没找到可用话术');
+    expectVisible(buttonNamed('修改问句'));
+    expect(api.search).toHaveBeenCalledTimes(2);
+  });
 
   it('selects the original FAQ question after no hit and awaits an explicit resubmission', async () => {
     const user = userEvent.setup();
     const { access, search } = connectFaqQuery();
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    const input = screen.getByRole<HTMLInputElement>('textbox', { name: '客户问题' });
-    await user.type(input, '原合成问题{Enter}');
-    const noHit = await screen.findByTestId('no-hit');
+    await renderFaqQueryWithAccess(access);
+    const input = await submitFaqQuestion(user, '原合成问题');
+    const noHit = await findByTestId('no-hit');
     expect(noHit).not.toHaveTextContent(/升级|转交/);
     await user.click(within(noHit).getByRole('button', { name: '修改问句' }));
-    expect(input).toHaveFocus();
+    expectFocus(input);
     expect(input.selectionStart).toBe(0);
     expect(input.selectionEnd).toBe('原合成问题'.length);
-    expect(search).toHaveBeenCalledOnce();
+    expectOneCall(search);
     await user.keyboard('新合成问题');
-    expect(input).toHaveValue('新合成问题');
-    expect(search).toHaveBeenCalledOnce();
+    expectValue(input, '新合成问题');
+    expectOneCall(search);
     await user.keyboard('{Enter}');
     expect(search.mock.calls.map(([request]) => request.queryText)).toEqual(['原合成问题', '新合成问题']);
   });
@@ -3081,12 +2807,11 @@ describe('QueryApp', () => {
   it.each(['explicit button', 'numeric shortcut'] as const)('uses the %s for the appropriate FAQ row', async method => {
     const user = userEvent.setup();
     const { access, search, copy } = connectFaqQuery();
-    search.mockResolvedValue({ ok: true, rows: [faqRow(1, '先停手并确认'), faqRow(2)] });
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    await user.type(screen.getByRole('textbox', { name: '客户问题' }), '合成问题{Enter}');
-    const risky = await screen.findByTestId('script-card-1');
-    const safe = screen.getByTestId('script-card-2');
+    search.mockResolvedValue(faqSearchReply(faqRow(1, { riskNote: '先停手并确认' }), faqRow(2)));
+    await renderFaqQueryWithAccess(access);
+    await submitFaqQuestion(user, '合成问题');
+    const risky = await findByTestId('script-card-1');
+    const safe = getByTestId('script-card-2');
     const riskButton = within(risky).getByRole('button', { name: '复制话术' });
     const warning = within(risky).getByText('风险提示：先停手并确认');
     const applicability = within(risky).getByText('适用说明：只用于合成演示');
@@ -3095,147 +2820,143 @@ describe('QueryApp', () => {
     expect(riskButton).toHaveAccessibleDescription('风险提示：先停手并确认 适用说明：只用于合成演示');
     expect(risky.querySelector('kbd')).toBeNull();
     expect(riskButton).not.toHaveAttribute('aria-keyshortcuts');
-    expect(safe.querySelector('kbd')).toHaveTextContent('2');
+    expectText(safe.querySelector('kbd'), '2');
     expect(within(safe).getByRole('button', { name: '复制话术' })).toHaveAttribute('aria-keyshortcuts', '2');
-    expect(screen.getByText('2 条 · 按 2 复制')).toBeVisible();
-    const pane = screen.getByTestId('result-pane');
-    await waitFor(() => expect(pane).toHaveFocus());
-    fireEvent.keyDown(pane, { key: '1', code: 'Digit1' });
-    expect(copy).not.toHaveBeenCalled();
+    expectVisible(getByText('2 条 · 按 2 复制'));
+    const pane = getByTestId('result-pane');
+    await waitFor(() => {
+      expectFocus(pane);
+      expect(queryShell().dataset.layoutReady).toBe('true');
+    });
+    keyDown(pane, { key: '1', code: 'Digit1' });
+    expectNoCalls(copy);
     if (method === 'explicit button') {
       riskButton.focus();
       await user.keyboard('{Enter}');
     } else {
-      fireEvent.keyDown(pane, { key: '2', code: 'Digit2' });
+      keyDown(pane, { key: '2', code: 'Digit2' });
     }
-    expect(await screen.findByTestId('toast')).toHaveTextContent(/^已复制$/);
+    expectText(await findByTestId('toast'), /^已复制$/);
     expect(copy).toHaveBeenCalledExactlyOnceWith({ key: method === 'explicit button' ? 'faq-key-1' : 'faq-key-2' });
-    expect(copyText).not.toHaveBeenCalled();
+    expectNoCalls(copyText);
   });
 
   it.each(['CLIPBOARD_FAILED', 'STALE'] as const)('recovers a FAQ copy from %s using only its applicable action', async code => {
     const user = userEvent.setup();
     const { access, search, copy } = connectFaqQuery();
-    search.mockResolvedValue({ ok: true, rows: [faqRow(1)] });
+    search.mockResolvedValue(faqSearchReply(faqRow(1)));
     copy.mockResolvedValueOnce(intakeQueryFailure(code));
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    await user.type(screen.getByRole('textbox', { name: '客户问题' }), '合成问题{Enter}');
-    await user.click(await screen.findByTestId('copy-button-1'));
-    const error = await screen.findByTestId('error-state');
-    expect(screen.queryByTestId('toast')).not.toBeInTheDocument();
+    await renderFaqQueryWithAccess(access);
+    await submitFaqQuestion(user, '合成问题');
+    await user.click(await findFirstCopy());
+    const error = await findByTestId('error-state');
+    expectAbsent('toast');
     if (code === 'STALE') {
-      expect(screen.queryByTestId('answer-text-1')).not.toBeInTheDocument();
+      expectAbsent('answer-text-1');
     }
     await user.click(within(error).getByRole('button', { name: '重试' }));
     if (code === 'CLIPBOARD_FAILED') {
-      await screen.findByTestId('toast');
-      expect(search).toHaveBeenCalledOnce();
+      await findByTestId('toast');
+      expectOneCall(search);
       expect(copy.mock.calls).toEqual([[{ key: 'faq-key-1' }], [{ key: 'faq-key-1' }]]);
     } else {
-      await screen.findByTestId('answer-text-1');
-      expect(search).toHaveBeenCalledTimes(2);
-      expect(copy).toHaveBeenCalledOnce();
+      await findByTestId('answer-text-1');
+      expectCalls(search, 2);
+      expectOneCall(copy);
     }
-    expect(access).toHaveBeenCalledOnce();
+    expectOneCall(access);
   });
 
   it('validates an editable FAQ question in place and submits exactly 500 Unicode characters', async () => {
     const user = userEvent.setup();
     const { access, search } = connectFaqQuery();
-    render(<QueryApp intake />); activateQuery();
+    renderFaqQuery();
     await waitFor(() => expect(access).toHaveBeenCalled());
-    const input = screen.getByRole('textbox', { name: '客户问题' });
-    const submit = screen.getByRole('button', { name: '查询' });
-    const scope = screen.getByRole('button', { name: '查询范围' });
+    const input = customerQuestion();
+    const submit = buttonNamed('查询');
+    const scope = scopeButton();
     const spaces = '\u3000  ';
     await user.type(input, `${spaces}{Enter}`);
     expect(input).toHaveAccessibleDescription(EMPTY_QUERY_MESSAGE);
-    expect(input).toHaveFocus();
-    expect(input).toHaveValue(spaces);
-    expect(screen.queryByTestId('retry-button')).not.toBeInTheDocument();
+    expectFocus(input);
+    expectValue(input, spaces);
+    expectAbsent('retry-button');
 
     const valid = '𠮷'.repeat(500);
     const tooLong = `${valid}啊`;
     await user.paste(tooLong);
     await user.click(submit);
     expect(input).toHaveAccessibleDescription('请输入最多 500 字的客户问题。');
-    expect(input).toHaveValue(`${spaces}${tooLong}`);
-    expect(input).toHaveFocus();
-    expect(screen.queryByTestId('retry-button')).not.toBeInTheDocument();
-    expect(search).not.toHaveBeenCalled();
+    expectValue(input, `${spaces}${tooLong}`);
+    expectFocus(input);
+    expectAbsent('retry-button');
+    expectNoCalls(search);
 
     await user.keyboard('{End}{Backspace}');
     expect(input).not.toHaveAttribute('aria-invalid');
     fireEvent.compositionStart(input);
     await user.keyboard('{Enter}');
-    expect(search).not.toHaveBeenCalled();
+    expectNoCalls(search);
     fireEvent.compositionEnd(input);
     await user.keyboard('{Enter}');
     await waitFor(() => expect(search).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ queryText: valid })));
-    await screen.findByTestId('no-hit');
-    expect(screen.queryByTestId('intake-query-filters')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '查询范围' })).toBe(scope);
-    expect(scope).toHaveTextContent('shop-a');
+    await findByTestId('no-hit');
+    expectAbsent('intake-query-filters');
+    expect(scopeButton()).toBe(scope);
+    expectText(scope, 'shop-a');
 
-    fireEvent.change(input, { target: { value: spaces } });
+    change(input, { target: { value: spaces } });
     await user.click(submit);
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'SEARCH_INPUT');
-    expect(screen.queryByTestId('result-pane')).not.toBeInTheDocument();
+    expectShellData('phase', 'SEARCH_INPUT');
+    expectAbsent('result-pane');
     await user.click(scope);
     await user.click(submit);
-    expect(screen.getByTestId('intake-query-filters')).toHaveAttribute('data-open', 'true');
+    expect(getByTestId('intake-query-filters')).toHaveAttribute('data-open', 'true');
     expect(input).toHaveAccessibleDescription(EMPTY_QUERY_MESSAGE);
-    expect(search).toHaveBeenCalledOnce();
+    expectOneCall(search);
 
-    act(() => {
-      for (const listener of commandListeners) listener({ type: 'clear-content' });
-    });
+    dispatchOverlay(() => ({ type: 'clear-content' }));
     expect(scope).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByTestId('intake-query-filters')).not.toBeInTheDocument();
+    expectAbsent('intake-query-filters');
     await user.click(scope);
-    expect(scope).toHaveFocus();
-    expect(screen.getByRole('combobox', { name: '当前店铺' })).toBeVisible();
-    expect(input).toHaveValue(spaces);
-    expect(search).toHaveBeenCalledOnce();
+    expectFocus(scope);
+    expectVisible(getByRole('combobox', { name: '当前店铺' }));
+    expectValue(input, spaces);
+    expectOneCall(search);
   });
 
   it.each(['UNAVAILABLE', 'EXPIRED'] as const)('offers the recovery for a FAQ search that returns %s', async code => {
     const user = userEvent.setup();
     const { access, search } = connectFaqQuery();
     search.mockResolvedValueOnce(intakeQueryFailure(code));
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    const input = screen.getByRole('textbox', { name: '客户问题' });
-    await user.type(input, '合成客户问题{Enter}');
-    const warning = await screen.findByTestId('error-state');
+    await renderFaqQueryWithAccess(access);
+    const input = await submitFaqQuestion(user);
+    const warning = await findByTestId('error-state');
     if (code === 'EXPIRED') {
       await user.click(within(warning).getByRole('button', { name: '刷新店铺' }));
-      await waitFor(() => expect(access).toHaveBeenCalledTimes(2));
-      expect(search).toHaveBeenCalledOnce();
-      expect(input).toHaveFocus();
+      await waitFor(() => expectCalls(access, 2));
+      expectOneCall(search);
+      expectFocus(input);
       await user.keyboard('{Enter}');
     } else {
       await user.click(within(warning).getByRole('button', { name: '重试' }));
-      expect(access).toHaveBeenCalledOnce();
+      expectOneCall(access);
     }
-    await screen.findByTestId('no-hit');
-    expect(input).toHaveValue('合成客户问题');
-    expect(search.mock.calls.map(([request]) => request.queryText)).toEqual(['合成客户问题', '合成客户问题']);
+    await findByTestId('no-hit');
+    expectValue(input, sampleQuery);
+    expect(search.mock.calls.map(([request]) => request.queryText)).toEqual([sampleQuery, sampleQuery]);
   });
 
   it('offers login when the FAQ search refusal arrives before the session event', async () => {
     const user = userEvent.setup();
     const { access, search } = connectFaqQuery();
     search.mockResolvedValueOnce(intakeQueryFailure('UNAUTHORIZED'));
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    const input = screen.getByRole('textbox', { name: '客户问题' });
-    await user.type(input, '合成客户问题{Enter}');
-    const login = await screen.findByRole('button', { name: '登录' });
+    await renderFaqQueryWithAccess(access);
+    const input = await submitFaqQuestion(user);
+    const login = await findByRole('button', { name: '登录' });
     expect(input).toHaveAccessibleDescription('登录已失效，请重新登录');
-    expect(input).toHaveValue('合成客户问题');
-    expect(screen.queryByTestId('retry-button')).not.toBeInTheDocument();
+    expectValue(input, sampleQuery);
+    expectAbsent('retry-button');
     await user.click(login);
     expect(window.customerAgent?.product?.login).toHaveBeenCalledOnce();
   });
@@ -3259,130 +2980,118 @@ describe('QueryApp', () => {
     let changeSession: (state: SessionResult) => void = () => {};
     product.onSessionChanged = listener => { changeSession = listener; return () => {}; };
     product.login = vi.fn()
-      .mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: '服务暂不可用，请重试', sessionEpoch: signedOut.sessionEpoch })
+      .mockResolvedValueOnce({ ok: false, code: 'UNAVAILABLE', message: serviceError, sessionEpoch: signedOut.sessionEpoch })
       .mockResolvedValueOnce(relogged);
     product.logout = vi.fn().mockReturnValue(pendingLogout.promise);
-    search.mockResolvedValueOnce({ ok: true, rows: [{ kind: 'intake', key: 'first', rank: 1, title: '合成标题',
-      answerText: '合成正文', applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' }] });
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    const input = screen.getByRole('textbox', { name: '客户问题' });
-    await user.type(input, '合成客户问题{Enter}');
-    const copy = await screen.findByTestId('copy-button-1');
-    expect(screen.getByRole('button', manual)).toBeVisible();
+    search.mockResolvedValueOnce(faqSearchReply(faqRow(1, { key: 'first', title: '合成标题', answerText: '合成正文', applicabilityNote: '' })));
+    await renderFaqQueryWithAccess(access);
+    const input = await submitFaqQuestion(user);
+    const copy = await findFirstCopy();
+    expectVisible(getByRole('button', manual));
     copy.focus();
     act(() => changeSession(signedOut));
-    expect(screen.queryByText('合成正文')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
+    expectTextAbsent('合成正文');
+    expectAbsent(firstCopyId);
     expect(screen.queryByRole('button', manual)).not.toBeInTheDocument();
-    expect(screen.getByTestId('query-shell')).toHaveAttribute('data-phase', 'SEARCH_INPUT');
-    expect(screen.queryByTestId('result-pane')).not.toBeInTheDocument();
-    expect(input).toHaveFocus();
-    expect(input).toHaveValue('合成客户问题');
+    expectShellData('phase', 'SEARCH_INPUT');
+    expectAbsent('result-pane');
+    expectFocus(input);
+    expectValue(input, sampleQuery);
     act(() => changeSession(signedOut));
     expect(input).toHaveAccessibleDescription('登录已失效，请重新登录');
 
-    await user.click(screen.getByRole('button', { name: '登录' }));
-    expect(await screen.findByTestId('session-notice-failed')).toHaveTextContent('服务暂不可用，请重试');
-    await user.click(screen.getByRole('button', { name: '登录' }));
-    expect(await screen.findByTestId('session-notice-success')).toHaveTextContent('登录成功');
+    await user.click(loginButton());
+    expectText(await findByTestId('session-notice-failed'), serviceError);
+    await user.click(loginButton());
+    expectText(await findByTestId(sessionReady), '登录成功');
     expect(screen.queryByRole('button', manual)).not.toBeInTheDocument();
     await act(async () => reloggedCapability.resolve(true));
-    expect(screen.getByRole('button', manual)).toBeVisible();
-    expect(input).toHaveFocus();
-    expect(input).toHaveValue('合成客户问题');
-    expect(search).toHaveBeenCalledOnce();
+    expectVisible(getByRole('button', manual));
+    expectFocus(input);
+    expectValue(input, sampleQuery);
+    expectOneCall(search);
 
     sopOpen.mockRejectedValueOnce(new Error('Synthetic window open failure'));
-    await user.click(screen.getByRole('button', manual));
-    expect(await screen.findByText('流程没有打开，请重试。')).toBeVisible();
-    expect(screen.queryByTestId('session-notice-success')).not.toBeInTheDocument();
+    await user.click(getByRole('button', manual));
+    expectVisible(await findByText('流程没有打开，请重试。'));
+    expectAbsent(sessionReady);
 
-    await user.click(screen.getByRole('button', { name: /· 退出$/ }));
+    await user.click(buttonNamed(/· 退出$/));
     act(() => changeSession(logout));
-    expect(screen.queryByTestId('session-notice-expired')).not.toBeInTheDocument();
+    expectAbsent('session-notice-expired');
     await act(async () => pendingLogout.resolve(logout));
-    await waitFor(() => expect(screen.getByRole('button', { name: '登录' })).toBeVisible());
+    await waitFor(() => expect(loginButton()).toBeVisible());
     act(() => changeSession(logout));
-    expect(screen.queryByTestId('session-notice-expired')).not.toBeInTheDocument();
-    expect(input).toHaveValue('合成客户问题');
+    expectAbsent('session-notice-expired');
+    expectValue(input, sampleQuery);
   });
 
   it('refreshes failed FAQ shop discovery without submitting the question again', async () => {
     const user = userEvent.setup();
     connectProduct();
-    const context = { ok: true as const, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' };
-    const access = vi.fn()
-      .mockResolvedValueOnce({ ok: false, code: 'FORBIDDEN', message: '店铺读取失败。' })
-      .mockResolvedValue(context);
-    const search = vi.fn().mockResolvedValue({ ok: true, rows: [] });
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn(), access, selectConditions: vi.fn(), selectShop: vi.fn(), search,
-      copy: vi.fn(), cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }), onInvalidated: () => () => {},
-    };
-    render(<QueryApp intake />);
-    activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    const input = screen.getByTestId('question-input');
+    const { access, search } = mockFaqQuery(vi.fn());
+    access.mockResolvedValueOnce({ ok: false, code: 'FORBIDDEN', message: '店铺读取失败。' });
+    search.mockResolvedValue(faqSearchReply());
+    await renderFaqQueryWithAccess(access);
+    const input = questionInput();
     await user.type(input, '合成客户问题{Enter}');
-    const error = await screen.findByTestId('error-state');
-    expect(error).toHaveTextContent('店铺读取失败。');
+    const error = await findByTestId('error-state');
+    expectText(error, '店铺读取失败。');
     await user.click(within(error).getByRole('button', { name: '刷新店铺' }));
-    await waitFor(() => expect(access).toHaveBeenCalledTimes(2));
-    expect(search).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    expect(input).toHaveValue('合成客户问题');
-    await user.click(screen.getByTestId('search-button'));
-    await waitFor(() => expect(search).toHaveBeenCalledOnce());
+    await waitFor(() => expectCalls(access, 2));
+    expectNoCalls(search);
+    await waitForFaqSearchEnabled();
+    expectValue(input, sampleQuery);
+    await user.click(searchButton());
+    await waitFor(() => expectOneCall(search));
   });
 
   it('keeps a selected scope readable when folded and offers refresh when its qualification expires', async () => {
     vi.useFakeTimers();
-    const { access, search } = connectFaqQuery();
-    const context = { ok: true, ...emptyIntakeQueryContext(), shopId: 'shop-a', shops: ['shop-a'],
-      validUntil: new Date(Date.now() + 5_000).toISOString(), products: [{ id: 'product-a', label: '合成商品' }] };
+    const { access, search, selectConditions } = connectFaqQuery();
+    const context = faqContext({
+      validUntil: new Date(Date.now() + 5_000).toISOString(), products: [{ id: 'product-a', label: '合成商品' }],
+    });
     access.mockResolvedValueOnce(context);
-    const api = window.customerAgent?.intakeQuery;
-    if (!api) throw new Error('Missing synthetic query fixture');
-    api.selectConditions = vi.fn().mockResolvedValue({ ...context, productIds: ['product-a'] });
+    selectConditions.mockResolvedValue({ ...context, productIds: ['product-a'] });
     try {
-      render(<QueryApp intake />); activateQuery();
+      renderFaqQuery();
       await act(async () => {});
-      const scope = screen.getByRole('button', { name: '查询范围' });
-      const input = screen.getByTestId('question-input');
-      fireEvent.change(input, { target: { value: '合成问句' } });
-      expect(scope).toHaveTextContent('shop-a');
+      const scope = scopeButton();
+      const input = questionInput();
+      change(input, { target: { value: '合成问句' } });
+      expectText(scope, 'shop-a');
       expect(scope).not.toHaveTextContent('+');
       expect(scope).toHaveAccessibleDescription('shop-a · 商品全部 · 场景全部');
       fireEvent.pointerDown(scope);
-      fireEvent.click(scope);
+      click(scope);
       await act(async () => { await vi.advanceTimersByTimeAsync(20); });
-      expect(screen.getByRole('button', { name: '查询范围' })).toBe(scope);
-      expect(scope).toHaveFocus();
+      expect(scopeButton()).toBe(scope);
+      expectFocus(scope);
       expect(scope).toHaveAttribute('aria-expanded', 'true');
-      expect(document.getElementById(scope.getAttribute('aria-controls') ?? '')).toContainElement(screen.getByRole('combobox'));
-      fireEvent.click(screen.getByText('商品 · 全部'));
-      await act(async () => { fireEvent.click(screen.getByRole('checkbox', { name: '合成商品' })); });
-      fireEvent.click(scope);
-      expect(screen.queryByTestId('intake-query-filters')).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: '查询范围' })).toBe(scope);
-      expect(scope).toHaveFocus();
+      expect(document.getElementById(scope.getAttribute('aria-controls') ?? '')).toContainElement(getByRole('combobox'));
+      click(getByText('商品 · 全部'));
+      await act(async () => { click(getByRole('checkbox', { name: '合成商品' })); });
+      click(scope);
+      expectAbsent('intake-query-filters');
+      expect(scopeButton()).toBe(scope);
+      expectFocus(scope);
       expect(scope).toHaveAttribute('aria-expanded', 'false');
       expect(scope).toHaveAttribute('data-selected', 'true');
-      expect(scope).toHaveTextContent('shop-a+1');
+      expectText(scope, 'shop-a+1');
       expect(scope).toHaveAccessibleDescription('shop-a · 商品 合成商品 · 场景全部');
-      expect(input).toHaveValue('合成问句');
-      expect(search).not.toHaveBeenCalled();
+      expectValue(input, '合成问句');
+      expectNoCalls(search);
 
-      await act(async () => { fireEvent.click(screen.getByTestId('search-button')); });
-      expect(search).toHaveBeenCalledOnce();
+      await act(async () => { click(searchButton()); });
+      expectOneCall(search);
       await act(async () => { await vi.advanceTimersByTimeAsync(5_001); });
-      const error = screen.getByTestId('error-state');
-      expect(error).toHaveTextContent('查询范围资格已到期，请刷新店铺。');
-      await act(async () => { fireEvent.click(within(error).getByRole('button', { name: '刷新店铺' })); });
-      expect(access).toHaveBeenCalledTimes(2);
-      expect(search).toHaveBeenCalledOnce();
-      expect(input).toHaveValue('合成问句');
+      const error = getByTestId('error-state');
+      expectText(error, '查询范围资格已到期，请刷新店铺。');
+      await act(async () => { click(within(error).getByRole('button', { name: '刷新店铺' })); });
+      expectCalls(access, 2);
+      expectOneCall(search);
+      expectValue(input, '合成问句');
     } finally {
       vi.useRealTimers();
     }
@@ -3390,36 +3099,27 @@ describe('QueryApp', () => {
 
   it.each(['success', 'rejected', 'thrown'] as const)('settles FAQ filter waits after %s and permits an explicit recovered query', async outcome => {
     const user = userEvent.setup();
-    const session = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席' };
-    const context = { ok: true as const, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a',
-      products: [{ id: 'product-a', label: '合成商品' }] };
+    mockFaqProductWithNotice('accepted');
+    const { access, search, selectConditions } = mockFaqQuery();
+    const context = faqContext({ products: [{ id: 'product-a', label: '合成商品' }] });
+    access.mockResolvedValue(context);
     const selection = deferred<typeof context | { ok: false; message: string }>();
-    const search = vi.fn().mockResolvedValue({ ok: true, rows: [] });
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(session), login: vi.fn(), logout: vi.fn(), onSessionChanged: () => () => {},
-      currentNotice: vi.fn().mockResolvedValue({ ok: true, sessionEpoch: 1, decision: 'accepted', decided_at: '2026-01-01T00:00:00Z',
-        notice: { version: 'v1', content: '合成告知', content_hash: 'a'.repeat(64), published_at: '2026-01-01T00:00:00Z' } }),
-      decideNotice: vi.fn(),
-    };
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }), access: vi.fn().mockResolvedValue(context),
-      selectConditions: vi.fn().mockReturnValue(outcome === 'thrown' ? selection.promise.then(() => { throw new Error('synthetic transport failure'); }) : selection.promise), selectShop: vi.fn(), search,
-      copy: vi.fn(), cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }), onInvalidated: () => () => {},
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByRole('button', { name: '查询范围' })).toBeEnabled());
-    await user.click(screen.getByRole('button', { name: '查询范围' }));
-    await user.click(await screen.findByText('商品 · 全部'));
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成客户问题' } });
-    await user.click(screen.getByRole('checkbox', { name: '合成商品' }));
-    expect(screen.getByTestId('search-button')).toBeDisabled();
-    fireEvent.keyDown(screen.getByTestId('question-input'), { key: 'Enter', code: 'Enter' });
-    expect(await screen.findByText('正在更新查询范围，请稍后查询。')).toBeVisible();
-    expect(screen.queryByTestId('retry-button')).not.toBeInTheDocument();
-    expect(screen.queryByText('请输入最多 500 字的客户问题。')).not.toBeInTheDocument();
-    expect(search).not.toHaveBeenCalled();
+    selectConditions.mockReturnValue(outcome === 'thrown'
+      ? selection.promise.then(() => { throw new Error('synthetic transport failure'); })
+      : selection.promise);
+    search.mockResolvedValue(faqSearchReply());
+    renderFaqQuery();
+    await waitFor(() => expect(scopeButton()).toBeEnabled());
+    await user.click(scopeButton());
+    await user.click(await findByText('商品 · 全部'));
+    changeQuestion(sampleQuery);
+    await user.click(getByRole('checkbox', { name: '合成商品' }));
+    expect(searchButton()).toBeDisabled();
+    keyDown(questionInput(), { key: 'Enter', code: 'Enter' });
+    expectVisible(await findByText(scopeLoading));
+    expectAbsent('retry-button');
+    expectTextAbsent('请输入最多 500 字的客户问题。');
+    expectNoCalls(search);
     if (outcome === 'success') {
       await act(async () => selection.resolve({ ...context, productIds: ['product-a'] }));
     } else {
@@ -3427,173 +3127,146 @@ describe('QueryApp', () => {
         if (outcome === 'rejected') selection.resolve({ ok: false, message: '合成资格拒绝，请刷新店铺。' });
         else selection.resolve(context);
       });
-      expect(screen.queryByText('正在更新查询范围，请稍后查询。')).not.toBeInTheDocument();
-      expect(await screen.findByText(outcome === 'rejected' ? '合成资格拒绝，请刷新店铺。' : '查询范围更新失败，请刷新店铺。')).toBeVisible();
-      expect(search).not.toHaveBeenCalled();
-      await user.click(screen.getByRole('button', { name: '刷新店铺' }));
-      await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
+      expectTextAbsent(scopeLoading);
+      expectVisible(await findByText(outcome === 'rejected' ? '合成资格拒绝，请刷新店铺。' : '查询范围更新失败，请刷新店铺。'));
+      expectNoCalls(search);
+      await user.click(buttonNamed('刷新店铺'));
+      await waitForFaqSearchEnabled();
     }
-    expect(screen.queryByText('正在更新查询范围，请稍后查询。')).not.toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toHaveValue('合成客户问题');
-    expect(screen.getByTestId('search-button')).toBeEnabled();
-    await user.click(screen.getByTestId('search-button'));
-    await waitFor(() => expect(search).toHaveBeenCalledWith(expect.objectContaining({ queryText: '合成客户问题' })));
+    expectTextAbsent(scopeLoading);
+    expectValue(questionInput(), sampleQuery);
+    expect(searchButton()).toBeEnabled();
+    await user.click(searchButton());
+    await waitFor(() => expect(search).toHaveBeenCalledWith(expect.objectContaining({ queryText: sampleQuery })));
   });
 
 
   it.each(['FAQ failed', 'FAQ empty'] as const)('keeps SOP actionable when %s', async outcome => {
     const user = userEvent.setup();
-    const session = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席' };
-    const faq = deferred<unknown>();
-    const search = vi.fn().mockReturnValue(faq.promise);
+    mockFaqProduct();
+    const api = mockFaqQuery();
+    const faq = deferred<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>();
+    const { search } = api;
+    search.mockReturnValue(faq.promise);
     const open = vi.fn().mockResolvedValue({ ok: true, opened: true });
-    let receive: (event: IntakeSopCandidatesEvent) => void = () => {};
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(session), login: vi.fn(), logout: vi.fn(), onSessionChanged: () => () => {},
-      currentNotice: vi.fn(), decideNotice: vi.fn(),
-    };
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }),
-      access: vi.fn().mockResolvedValue({ ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' }),
-      selectConditions: vi.fn(), selectShop: vi.fn(), search, copy: vi.fn(),
-      cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }), onInvalidated: () => () => {},
-      onSopCandidates: listener => { receive = listener; return () => {}; },
-      openSopCandidate: open,
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成问句' } });
-    await user.click(screen.getByTestId('search-button'));
-    const contextId = search.mock.calls[0]![0].contextId;
+    api.openSopCandidate = open;
+    const sendCandidates = captureFaqSopCandidates(api);
+    await renderReadyFaqQuery();
+    await clickFaqSearch(user, '合成问句');
+    const contextId = faqSearchContextId(search);
     const key = '29454f4e-75cf-4d3c-a64a-90e8d161806e';
     if (outcome === 'FAQ empty') {
-      act(() => receive({ contextId, status: 'searching' }));
-      await act(async () => faq.resolve({ ok: true, rows: [] }));
-      expect(await screen.findByText('正在查找 SOP 候选…')).toBeVisible();
-      expect(screen.queryByTestId('no-hit')).not.toBeInTheDocument();
+      sendCandidates({ contextId, status: 'searching' });
+      await act(async () => faq.resolve(faqSearchReply()));
+      expectVisible(await findByText('正在查找 SOP 候选…'));
+      expectAbsent('no-hit');
     }
-    act(() => receive({ contextId, candidates: [{ key, label: '合成换货流程' }] }));
-    const candidate = await screen.findByRole('button', { name: '合成换货流程' });
+    sendCandidates({ contextId, candidates: [{ key, label: '合成换货流程' }] });
+    const candidate = await findByRole('button', { name: '合成换货流程' });
     expect(candidate).toBeEnabled();
-    expect(open).not.toHaveBeenCalled();
+    expectNoCalls(open);
     if (outcome === 'FAQ failed') {
       await act(async () => faq.resolve(intakeQueryFailure('UNAVAILABLE')));
-      expect(await screen.findByText('查询未完成')).toBeVisible();
+      expectVisible(await findByText('查询未完成'));
     } else {
-      expect(await screen.findByText('没有匹配的 FAQ 话术，可从上方选择流程办理。')).toBeVisible();
-      expect(screen.queryByTestId('no-hit')).not.toBeInTheDocument();
-      await user.click(screen.getByRole('button', { name: '修改问句' }));
-      expect(screen.getByTestId('question-input')).toHaveFocus();
-      expect(search).toHaveBeenCalledOnce();
-      expect(open).not.toHaveBeenCalled();
+      expectVisible(await findByText('没有匹配的 FAQ 话术，可从上方选择流程办理。'));
+      expectAbsent('no-hit');
+      await user.click(buttonNamed('修改问句'));
+      expectFocus(questionInput());
+      expectOneCall(search);
+      expectNoCalls(open);
     }
-    expect(candidate).toBeVisible();
+    expectVisible(candidate);
     await user.click(candidate);
     expect(open).toHaveBeenCalledExactlyOnceWith({ key });
 
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '下一问' } });
-    act(() => receive({ contextId, candidates: [{ key, label: '旧问句的迟到结果' }] }));
-    expect(screen.queryByTestId('sop-candidates')).not.toBeInTheDocument();
+    changeQuestion('下一问');
+    sendCandidates({ contextId, candidates: [{ key, label: '旧问句的迟到结果' }] });
+    expectAbsent('sop-candidates');
   });
 
   it('puts named SOPs above expanded filters, keeps one manual route and preserves three copyable FAQs after discovery fails', async () => {
     const user = userEvent.setup();
-    const session = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席' };
-    const search = vi.fn().mockResolvedValue({ ok: true, rows: ([1, 2, 3] as const).map(rank => ({
-      kind: 'intake', key: `faq-key-${rank}`, rank, title: `合成话术 ${rank}`, answerText: `合成话术正文 ${rank}`,
-      applicabilityNote: '', riskNote: `合成风险提示 ${rank}`, releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z',
+    mockFaqProduct();
+    const api = mockFaqQuery();
+    const { search, copy } = api;
+    search.mockResolvedValue({ ok: true, rows: ([1, 2, 3] as const).map(rank => faqRow(rank, {
+      title: `合成话术 ${rank}`, answerText: `合成话术正文 ${rank}`, applicabilityNote: '', riskNote: `合成风险提示 ${rank}`,
     })) });
-    const copy = vi.fn().mockResolvedValue({ ok: true, copied: true });
+    copy.mockResolvedValue({ ok: true, copied: true });
     sopEntryAvailable.mockResolvedValue(true);
     sopOpen.mockResolvedValue({ ok: true });
-    let receive: (event: IntakeSopCandidatesEvent) => void = () => {};
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(session), login: vi.fn(), logout: vi.fn(), onSessionChanged: () => () => {},
-      currentNotice: vi.fn(), decideNotice: vi.fn(),
-    };
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }),
-      access: vi.fn().mockResolvedValue({ ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' }),
-      selectConditions: vi.fn(), selectShop: vi.fn(), search, copy,
-      cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }), onInvalidated: () => () => {},
-      onSopCandidates: listener => { receive = listener; return () => {}; },
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
+    const sendCandidates = captureFaqSopCandidates(api);
+    await renderReadyFaqQuery();
     const manualName = { name: '手动找流程' };
-    expect(await screen.findByRole('button', manualName)).toBeVisible();
-    expect(screen.queryByTestId('result-pane')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '查询范围' }));
-    expect(screen.getByRole('button', { name: '查询范围' })).toHaveFocus();
-    const pane = screen.getByTestId('result-pane');
+    expectVisible(await findByRole('button', manualName));
+    expectAbsent('result-pane');
+    await user.click(scopeButton());
+    expectFocus(scopeButton());
+    const pane = getByTestId('result-pane');
     pane.scrollTop = 20;
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成问句' } });
-    await user.click(screen.getByTestId('search-button'));
-    const copyButton = await screen.findByTestId('copy-button-2');
-    expect(copyButton).toBeVisible();
+    await clickFaqSearch(user, '合成问句');
+    const copyButton = await findByTestId('copy-button-2');
+    expectVisible(copyButton);
     expect(pane.scrollTop).toBe(0);
-    const shell = screen.getByTestId('query-shell');
-    await waitFor(() => expect(shell).toHaveAttribute('data-layout-ready', 'true'));
-    const scope = screen.getByRole('button', { name: '查询范围' });
+    const shell = queryShell();
+    await waitFor(() => expectShellData('layout-ready', 'true', shell));
+    const scope = scopeButton();
     await user.click(scope);
-    expect(screen.queryByTestId('intake-query-filters')).not.toBeInTheDocument();
+    expectAbsent('intake-query-filters');
     pane.scrollTop = 30;
     await user.click(scope);
     expect(pane.scrollTop).toBe(0);
-    expect(scope).toHaveFocus();
-    await waitFor(() => expect(shell).toHaveAttribute('data-layout-ready', 'true'));
+    expectFocus(scope);
+    await waitFor(() => expectShellData('layout-ready', 'true', shell));
     pane.scrollTop = 30;
-    const contextId = search.mock.calls[0]![0].contextId;
-    act(() => receive({ contextId, status: 'searching' }));
-    expect(await screen.findByText('正在查找 SOP 候选…')).toBeVisible();
-    expect(shell).toHaveAttribute('data-layout-ready', 'true');
+    const contextId = faqSearchContextId(search);
+    sendCandidates({ contextId, status: 'searching' });
+    expectVisible(await findByText('正在查找 SOP 候选…'));
+    expectShellData('layout-ready', 'true', shell);
     expect(copyButton).toBeEnabled();
-    act(() => receive({ contextId, candidates: [{ key: 'sop-key', label: '合成售后流程' }] }));
+    sendCandidates({ contextId, candidates: [{ key: 'sop-key', label: '合成售后流程' }] });
     expect(pane.scrollTop).toBe(30);
-    const matched = screen.getByRole('region', { name: '办理流程' });
+    const matched = getByRole('region', { name: '办理流程' });
     expect(pane.firstElementChild).toBe(matched);
-    expect(screen.getByTestId('intake-query-filters')).toHaveAttribute('data-open', 'true');
+    expect(getByTestId('intake-query-filters')).toHaveAttribute('data-open', 'true');
     expect(within(matched).getByRole('button', { name: '合成售后流程' })).toBeEnabled();
     expect(screen.getAllByRole('button', manualName)).toHaveLength(1);
-    const cards = [1, 2, 3].map(rank => screen.getByTestId(`script-card-${rank}`));
+    const cards = [1, 2, 3].map(rank => getByTestId(`script-card-${rank}`));
     expect(cards[0]?.nextElementSibling).toBe(cards[1]);
     expect(cards[1]?.nextElementSibling).toBe(cards[2]);
-    expect(within(cards[1]!).getByText('风险提示：合成风险提示 2')).toBeVisible();
+    expectVisible(within(cards[1]!).getByText('风险提示：合成风险提示 2'));
 
-    act(() => receive({ contextId, candidates: [] }));
+    sendCandidates({ contextId, candidates: [] });
     expect(pane.querySelector('[data-sop-candidates]')).toBeNull();
-    expect(within(matched).getAllByRole('button')).toEqual([screen.getByRole('button', manualName)]);
-    await user.click(screen.getByRole('button', manualName));
+    expect(within(matched).getAllByRole('button')).toEqual([getByRole('button', manualName)]);
+    await user.click(getByRole('button', manualName));
     expect(sopOpen).toHaveBeenCalledExactlyOnceWith('sop-query');
     expect(copyButton).toBeEnabled();
-    act(() => receive({ contextId, status: 'unavailable' }));
-    expect(await screen.findByText('SOP 候选暂不可用，请重新查询。')).toBeVisible();
+    sendCandidates({ contextId, status: 'unavailable' });
+    expectVisible(await findByText('SOP 候选暂不可用，请重新查询。'));
     await user.click(copyButton);
     expect(copy).toHaveBeenCalledExactlyOnceWith({ key: 'faq-key-2' });
   });
 
   it('reveals the shop row inside a short pane after opening scope below five SOPs', async () => {
     const user = userEvent.setup();
-    const { access, search } = connectFaqQuery();
-    search.mockResolvedValueOnce({ ok: true, rows: [{ kind: 'intake', key: 'first', rank: 1, title: '合成标题',
-      answerText: '合成正文', applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' }] });
-    let receive: (event: IntakeSopCandidatesEvent) => void = () => {};
-    window.customerAgent!.intakeQuery!.onSopCandidates = listener => { receive = listener; return () => {}; };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(access).toHaveBeenCalledOnce());
-    await user.type(screen.getByRole('textbox', { name: '客户问题' }), '合成客户问题{Enter}');
-    expect(await screen.findByTestId('script-card-1')).toBeVisible();
-    const contextId = search.mock.calls[0]![0].contextId;
-    act(() => receive({ contextId, candidates: Array.from({ length: 5 }, (_, index) => ({
+    const api = connectFaqQuery();
+    const { access, search } = api;
+    search.mockResolvedValueOnce(faqSearchReply(faqRow(1, {
+      key: 'first', title: '合成标题', answerText: '合成正文', applicabilityNote: '',
+    })));
+    const sendCandidates = captureFaqSopCandidates(api);
+    await renderFaqQueryWithAccess(access);
+    await submitFaqQuestion(user);
+    expectVisible(await findByTestId('script-card-1'));
+    const contextId = faqSearchContextId(search);
+    sendCandidates({ contextId, candidates: Array.from({ length: 5 }, (_, index) => ({
       key: `sop-${index}`, label: `合成售后办理流程 ${index + 1}`,
-    })) }));
-    const disclosure = screen.getByText('选择办理流程（5）');
-    const pane = screen.getByTestId('result-pane');
-    const scope = screen.getByRole('button', { name: '查询范围' });
+    })) });
+    const disclosure = getByText('选择办理流程（5）');
+    const pane = getByTestId('result-pane');
+    const scope = scopeButton();
     Object.defineProperties(pane, { clientHeight: { value: 151 }, clientTop: { value: 1 } });
     const getRect = HTMLElement.prototype.getBoundingClientRect;
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
@@ -3607,7 +3280,7 @@ describe('QueryApp', () => {
     try {
       scope.focus();
       await user.keyboard('{Enter}');
-      expect(await screen.findByRole('combobox', { name: '当前店铺' })).toBeVisible();
+      expectVisible(await findByRole('combobox', { name: '当前店铺' }));
       expect(pane.scrollTop).toBe(0);
       await user.keyboard('{Enter}');
       expect(screen.queryByRole('combobox', { name: '当前店铺' })).not.toBeInTheDocument();
@@ -3616,12 +3289,12 @@ describe('QueryApp', () => {
       expect(disclosure.parentElement).toHaveAttribute('open');
       scope.focus();
       await user.keyboard('{Enter}');
-      expect(await screen.findByRole('combobox', { name: '当前店铺' })).toBeVisible();
+      expectVisible(await findByRole('combobox', { name: '当前店铺' }));
       await waitFor(() => expect(pane.scrollTop).toBe(392));
-      expect(scope).toHaveFocus();
-      expect(pane.firstElementChild).toBe(screen.getByRole('region', { name: '办理流程' }));
+      expectFocus(scope);
+      expect(pane.firstElementChild).toBe(getByRole('region', { name: '办理流程' }));
       expect(disclosure.parentElement).toHaveAttribute('open');
-      expect(screen.getByTestId('copy-button-1')).toBeEnabled();
+      expect(firstCopyButton()).toBeEnabled();
     } finally {
       rect.mockRestore();
     }
@@ -3630,117 +3303,107 @@ describe('QueryApp', () => {
   it.each([2, 3, 5])('keeps %s SOP candidates in order and opens only the selected flow', async count => {
     const user = userEvent.setup();
     connectProduct();
+    const api = mockFaqQuery();
+    const { access, search, copy, selectConditions } = api;
     const first = '29454f4e-75cf-4d3c-a64a-90e8d161806e';
     const second = 'b0238fcc-871d-41b9-934c-f9b153102c5b';
-    const context = { ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a',
-      products: [{ id: 'product-a', label: '合成商品' }] };
+    const context = faqContext({ products: [{ id: 'product-a', label: '合成商品' }] });
+    access.mockResolvedValue(context);
+    selectConditions.mockResolvedValue({ ...context, productIds: ['product-a'] });
     const candidates = [
       { key: first, label: '合成核对候选' },
       { key: second, label: '合成退换候选' },
       ...Array.from({ length: count - 2 }, (_, index) => ({ key: `sop-${index}`, label: `合成候选 ${index}` })),
     ];
-    const search = vi.fn().mockResolvedValue({ ok: true, rows: [{ kind: 'intake', key: 'faq-key', rank: 1, title: '合成话术',
-      answerText: '合成话术正文', applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' }] });
-    const copy = vi.fn().mockResolvedValue({ ok: true, copied: true });
+    search.mockResolvedValue(faqSearchReply(faqRow(1, {
+      key: 'faq-key', title: '合成话术', answerText: '合成话术正文', applicabilityNote: '',
+    })));
+    copy.mockResolvedValue({ ok: true, copied: true });
     const openSopCandidate = vi.fn()
       .mockResolvedValueOnce(intakeQueryFailure('SOP_CANDIDATE_UNAVAILABLE'))
       .mockResolvedValueOnce({ ok: true, opened: true });
-    let receive: (event: IntakeSopCandidatesEvent) => void = () => {};
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }),
-      access: vi.fn().mockResolvedValue(context),
-      selectConditions: vi.fn().mockResolvedValue({ ...context, productIds: ['product-a'] }), selectShop: vi.fn(), search, copy,
-      cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }), onInvalidated: () => () => {},
-      onSopCandidates: listener => { receive = listener; return () => {}; },
-      openSopCandidate,
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成问句' } });
-    await user.click(screen.getByTestId('search-button'));
-    await screen.findByTestId('copy-button-1');
-    const contextId = search.mock.calls[0]![0].contextId;
-    act(() => receive({ contextId, candidates }));
-    const list = within(screen.getByTestId('sop-candidates'));
+    api.openSopCandidate = openSopCandidate;
+    const sendCandidates = captureFaqSopCandidates(api);
+    await renderReadyFaqQuery();
+    await clickFaqSearch(user, '合成问句');
+    await findFirstCopy();
+    const contextId = faqSearchContextId(search);
+    sendCandidates({ contextId, candidates });
+    const list = within(getByTestId('sop-candidates'));
     if (count > 2) {
-      const disclosure = screen.getByText(`选择办理流程（${count}）`, { exact: true });
+      const disclosure = getByText(`选择办理流程（${count}）`, { exact: true });
       expect(disclosure.parentElement).not.toHaveAttribute('open');
-      fireEvent.keyDown(disclosure, { key: '1', code: 'Digit1' });
-      expect(copy).not.toHaveBeenCalled();
+      keyDown(disclosure, { key: '1', code: 'Digit1' });
+      expectNoCalls(copy);
       await user.click(disclosure);
       expect(disclosure.parentElement).toHaveAttribute('open');
     } else {
-      expect(screen.queryByText(/选择办理流程/)).not.toBeInTheDocument();
+      expectTextAbsent(/选择办理流程/);
     }
     expect(list.getAllByRole('button').map(button => button.textContent)).toEqual(candidates.map(candidate => candidate.label));
-    expect(openSopCandidate).not.toHaveBeenCalled();
-    const firstButton = screen.getByRole('button', { name: '合成核对候选' });
-    const secondButton = screen.getByRole('button', { name: '合成退换候选' });
+    expectNoCalls(openSopCandidate);
+    const firstButton = buttonNamed('合成核对候选');
+    const secondButton = buttonNamed('合成退换候选');
 
     await user.click(firstButton);
-    expect(await screen.findByText('此流程暂不可用。')).toBeVisible();
+    expectVisible(await findByText('此流程暂不可用。'));
     expect(firstButton).toBeDisabled();
     expect(secondButton).toBeEnabled();
-    expect(screen.getByTestId('copy-button-1')).toBeEnabled();
+    expect(firstCopyButton()).toBeEnabled();
     await user.click(secondButton);
-    expect(await screen.findByText('流程窗口已打开。')).toBeVisible();
+    expectVisible(await findByText('流程窗口已打开。'));
     expect(openSopCandidate.mock.calls).toEqual([[{ key: first }], [{ key: second }]]);
-    const scope = screen.getByRole('button', { name: '查询范围' });
+    const scope = scopeButton();
     await user.click(scope);
-    await user.click(screen.getByText('商品 · 全部'));
-    await user.click(screen.getByRole('checkbox', { name: '合成商品' }));
-    expect(screen.queryByTestId('sop-candidates')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
-    expect(screen.getByTestId('question-input')).toHaveValue('合成问句');
-    act(() => receive({ contextId, candidates }));
-    expect(screen.queryByTestId('sop-candidates')).not.toBeInTheDocument();
-    expect(search).toHaveBeenCalledTimes(1);
+    await user.click(getByText('商品 · 全部'));
+    await user.click(getByRole('checkbox', { name: '合成商品' }));
+    expectAbsent('sop-candidates');
+    expectAbsent(firstCopyId);
+    expectValue(questionInput(), '合成问句');
+    sendCandidates({ contextId, candidates });
+    expectAbsent('sop-candidates');
+    expectCalls(search, 1);
   });
 
   it('keeps FAQ notice visible, ignores stale results and lets a fresh query survive old expiry', async () => {
     const user = userEvent.setup();
-    const session = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席' };
-    const menu = deferred<import('../../src/shared/content-intake-query').IntakeQueryResult<import('../../src/shared/content-intake-query').IntakeQueryContext>>();
-    const search = vi.fn().mockResolvedValue({ ok: true, rows: [] });
-    let invalidate: (event: import('../../src/shared/content-intake-query').IntakeQueryInvalidationEvent) => void = () => {};
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(session), login: vi.fn().mockResolvedValue(session), logout: vi.fn(), onSessionChanged: () => () => {},
-      currentNotice: vi.fn().mockResolvedValue({ ok: true, sessionEpoch: 1, decision: null, decided_at: null,
-        notice: { version: 'v1', content: '合成告知', content_hash: 'a'.repeat(64), published_at: '2026-01-01T00:00:00Z' } }),
-      decideNotice: vi.fn().mockResolvedValue({ ok: true, sessionEpoch: 1, version: 'v1', decision: 'accepted', decided_at: '2026-01-01T00:00:00Z' }),
-    };
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }), access: vi.fn().mockReturnValue(menu.promise),
-      selectConditions: vi.fn(),
-      selectShop: vi.fn().mockResolvedValue({ ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' }), search,
-      copy: vi.fn().mockResolvedValue({ ok: true, copied: true }), cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
-      onInvalidated: listener => { invalidate = listener; return () => {}; },
-    };
-    render(<QueryApp intake />); activateQuery();
-    expect(screen.queryByText(/MiniMax 只规划/)).not.toBeInTheDocument();
-    expect(screen.queryByTestId('notice-backdrop')).not.toBeInTheDocument();
-    await act(async () => menu.resolve({ ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: null }));
-    await user.click(screen.getByRole('button', { name: '查询范围' }));
-    await user.selectOptions(screen.getByRole('combobox', { name: '当前店铺' }), 'shop-a');
-    await waitFor(() => expect(screen.getByRole('combobox')).toHaveValue('shop-a'));
-    const pending = deferred<unknown>(); search.mockReturnValueOnce(pending.promise);
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '洁面' } });
-    await user.click(screen.getByTestId('search-button'));
-    await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '已改变的问题' } });
-    await act(async () => pending.resolve({ ok: true, rows: [{ kind: 'intake', key: 'old', rank: 1, title: '过期回调', answerText: '不应展示',
-      applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' }] }));
-    expect(screen.queryByText('不应展示')).not.toBeInTheDocument();
-    const fresh = deferred<unknown>(); search.mockReturnValueOnce(fresh.promise);
-    await user.click(screen.getByTestId('search-button'));
-    act(() => invalidate({ reason: 'expired', contextId: search.mock.calls[0][0].contextId }));
-    await act(async () => fresh.resolve({ ok: true, rows: [{ kind: 'intake', key: 'fresh', rank: 1, title: '新资格', answerText: '新的合成话术',
-      applicabilityNote: '', riskNote: '', releaseId: 'r2', validUntil: '2099-01-01T00:00:00Z' }] }));
-    await user.click(await screen.findByTestId('copy-button-1'));
-    expect(window.customerAgent!.intakeQuery!.copy).toHaveBeenCalledWith({ key: 'fresh' });
-    expect(copyText).not.toHaveBeenCalled();
+    const signedIn = faqSignedIn();
+    const product = mockFaqProductWithNotice(null, signedIn);
+    product.login.mockResolvedValue(signedIn);
+    const api = mockFaqQuery();
+    const { access, selectShop, search, copy } = api;
+    const menu = deferred<IntakeQueryResult<IntakeQueryContext>>();
+    access.mockReturnValue(menu.promise);
+    selectShop.mockResolvedValue(faqContext());
+    search.mockResolvedValue(faqSearchReply());
+    copy.mockResolvedValue({ ok: true, copied: true });
+    const invalidate = captureFaqInvalidation(api);
+    renderFaqQuery();
+    expectTextAbsent(/MiniMax 只规划/);
+    expectAbsent('notice-backdrop');
+    await act(async () => menu.resolve(faqContext({ shopId: null })));
+    await user.click(scopeButton());
+    await user.selectOptions(getByRole('combobox', { name: '当前店铺' }), 'shop-a');
+    await waitFor(() => expect(getByRole('combobox')).toHaveValue('shop-a'));
+    const pending = deferred<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>();
+    search.mockReturnValueOnce(pending.promise);
+    await clickFaqSearch(user, '洁面');
+    await waitFor(() => expectCalls(search, 1));
+    changeQuestion('已改变的问题');
+    await act(async () => pending.resolve(faqSearchReply(faqRow(1, {
+      key: 'old', title: '过期回调', answerText: '不应展示', applicabilityNote: '',
+    }))));
+    expectTextAbsent('不应展示');
+    const fresh = deferred<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>();
+    search.mockReturnValueOnce(fresh.promise);
+    await user.click(searchButton());
+    act(() => invalidate({ reason: 'expired', contextId: faqSearchContextId(search) }));
+    await act(async () => fresh.resolve(faqSearchReply(faqRow(1, {
+      key: 'fresh', title: '新资格', answerText: '新的合成话术', applicabilityNote: '', releaseId: 'r2',
+    }))));
+    await user.click(await findFirstCopy());
+    expect(copy).toHaveBeenCalledWith({ key: 'fresh' });
+    expectNoCalls(copyText);
   });
 
   it.each([
@@ -3748,222 +3411,171 @@ describe('QueryApp', () => {
     ['invalidated', 'shown'], ['expired', 'pending'], ['expired', 'shown'],
   ] as const)('keeps a replacement query when an older %s event is delivered after it is %s', async (reason, delivery) => {
     const user = userEvent.setup();
-    const session = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席' };
-    const oldCopy = deferred<import('../../src/shared/content-intake-query').IntakeQueryResult<{ copied: true }>>();
-    const newCopy = deferred<import('../../src/shared/content-intake-query').IntakeQueryResult<{ copied: true }>>();
-    const replacement = deferred<import('../../src/shared/content-intake-query').IntakeQueryResult<{ rows: import('../../src/shared/content-intake-query').IntakeQueryRow[] }>>();
-    let invalidate: (event: import('../../src/shared/content-intake-query').IntakeQueryInvalidationEvent) => void = () => {};
+    mockFaqProductWithNotice('accepted');
+    const api = mockFaqQuery();
+    const { search, copy, cancel } = api;
+    const invalidate = captureFaqInvalidation(api);
+    const oldCopy = deferred<IntakeQueryResult<{ copied: true }>>();
+    const newCopy = deferred<IntakeQueryResult<{ copied: true }>>();
+    const replacement = deferred<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>();
     let deliverOldEvent = () => {};
-    const row = (key: string, answerText: string) => ({ kind: 'intake' as const, key, rank: 1 as const, title: key, answerText,
-      applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' });
-    const search = vi.fn().mockResolvedValueOnce({ ok: true, rows: [row('old', '旧合成正文')] }).mockReturnValueOnce(replacement.promise);
-    const copy = vi.fn().mockImplementationOnce(() => { const contextId = search.mock.calls[0][0].contextId;
-      deliverOldEvent = () => invalidate({ reason, contextId }); return oldCopy.promise; }).mockReturnValueOnce(newCopy.promise);
-    const cancel = vi.fn().mockResolvedValue({ ok: true, cancelled: true });
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(session), login: vi.fn(), logout: vi.fn(), onSessionChanged: () => () => {},
-      currentNotice: vi.fn().mockResolvedValue({ ok: true, sessionEpoch: 1, decision: 'accepted', decided_at: '2026-01-01T00:00:00Z',
-        notice: { version: 'v1', content: '合成告知', content_hash: 'a'.repeat(64), published_at: '2026-01-01T00:00:00Z' } }),
-      decideNotice: vi.fn(),
-    };
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }),
-      access: vi.fn().mockResolvedValue({ ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' }),
-      selectConditions: vi.fn(), selectShop: vi.fn(), search,
-      copy, cancel,
-      onInvalidated: listener => { invalidate = listener; return () => {}; },
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '旧问题' } });
-    await user.click(screen.getByTestId('search-button'));
-    await user.click(await screen.findByTestId('copy-button-1'));
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '新问题' } });
-    await user.click(screen.getByTestId('search-button'));
-    await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
-    const resolveReplacement = async () => act(async () => replacement.resolve({ ok: true, rows: [row('new', '新合成正文')] }));
+    search.mockResolvedValueOnce(faqSearchReply(faqRow(1, {
+      key: 'old', title: 'old', answerText: '旧合成正文', applicabilityNote: '',
+    }))).mockReturnValueOnce(replacement.promise);
+    copy.mockImplementationOnce(() => {
+      const contextId = faqSearchContextId(search);
+      deliverOldEvent = () => invalidate({ reason, contextId });
+      return oldCopy.promise;
+    }).mockReturnValueOnce(newCopy.promise);
+    await renderReadyFaqQuery();
+    await clickFaqSearch(user, '旧问题');
+    await user.click(await findFirstCopy());
+    await clickFaqSearch(user, '新问题');
+    await waitFor(() => expectCalls(search, 2));
+    const resolveReplacement = async () => act(async () => replacement.resolve(faqSearchReply(faqRow(1, {
+      key: 'new', title: 'new', answerText: '新合成正文', applicabilityNote: '',
+    }))));
     if (delivery === 'shown') {
-      await resolveReplacement(); expect(await screen.findByText('新合成正文')).toBeVisible();
-      await user.click(screen.getByTestId('copy-button-1'));
+      await resolveReplacement(); expect(await findByText('新合成正文')).toBeVisible();
+      await user.click(firstCopyButton());
     }
     const cancellations = cancel.mock.calls.length;
     act(() => deliverOldEvent());
-    expect(cancel).toHaveBeenCalledTimes(cancellations);
+    expectCalls(cancel, cancellations);
     if (delivery === 'pending') await resolveReplacement();
-    expect(await screen.findByText('新合成正文')).toBeVisible();
-    if (delivery === 'pending') await user.click(screen.getByTestId('copy-button-1'));
-    await act(async () => oldCopy.resolve({ ok: false, code: 'FACTS_EXPIRED', message: '资料资格过期了，请稍后重试。' }));
-    expect(screen.getByText('新合成正文')).toBeVisible();
+    expectVisible(await findByText('新合成正文'));
+    if (delivery === 'pending') await user.click(firstCopyButton());
+    await act(async () => oldCopy.resolve({ ok: false, code: 'FACTS_EXPIRED', message: expiryNotice }));
+    expectVisible(getByText('新合成正文'));
     await act(async () => newCopy.resolve({ ok: true, copied: true }));
-    expect(await screen.findByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
+    expectText(await findByTestId('toast'), COPY_SUCCESS_MESSAGE);
   });
 
   it.each(['event first', 'reply first'] as const)('refreshes FAQ scope after copy permission is denied with %s', async order => {
     const user = userEvent.setup();
-    const { access, search, copy } = connectFaqQuery();
-    const api = window.customerAgent?.intakeQuery;
-    if (!api) throw new Error('Missing synthetic query fixture');
-    let invalidate: (event: IntakeQueryInvalidationEvent) => void = () => {};
-    api.onInvalidated = listener => { invalidate = listener; return () => {}; };
+    const api = connectFaqQuery();
+    const { access, search, copy } = api;
+    const invalidate = captureFaqInvalidation(api);
     const pending = deferred<ReturnType<typeof intakeQueryFailure>>();
     copy.mockReturnValueOnce(pending.promise);
-    search.mockResolvedValueOnce({ ok: true, rows: [faqRow(1)] });
+    search.mockResolvedValueOnce(faqSearchReply(faqRow(1)));
 
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    const input = screen.getByRole('textbox', { name: '客户问题' });
-    await user.type(input, '合成客户问题{Enter}');
-    await user.click(await screen.findByTestId('copy-button-1'));
-    const deliver = () => act(() => invalidate({ reason: 'invalidated', contextId: search.mock.calls[0][0].contextId }));
+    await renderReadyFaqQuery();
+    const input = await submitFaqQuestion(user);
+    await user.click(await findFirstCopy());
+    const deliver = () => act(() => invalidate({ reason: 'invalidated', contextId: faqSearchContextId(search) }));
     const deny = () => act(async () => pending.resolve(intakeQueryFailure('FORBIDDEN')));
     if (order === 'event first') {
       deliver();
-      expect(screen.queryByText(/合成正文 1/)).not.toBeInTheDocument();
+      expectTextAbsent(/合成正文 1/);
       await deny();
     } else {
       await deny();
       deliver();
     }
 
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
-    expect(screen.queryByText(COPY_SUCCESS_MESSAGE)).not.toBeInTheDocument();
-    const error = screen.getByTestId('error-state');
+    expectAbsent(firstCopyId);
+    expectTextAbsent(COPY_SUCCESS_MESSAGE);
+    const error = getByTestId('error-state');
     await user.click(within(error).getByRole('button', { name: '刷新店铺' }));
-    await waitFor(() => expect(access).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole('button', { name: '查询范围' })).toHaveAttribute('aria-expanded', 'true');
-    expect(search).toHaveBeenCalledOnce();
-    expect(input).toHaveValue('合成客户问题');
+    await waitFor(() => expectCalls(access, 2));
+    expect(scopeButton()).toHaveAttribute('aria-expanded', 'true');
+    expectOneCall(search);
+    expectValue(input, sampleQuery);
   });
 
   it('clears a result and explains expired organization facts while its copy response is pending', async () => {
     const user = userEvent.setup();
-    const session = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席' };
-    const copy = deferred<import('../../src/shared/content-intake-query').IntakeQueryResult<{ copied: true }>>();
-    let invalidate: (event: import('../../src/shared/content-intake-query').IntakeQueryInvalidationEvent) => void = () => {};
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(session), login: vi.fn().mockResolvedValue(session), logout: vi.fn(), onSessionChanged: () => () => {},
-      currentNotice: vi.fn().mockResolvedValue({ ok: true, sessionEpoch: 1, decision: null, decided_at: null,
-        notice: { version: 'v1', content: '合成告知', content_hash: 'a'.repeat(64), published_at: '2026-01-01T00:00:00Z' } }),
-      decideNotice: vi.fn().mockResolvedValue({ ok: true, sessionEpoch: 1, version: 'v1', decision: 'accepted', decided_at: '2026-01-01T00:00:00Z' }),
-    };
-    const search = vi.fn().mockResolvedValue({ ok: true, rows: [{ kind: 'intake', key: 'current', rank: 1, title: '合成标题', answerText: '合成正文',
-      applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' }] });
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }),
-      access: vi.fn().mockResolvedValue({ ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' }),
-      selectConditions: vi.fn(), selectShop: vi.fn(),
-      search,
-      copy: vi.fn().mockReturnValue(copy.promise), cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
-      onInvalidated: listener => { invalidate = listener; return () => {}; },
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成问题' } });
-    await user.click(screen.getByTestId('search-button'));
-    await user.click(await screen.findByTestId('copy-button-1'));
-    act(() => invalidate({ reason: 'facts-expired', contextId: search.mock.calls[0][0].contextId }));
-    expect(await screen.findByText('资料资格过期了，请稍后重试。')).toBeVisible();
-    expect(screen.queryByText('合成正文')).not.toBeInTheDocument();
-    await act(async () => copy.resolve({ ok: false, code: 'FACTS_EXPIRED', message: '资料资格过期了，请稍后重试。' }));
-    expect(screen.getByText('资料资格过期了，请稍后重试。')).toBeVisible();
-    expect(within(screen.getByTestId('error-state')).queryByRole('button')).not.toBeInTheDocument();
-    expect(screen.queryByText(COPY_SUCCESS_MESSAGE)).not.toBeInTheDocument();
+    mockFaqProductWithNotice(null);
+    const api = mockFaqQuery();
+    const { search, copy } = api;
+    const pending = deferred<IntakeQueryResult<{ copied: true }>>();
+    search.mockResolvedValue(faqSearchReply(faqRow(1, {
+      key: 'current', title: '合成标题', answerText: '合成正文', applicabilityNote: '',
+    })));
+    copy.mockReturnValue(pending.promise);
+    const invalidate = captureFaqInvalidation(api);
+    await renderReadyFaqQuery();
+    await clickFaqSearch(user, '合成问题');
+    await user.click(await findFirstCopy());
+    act(() => invalidate({ reason: 'facts-expired', contextId: faqSearchContextId(search) }));
+    expectVisible(await findByText(expiryNotice));
+    expectTextAbsent('合成正文');
+    await act(async () => pending.resolve({ ok: false, code: 'FACTS_EXPIRED', message: expiryNotice }));
+    expectVisible(getByText(expiryNotice));
+    expect(within(getByTestId('error-state')).queryByRole('button')).not.toBeInTheDocument();
+    expectTextAbsent(COPY_SUCCESS_MESSAGE);
   });
 
   it.each([
-    ['facts-expired', '资料资格过期了，请稍后重试。', null],
+    ['facts-expired', expiryNotice, null],
     ['invalidated', '请刷新店铺。', '刷新店铺'],
     ['expired', '资料资格已失效，请重新查询。', '重试'],
   ] as const)('rejects a late search reply after its own %s event arrives first', async (reason, message, action) => {
     const user = userEvent.setup();
-    const session = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席' };
-    const pending = deferred<import('../../src/shared/content-intake-query').IntakeQueryResult<{ rows: import('../../src/shared/content-intake-query').IntakeQueryRow[] }>>();
-    const search = vi.fn().mockReturnValue(pending.promise);
-    let invalidate: (event: import('../../src/shared/content-intake-query').IntakeQueryInvalidationEvent) => void = () => {};
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(session), login: vi.fn(), logout: vi.fn(), onSessionChanged: () => () => {},
-      currentNotice: vi.fn().mockResolvedValue({ ok: true, sessionEpoch: 1, decision: 'accepted', decided_at: '2026-01-01T00:00:00Z',
-        notice: { version: 'v1', content: '合成告知', content_hash: 'a'.repeat(64), published_at: '2026-01-01T00:00:00Z' } }),
-      decideNotice: vi.fn(),
-    };
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }),
-      access: vi.fn().mockResolvedValue({ ok: true, ...emptyIntakeQueryContext(), shops: ['shop-a'], shopId: 'shop-a' }),
-      selectConditions: vi.fn(), selectShop: vi.fn(), search, copy: vi.fn(),
-      cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
-      onInvalidated: listener => { invalidate = listener; return () => {}; },
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成问题' } });
-    await user.click(screen.getByTestId('search-button'));
-    act(() => invalidate({ reason, contextId: search.mock.calls[0][0].contextId }));
-    await act(async () => pending.resolve({ ok: true, rows: [{ kind: 'intake', key: 'stale', rank: 1, title: '失效标题', answerText: '失效正文',
-      applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' }] }));
-    expect(screen.queryByText('失效正文')).not.toBeInTheDocument();
-    const error = screen.getByTestId('error-state');
-    expect(within(error).getByText(message)).toBeVisible();
+    mockFaqProductWithNotice('accepted');
+    const api = mockFaqQuery();
+    const { search } = api;
+    const pending = deferred<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>();
+    search.mockReturnValue(pending.promise);
+    const invalidate = captureFaqInvalidation(api);
+    await renderReadyFaqQuery();
+    await clickFaqSearch(user, '合成问题');
+    act(() => invalidate({ reason, contextId: faqSearchContextId(search) }));
+    await act(async () => pending.resolve(faqSearchReply(faqRow(1, {
+      key: 'stale', title: '失效标题', answerText: '失效正文', applicabilityNote: '',
+    }))));
+    expectTextAbsent('失效正文');
+    const error = getByTestId('error-state');
+    expectVisible(within(error).getByText(message));
     if (action) expect(within(error).getByRole('button', { name: action })).toBeVisible();
     else expect(within(error).queryByRole('button')).not.toBeInTheDocument();
   });
 
   it.each(['shop switch', 'logout'] as const)('ignores an old copy event after %s, but clears a current invalidation', async action => {
     const user = userEvent.setup();
-    const signedIn = { ok: true as const, enabled: true, signedIn: true, sessionEpoch: 1,
-      userId: 'synthetic', role: 'agent' as const, authMode: 'mock' as const,
-      expiresAt: '2099-01-01T00:00:00Z', displayName: '合成坐席', job: null };
+    const signedIn = { ...faqSignedIn(), job: null };
     const signedOut = { ...signedIn, signedIn: false, sessionEpoch: 2, userId: null, role: null, authMode: null, expiresAt: null, displayName: null };
-    const oldCopy = deferred<import('../../src/shared/content-intake-query').IntakeQueryResult<{ copied: true }>>();
-    let sessionChanged: (event: import('../../src/shared/product-session').ProductSessionResult) => void = () => {};
-    let invalidate: (event: import('../../src/shared/content-intake-query').IntakeQueryInvalidationEvent) => void = () => {};
-    const row = (key: string, answerText: string) => ({ kind: 'intake' as const, key, rank: 1 as const, title: key, answerText,
-      applicabilityNote: '', riskNote: '', releaseId: 'r1', validUntil: '2099-01-01T00:00:00Z' });
-    const context = (shopId: string) => ({ ok: true as const, ...emptyIntakeQueryContext(), shops: ['shop-a', 'shop-b'], shopId });
-    const search = vi.fn().mockResolvedValueOnce({ ok: true, rows: [row('old', '旧店合成正文')] })
-      .mockResolvedValueOnce({ ok: true, rows: [row('new', '新上下文合成正文')] });
-    window.customerAgent!.product = {
-      sessionStatus: vi.fn().mockResolvedValue(signedIn), login: vi.fn(), logout: vi.fn(),
-      onSessionChanged: listener => { sessionChanged = listener; return () => {}; },
-      currentNotice: vi.fn(), decideNotice: vi.fn(),
-    };
-    window.customerAgent!.intakeQuery = {
-      mode: vi.fn().mockResolvedValue({ ok: true, enabled: true }), access: vi.fn().mockResolvedValue(context('shop-a')),
-      selectShop: vi.fn(async request => context(request.shopId)), selectConditions: vi.fn(), search,
-      copy: vi.fn().mockReturnValue(oldCopy.promise), cancel: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
-      onInvalidated: listener => { invalidate = listener; return () => {}; },
-    };
-    render(<QueryApp intake />); activateQuery();
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    fireEvent.change(screen.getByTestId('question-input'), { target: { value: '合成问题' } });
-    await user.click(screen.getByTestId('search-button'));
-    await user.click(await screen.findByTestId('copy-button-1'));
-    const oldId = search.mock.calls[0][0].contextId;
+    const oldCopy = deferred<IntakeQueryResult<{ copied: true }>>();
+    let sessionChanged: (event: ProductSessionResult) => void = () => {};
+    const product = mockFaqProduct(signedIn);
+    product.onSessionChanged = listener => { sessionChanged = listener; return () => {}; };
+    const api = mockFaqQuery();
+    const { search, access, selectShop, copy } = api;
+    const invalidate = captureFaqInvalidation(api);
+    const context = (shopId: string) => faqContext({ shops: ['shop-a', 'shop-b'], shopId });
+    search.mockResolvedValueOnce(faqSearchReply(faqRow(1, {
+      key: 'old', title: 'old', answerText: '旧店合成正文', applicabilityNote: '',
+    }))).mockResolvedValueOnce(faqSearchReply(faqRow(1, {
+      key: 'new', title: 'new', answerText: '新上下文合成正文', applicabilityNote: '',
+    })));
+    access.mockResolvedValue(context('shop-a'));
+    selectShop.mockImplementation(async request => context(request.shopId));
+    copy.mockReturnValue(oldCopy.promise);
+    await renderReadyFaqQuery();
+    await clickFaqSearch(user, '合成问题');
+    await user.click(await findFirstCopy());
+    const oldId = faqSearchContextId(search);
     if (action === 'shop switch') {
-      await user.click(screen.getByRole('button', { name: '查询范围' }));
-      await user.selectOptions(screen.getByRole('combobox', { name: '当前店铺' }), 'shop-b');
-      await waitFor(() => expect(screen.getByRole('combobox')).toHaveValue('shop-b'));
+      await user.click(scopeButton());
+      await user.selectOptions(getByRole('combobox', { name: '当前店铺' }), 'shop-b');
+      await waitFor(() => expect(getByRole('combobox')).toHaveValue('shop-b'));
     } else {
       act(() => sessionChanged(signedOut));
-      expect(screen.queryByText('旧店合成正文')).not.toBeInTheDocument();
+      expectTextAbsent('旧店合成正文');
       act(() => sessionChanged({ ...signedIn, sessionEpoch: 3 }));
     }
-    await waitFor(() => expect(screen.getByTestId('search-button')).toBeEnabled());
-    await user.click(screen.getByTestId('search-button'));
-    expect(await screen.findByText('新上下文合成正文')).toBeVisible();
-    const newId = search.mock.calls[1][0].contextId;
+    await waitForFaqSearchEnabled();
+    await user.click(searchButton());
+    expectVisible(await findByText('新上下文合成正文'));
+    const newId = faqSearchContextId(search, 1);
     expect(newId).not.toBe(oldId);
     act(() => invalidate({ reason: 'facts-expired', contextId: oldId }));
-    await act(async () => oldCopy.resolve({ ok: false, code: 'FACTS_EXPIRED', message: '资料资格过期了，请稍后重试。' }));
-    expect(screen.getByText('新上下文合成正文')).toBeVisible();
+    await act(async () => oldCopy.resolve({ ok: false, code: 'FACTS_EXPIRED', message: expiryNotice }));
+    expectVisible(getByText('新上下文合成正文'));
     act(() => invalidate({ reason: 'invalidated', contextId: newId }));
-    expect(screen.queryByText('新上下文合成正文')).not.toBeInTheDocument();
-    expect(within(screen.getByTestId('error-state')).getByRole('button', { name: '刷新店铺' })).toBeVisible();
+    expectTextAbsent('新上下文合成正文');
+    expectVisible(within(getByTestId('error-state')).getByRole('button', { name: '刷新店铺' }));
   });
 
 });

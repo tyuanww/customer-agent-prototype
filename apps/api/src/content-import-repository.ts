@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
 import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import type { AuthenticatedUser } from './auth-service.js';
-import { mapDatabaseContractError } from './database-contract-errors.js';
+import { mapDatabaseContractError, sourceRefusalNotice } from './database-contract-errors.js';
 import type { PreparedIdempotencyHashes } from './idempotency.js';
+import { claimIdempotency } from './repository/idempotency.js';
 import type { OperationFailureCode } from './operation-result.js';
 import {
   createApiRuntimeDiagnostic,
@@ -93,12 +94,6 @@ export type ContentImportRepository = Readonly<{
 
 type ImportPool = Pick<Pool, 'connect'>;
 
-interface IdempotencyRow extends QueryResultRow {
-  action: 'miss' | 'proceed' | 'replay' | 'conflict';
-  response_body: unknown;
-  lease_version?: string | number;
-}
-
 interface EnqueueRow extends QueryResultRow {
   import_batch_id: string;
   status: string;
@@ -117,7 +112,6 @@ interface StatusRow extends QueryResultRow {
 
 const ENQUEUE_SCOPE = '/v1/content/import';
 const CANCEL_SCOPE = '/v1/content/import/cancel';
-const IDEMPOTENCY_LEASE_SECONDS = 60;
 const SOURCE_DENIAL_DETAILS = new Set<string>([
   'SOURCE_NOT_REGISTERED',
   'SOURCE_NOT_ELIGIBLE',
@@ -140,20 +134,6 @@ function failure(
   const base = { ok: false as const, code, commit };
   if (notice !== undefined) return Object.freeze({ ...base, notice });
   return Object.freeze(reason === undefined ? base : { ...base, reason });
-}
-
-const REFUSAL_SENTENCES = new Set([
-  '没有权限，请找人开通。',
-  '资料资格过期了，请稍后重试。',
-]);
-
-/** The plan gives these two refusals their own sentences. The database raises them as ZA005 with
- * that exact MESSAGE, while DETAIL is a generic FORBIDDEN or absent, so a detail-based classifier
- * misses them and the operator would read the generic copy instead. */
-function noticeOf(error: unknown): string | undefined {
-  if (error === null || typeof error !== 'object') return undefined;
-  const message = String(Reflect.get(error, 'message') ?? '');
-  return REFUSAL_SENTENCES.has(message) ? message : undefined;
 }
 
 async function rollback(client: PoolClient): Promise<boolean> {
@@ -179,47 +159,6 @@ function isUnknownCommitError(error: unknown): boolean {
   if (error === null || typeof error !== 'object') return false;
   const code = Reflect.get(error, 'code');
   return typeof code === 'string' && (code.startsWith('08') || code === '57P01' || code === '57P02');
-}
-
-async function claimIdempotency(
-  client: PoolClient,
-  scope: string,
-  key: string,
-  userId: string,
-  hashes: PreparedIdempotencyHashes,
-  leaseOwner: string,
-): Promise<
-  | Readonly<{ action: 'proceed'; leaseVersion: string | number }>
-  | Readonly<{ action: 'replay'; responseBody: unknown }>
-  | Readonly<{ action: 'conflict' }>
-  | Readonly<{ action: 'failure'; code: 'INTERNAL' | 'OVERLOADED' }>
-> {
-  const versionResult = await client.query<{ version: string | null }>(
-    'SELECT public.idempotency_request_hash_version($1, $2, $3) AS version',
-    [scope, key, userId],
-  );
-  const version = versionResult.rows[0]?.version ?? hashes.currentVersion;
-  const requestHash = hashes.hashes[version];
-  if (requestHash === undefined) return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-  const lookup = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_lookup($1, $2, $3, $4, $5)',
-    [scope, key, userId, requestHash, version],
-  );
-  if (lookup.rows[0]?.action === 'replay') {
-    return Object.freeze({ action: 'replay', responseBody: lookup.rows[0].response_body });
-  }
-  if (lookup.rows[0]?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-  const claimed = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_claim($1, $2, $3, $4, $5, $6, $7)',
-    [scope, key, userId, requestHash, version, leaseOwner, IDEMPOTENCY_LEASE_SECONDS],
-  );
-  const row = claimed.rows[0];
-  if (row?.action === 'replay') return Object.freeze({ action: 'replay', responseBody: row.response_body });
-  if (row?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-  if (row?.action !== 'proceed' || row.lease_version === undefined) {
-    return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-  }
-  return Object.freeze({ action: 'proceed', leaseVersion: row.lease_version });
 }
 
 export function unavailableContentImportRepository(): ContentImportRepository {
@@ -341,10 +280,7 @@ export function createContentImportRepository(
           status: 'validating',
           source_binding_hash: row.source_binding_hash,
         });
-        await client.query(
-          'SELECT public.idempotency_complete($1, $2, $3, $4, 202, $5::jsonb, TRUE)',
-          [ENQUEUE_SCOPE, request.idempotencyKey, leaseOwner, claim.leaseVersion, JSON.stringify(response)],
-        );
+        await claim.complete(202, response);
         try {
           await client.query('COMMIT');
         } catch (error) {
@@ -355,7 +291,7 @@ export function createContentImportRepository(
       } catch (error: unknown) {
         const rolledBack = await rollback(client);
         broken = !rolledBack;
-        const notice = noticeOf(error);
+        const notice = sourceRefusalNotice(error);
         if (notice !== undefined) {
           // Raised by the source-set or facts check. Send the sentence as-is and do not record it
           // as a source denial: it is not one of the audited source reasons.
@@ -475,10 +411,7 @@ export function createContentImportRepository(
           import_batch_id: importBatchId,
           status: 'failed',
         });
-        await client.query(
-          'SELECT public.idempotency_complete($1, $2, $3, $4, 200, $5::jsonb, TRUE)',
-          [CANCEL_SCOPE, idempotencyKey, leaseOwner, claim.leaseVersion, JSON.stringify(response)],
-        );
+        await claim.complete(200, response);
         try {
           await client.query('COMMIT');
         } catch (error) {

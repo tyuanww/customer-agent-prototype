@@ -66,7 +66,7 @@ function searchRequest(): PreparedSearchOperation {
 }
 
 function scriptedPool(options: Readonly<{
-  failAt: 'telemetry' | 'commit' | 'none';
+  failAt: 'telemetry' | 'commit' | 'none' | 'lookup' | 'lease';
   rollbackFails?: boolean;
 }>) {
   const release = vi.fn();
@@ -82,9 +82,11 @@ function scriptedPool(options: Readonly<{
       return { rows: [] };
     }
     if (sql.includes('idempotency_request_hash_version')) return { rows: [{ version: null }] };
-    if (sql.includes('idempotency_lookup')) return { rows: [{ action: 'miss' }] };
+    if (sql.includes('idempotency_lookup')) {
+      return { rows: options.failAt === 'lookup' ? [{ action: 'proceed', lease_version: '901' }] : [{ action: 'miss' }] };
+    }
     if (sql.includes('idempotency_claim')) {
-      return { rows: [{ action: 'proceed', lease_version: 1 }] };
+      return { rows: [{ action: 'proceed', lease_version: options.failAt === 'lease' ? null : '901' }] };
     }
     if (sql.includes('WITH scoped AS MATERIALIZED')) return { rows: [NO_HIT_CONTEXT] };
     if (sql.includes('INSERT INTO public.query_events')) {
@@ -104,6 +106,18 @@ function scriptedPool(options: Readonly<{
 }
 
 describe('EventRepository transaction failure boundaries', () => {
+  it.each(['lookup', 'lease'] as const)('rolls back before doing work on an invalid %s result', async (failAt) => {
+    const scripted = scriptedPool({ failAt });
+    const repository = createEventRepository(scripted.pool as never, 'instance_synthetic_test');
+    const resolveSearch = vi.fn();
+    await expect(repository.executeSearch(searchRequest(), resolveSearch)).resolves.toEqual({
+      ok: false,
+      code: 'INTERNAL',
+    });
+    expect(resolveSearch).not.toHaveBeenCalled();
+    expect(scripted.query).toHaveBeenLastCalledWith('ROLLBACK');
+  });
+
   it('uses the coordinated result after the idempotency claim and still records the canonical no-hit event', async () => {
     const scripted = scriptedPool({ failAt: 'none' });
     const repository = createEventRepository(scripted.pool as never, 'instance_synthetic_test');
@@ -132,6 +146,10 @@ describe('EventRepository transaction failure boundaries', () => {
     );
     expect(claimIndex).toBeGreaterThanOrEqual(0);
     expect(eventIndex).toBeGreaterThan(claimIndex);
+    expect(scripted.query).toHaveBeenCalledWith(
+      expect.stringContaining('idempotency_complete'),
+      ['/v1/search', searchRequest().queryId, 'instance_synthetic_test', '901', 200, expect.any(String)],
+    );
   });
 
   it('never labels an ambiguous COMMIT transport failure as a zero-write response', async () => {

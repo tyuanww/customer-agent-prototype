@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Ref } from 'react';
 import type { IntakeQueryConditions, IntakeQueryOption, IntakeQuerySelection } from '@shared/content-intake-query';
+import { describeShops } from '../../lib/intake-shop-labels';
 import type { useIntakeShops } from './use-intake-shops';
 
 type IntakeFilterState = ReturnType<typeof useIntakeShops>;
@@ -55,18 +56,8 @@ function ConditionControls({ menu, labels, prefix = '', disabled, onChange, onLa
   </div>;
 }
 
-function shopOptionLabel(id: string, names: Map<string, string>, repeats: Map<string, number>): string {
-  const name = names.get(id);
-  if (!name) return id;
-  return (repeats.get(name) ?? 0) > 1 ? `${name}（${id}）` : name;
-}
-
 export function describeIntakeQueryScope(state: IntakeFilterState) {
-  const names = new Map(state.shopNamesValidUntil && Date.parse(state.shopNamesValidUntil) > Date.now()
-    ? state.shopNames.map(name => [name.id, name.label]) : []);
-  const repeats = new Map<string, number>();
-  for (const name of names.values()) repeats.set(name, (repeats.get(name) ?? 0) + 1);
-  const shopLabels = new Map(state.shops.map(id => [id, shopOptionLabel(id, names, repeats)]));
+  const { shopLabels, usingShopIds } = describeShops(state);
   const shop = state.shopId ? shopLabels.get(state.shopId) ?? state.shopId : '';
   const faq = conditionLabels(state);
   const sop = state.workflow?.filters ? conditionLabels(state.workflow.filters) : null;
@@ -81,7 +72,7 @@ export function describeIntakeQueryScope(state: IntakeFilterState) {
   ].join(' · ');
   const context = shop ? { shop, filterCount: faq.products.length + faq.scenarios.length
     + (sop ? sop.products.length + sop.scenarios.length : 0) } : null;
-  return { shopLabels, usingShopIds: state.shops.some(id => !names.has(id)), context, description, faq, sop };
+  return { shopLabels, usingShopIds, context, description, faq, sop };
 }
 
 export function IntakeQueryFilters({ state, scope, signedIn, open, shopControlRef, showError, onLayoutChange }: {

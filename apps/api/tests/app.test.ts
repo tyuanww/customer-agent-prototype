@@ -13,7 +13,11 @@ import type { ClientConfig } from 'pg';
 import { CONTRACT_PROVENANCE } from '@customer-agent/contracts/provenance';
 import { applyDatabaseMigrations } from '@customer-agent/database';
 import { Pg15Harness } from '@customer-agent/database/testkit';
-import { createApiApp, createSyntheticTestApiApp } from '../src/app.js';
+import {
+  createApiApp,
+  createSyntheticTestApiApp,
+  type ApiAppOptions,
+} from '../src/app.js';
 import * as publicApi from '../src/index.js';
 import {
   ApiConfigError,
@@ -69,6 +73,15 @@ const PHASE1_POLICY_OFF = Object.freeze({
   metrics_experimental_kpi: false,
 } satisfies ServicePolicyFlags);
 
+const mockAgentHeaders = {
+  'x-mock-user': 'usr_synthetic_agent_001',
+  'x-mock-role': 'agent',
+};
+const mockOwnerHeaders = {
+  'x-mock-user': 'usr_synthetic_owner_001',
+  'x-mock-role': 'owner',
+};
+
 afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
@@ -84,17 +97,7 @@ function testConfig() {
   });
 }
 
-function stubRepository(
-  checks: ServiceReadinessChecks = W5_NOT_READY,
-): ServiceRepository & Readonly<{
-  readiness: ReturnType<typeof vi.fn<ServiceRepository['readiness']>>;
-  readPolicyFlags: ReturnType<typeof vi.fn<ServiceRepository['readPolicyFlags']>>;
-  searchCandidates: ReturnType<typeof vi.fn<ServiceRepository['searchCandidates']>>;
-  executeSearch: ReturnType<typeof vi.fn<ServiceRepository['executeSearch']>>;
-  recordAdoption: ReturnType<typeof vi.fn<ServiceRepository['recordAdoption']>>;
-  recordEscalation: ReturnType<typeof vi.fn<ServiceRepository['recordEscalation']>>;
-  close: ReturnType<typeof vi.fn<ServiceRepository['close']>>;
-}> {
+function stubRepository(checks: ServiceReadinessChecks = W5_NOT_READY) {
   return {
     readiness: vi.fn<ServiceRepository['readiness']>().mockResolvedValue(checks),
     readPolicyFlags: vi.fn<ServiceRepository['readPolicyFlags']>()
@@ -109,17 +112,52 @@ function stubRepository(
       .mockResolvedValue(Object.freeze({ ok: false, code: 'OVERLOADED' })),
     contentImport: unavailableContentImportRepository(),
     close: vi.fn<ServiceRepository['close']>().mockResolvedValue(undefined),
-  };
+  } satisfies ServiceRepository;
 }
 
-function stubPolicyAdminRepository(): PolicyAdminRepository & Readonly<{
-  setPolicyFlag: ReturnType<typeof vi.fn<PolicyAdminRepository['setPolicyFlag']>>;
-  close: ReturnType<typeof vi.fn<PolicyAdminRepository['close']>>;
-}> {
+function stubPolicyAdminRepository() {
   return {
     setPolicyFlag: vi.fn<PolicyAdminRepository['setPolicyFlag']>()
       .mockResolvedValue(Object.freeze({ ok: true })),
     close: vi.fn<PolicyAdminRepository['close']>().mockResolvedValue(undefined),
+  } satisfies PolicyAdminRepository;
+}
+
+function openTestApp({
+  repository = stubRepository(),
+  ...options
+}: Partial<Omit<ApiAppOptions, 'config'>> = {}) {
+  const app = createApiApp({ config: testConfig(), repository, ...options });
+  openApps.push(app);
+  return app;
+}
+
+function writePolicyFlag(
+  app: FastifyInstance,
+  payload: { flag_key: string; flag_value: boolean; adr_id: string | null },
+  headers: Record<string, string>,
+) {
+  return app.inject({ method: 'POST', url: '/v1/policy/flags', headers, payload });
+}
+
+function readinessOwners(status: 'ok' | 'not_ready') {
+  const overloaded = { ok: false, code: 'OVERLOADED' } as const;
+  const unavailable = async () => Object.freeze({ ...overloaded });
+  const rolledBack = async () => Object.freeze({ ...overloaded, commit: 'rolled_back' } as const);
+  const readiness = async () => status;
+  return {
+    contentImportDependencies: {
+      service: { acceptUpload: rolledBack, readStatus: rolledBack, cancel: rolledBack, readiness },
+    },
+    announceDependencies: {
+      service: {
+        current: unavailable,
+        snapshot: unavailable,
+        ack: unavailable,
+        readiness,
+        close: async () => undefined,
+      },
+    },
   };
 }
 
@@ -155,13 +193,9 @@ describe('Application API bootstrap', () => {
 
   it('keeps liveness dependency-free and contract-valid', async () => {
     const repository = stubRepository();
-    const app = createApiApp({
-      config: testConfig(),
-      repository,
-    });
-    openApps.push(app);
+    const app = openTestApp({ repository });
 
-    const response = await app.inject({ method: 'GET', url: '/health' });
+    const response = await app.inject('/health');
 
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('no-store');
@@ -177,13 +211,9 @@ describe('Application API bootstrap', () => {
 
   it('returns the exact ready contract only when every check is ok', async () => {
     const repository = stubRepository(ALL_READY);
-    const app = createApiApp({
-      config: testConfig(),
-      repository,
-    });
-    openApps.push(app);
+    const app = openTestApp({ repository });
 
-    const response = await app.inject({ method: 'GET', url: '/ready' });
+    const response = await app.inject('/ready');
 
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('no-store');
@@ -195,15 +225,13 @@ describe('Application API bootstrap', () => {
     const RESTRICTED = 'routine-diagnosis-material-000000000001';
     const logHash = { version: 'hmac-log-v1', key: RESTRICTED };
     const lines: string[] = [];
-    const app = createApiApp({
-      config: testConfig(),
+    const app = openTestApp({
       repository: stubRepository(ALL_READY),
       accessLog: { logHash, sink: (line) => lines.push(line) },
     });
-    openApps.push(app);
 
     // Unauthenticated: the liveness probe still produces exactly one line.
-    const health = await app.inject({ method: 'GET', url: '/health' });
+    const health = await app.inject('/health');
     expect(health.statusCode).toBe(200);
     expect(lines).toHaveLength(1);
     const anonymous = JSON.parse(lines[0]!) as Record<string, unknown>;
@@ -244,13 +272,12 @@ describe('Application API bootstrap', () => {
 
   it('logs route templates without query parameters or dynamic path values', async () => {
     const lines: string[] = [];
-    const app = createApiApp({
-      config: testConfig(), repository: stubRepository(ALL_READY),
+    const app = openTestApp({
+      repository: stubRepository(ALL_READY),
       accessLog: { logHash: { version: 'hmac-log-v1', key: 'routine-diagnosis-material-000000000001' }, sink: line => lines.push(line) },
       testPublicRoutes: ['GET /synthetic/:id'],
     });
     app.get('/synthetic/:id', async () => ({ ok: true }));
-    openApps.push(app);
 
     const response = await app.inject({ method: 'GET', url: '/synthetic/private-id?code=synthetic-code&state=synthetic-state' });
     expect(response.statusCode).toBe(200);
@@ -268,19 +295,17 @@ describe('Application API bootstrap', () => {
   it('fails readiness closed for every dependency and repository exceptions', async () => {
     const repository = stubRepository();
     const diagnostics = vi.fn();
-    const app = createApiApp({
-      config: testConfig(),
+    const app = openTestApp({
       repository,
       diagnosticSink: diagnostics,
     });
-    openApps.push(app);
 
     for (const dependency of ['database', 'schema', 'storage', 'content'] as const) {
       repository.readiness.mockResolvedValueOnce({
         ...ALL_READY,
         [dependency]: 'not_ready',
       });
-      const response = await app.inject({ method: 'GET', url: '/ready' });
+      const response = await app.inject('/ready');
       expect(response.statusCode, dependency).toBe(503);
       expect(response.headers['retry-after'], dependency).toBe('1');
       expect(response.headers['cache-control'], dependency).toBe('no-store');
@@ -291,12 +316,12 @@ describe('Application API bootstrap', () => {
     }
 
     repository.readiness.mockResolvedValueOnce({ ...ALL_READY, auth: 'not_ready' });
-    const repositoryCannotOwnAuth = await app.inject({ method: 'GET', url: '/ready' });
+    const repositoryCannotOwnAuth = await app.inject('/ready');
     expect(repositoryCannotOwnAuth.statusCode).toBe(200);
     expect(repositoryCannotOwnAuth.json()).toEqual({ status: 'ready', checks: ALL_READY });
 
     repository.readiness.mockRejectedValueOnce(new Error('private DSN and SQL'));
-    const failed = await app.inject({ method: 'GET', url: '/ready' });
+    const failed = await app.inject('/ready');
     expect(failed.statusCode).toBe(503);
     expect(failed.json()).toEqual({
       status: 'not_ready',
@@ -318,30 +343,9 @@ describe('Application API bootstrap', () => {
 
   it('lets storage and content owners replace repository placeholders', async () => {
     const repository = stubRepository();
-    const app = createApiApp({
-      config: testConfig(),
-      repository,
-      contentImportDependencies: {
-        service: {
-          acceptUpload: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const, commit: 'rolled_back' as const }),
-          readStatus: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const, commit: 'rolled_back' as const }),
-          cancel: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const, commit: 'rolled_back' as const }),
-          readiness: async () => 'ok' as const,
-        },
-      },
-      announceDependencies: {
-        service: {
-          current: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const }),
-          snapshot: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const }),
-          ack: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const }),
-          readiness: async () => 'ok' as const,
-          close: async () => undefined,
-        },
-      },
-    });
-    openApps.push(app);
+    const app = openTestApp({ repository, ...readinessOwners('ok') });
 
-    const response = await app.inject({ method: 'GET', url: '/ready' });
+    const response = await app.inject('/ready');
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
       status: 'ready',
@@ -351,30 +355,9 @@ describe('Application API bootstrap', () => {
 
   it('does not let the repository claim storage or content when owners are wired', async () => {
     const repository = stubRepository(ALL_READY);
-    const app = createApiApp({
-      config: testConfig(),
-      repository,
-      contentImportDependencies: {
-        service: {
-          acceptUpload: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const, commit: 'rolled_back' as const }),
-          readStatus: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const, commit: 'rolled_back' as const }),
-          cancel: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const, commit: 'rolled_back' as const }),
-          readiness: async () => 'not_ready' as const,
-        },
-      },
-      announceDependencies: {
-        service: {
-          current: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const }),
-          snapshot: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const }),
-          ack: async () => Object.freeze({ ok: false as const, code: 'OVERLOADED' as const }),
-          readiness: async () => 'not_ready' as const,
-          close: async () => undefined,
-        },
-      },
-    });
-    openApps.push(app);
+    const app = openTestApp({ repository, ...readinessOwners('not_ready') });
 
-    const response = await app.inject({ method: 'GET', url: '/ready' });
+    const response = await app.inject('/ready');
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({
       status: 'not_ready',
@@ -384,13 +367,10 @@ describe('Application API bootstrap', () => {
 
   it('normalizes unhandled request failures without reflecting private error text', async () => {
     const diagnostics = vi.fn();
-    const app = createApiApp({
-      config: testConfig(),
-      repository: stubRepository(),
+    const app = openTestApp({
       diagnosticSink: diagnostics,
       testPublicRoutes: ['GET /_synthetic-request-failure'],
     });
-    openApps.push(app);
     app.get('/_synthetic-request-failure', async () => {
       throw new Error('private DSN and request payload must not escape');
     });
@@ -409,11 +389,7 @@ describe('Application API bootstrap', () => {
   });
 
   it('keeps the exact method surface while unimplemented M1 ports remain absent', async () => {
-    const app = createApiApp({
-      config: testConfig(),
-      repository: stubRepository(),
-    });
-    openApps.push(app);
+    const app = openTestApp();
 
     for (const url of ['/health', '/ready']) {
       for (const method of ['HEAD', 'POST'] as const) {
@@ -428,11 +404,7 @@ describe('Application API bootstrap', () => {
   });
 
   it('creates an opaque process-local mock session and resolves only its bearer token', async () => {
-    const app = createApiApp({
-      config: testConfig(),
-      repository: stubRepository(),
-    });
-    openApps.push(app);
+    const app = openTestApp();
 
     const login = await app.inject({
       method: 'POST',
@@ -469,10 +441,7 @@ describe('Application API bootstrap', () => {
     const headerIdentity = await app.inject({
       method: 'GET',
       url: '/v1/auth/me',
-      headers: {
-        'x-mock-user': 'usr_synthetic_owner_001',
-        'x-mock-role': 'owner',
-      },
+      headers: mockOwnerHeaders,
     });
     expect(headerIdentity.statusCode).toBe(200);
     expect(headerIdentity.json()).toEqual({
@@ -483,11 +452,7 @@ describe('Application API bootstrap', () => {
   });
 
   it('rejects malformed claims, unknown fields and invalid bearer credentials with contract envelopes', async () => {
-    const app = createApiApp({
-      config: testConfig(),
-      repository: stubRepository(),
-    });
-    openApps.push(app);
+    const app = openTestApp();
 
     for (const payload of [
       { user_id: '', role: 'agent' },
@@ -532,11 +497,7 @@ describe('Application API bootstrap', () => {
   });
 
   it('rejects oversized or malformed JSON with the stable validation envelope', async () => {
-    const app = createApiApp({
-      config: testConfig(),
-      repository: stubRepository(),
-    });
-    openApps.push(app);
+    const app = openTestApp();
 
     for (const { headers, payload } of [
       {
@@ -562,21 +523,13 @@ describe('Application API bootstrap', () => {
 
   it('reads Phase 1 policy only for an authenticated identity and fails closed', async () => {
     const repository = stubRepository();
-    const app = createApiApp({
-      config: testConfig(),
-      repository,
-    });
-    openApps.push(app);
+    const app = openTestApp({ repository });
 
-    const unauthorized = await app.inject({ method: 'GET', url: '/v1/policy' });
+    const unauthorized = await app.inject('/v1/policy');
     expect(unauthorized.statusCode).toBe(401);
     expect(repository.readPolicyFlags).not.toHaveBeenCalled();
 
-    const response = await app.inject({
-      method: 'GET',
-      url: '/v1/policy',
-      headers: { 'x-mock-user': 'usr_synthetic_agent_001', 'x-mock-role': 'agent' },
-    });
+    const response = await app.inject({ url: '/v1/policy', headers: mockAgentHeaders });
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('no-store');
     expect(response.json()).toEqual({ ...PHASE1_POLICY_OFF, auth_mode: 'mock' });
@@ -585,21 +538,13 @@ describe('Application API bootstrap', () => {
       ...PHASE1_POLICY_OFF,
       private_database_field: 'must-not-cross-wire-boundary',
     } as never);
-    const allowlisted = await app.inject({
-      method: 'GET',
-      url: '/v1/policy',
-      headers: { 'x-mock-user': 'usr_synthetic_agent_001', 'x-mock-role': 'agent' },
-    });
+    const allowlisted = await app.inject({ url: '/v1/policy', headers: mockAgentHeaders });
     expect(allowlisted.statusCode).toBe(200);
     expect(allowlisted.json()).toEqual({ ...PHASE1_POLICY_OFF, auth_mode: 'mock' });
     expect(allowlisted.body).not.toContain('must-not-cross-wire-boundary');
 
     repository.readPolicyFlags.mockResolvedValueOnce(null);
-    const unavailable = await app.inject({
-      method: 'GET',
-      url: '/v1/policy',
-      headers: { 'x-mock-user': 'usr_synthetic_agent_001', 'x-mock-role': 'agent' },
-    });
+    const unavailable = await app.inject({ url: '/v1/policy', headers: mockAgentHeaders });
     expect(unavailable.statusCode).toBe(503);
     expect(unavailable.headers['retry-after']).toBe('1');
     expect(unavailable.json()).toEqual({
@@ -609,51 +554,35 @@ describe('Application API bootstrap', () => {
 
   it('authorizes and validates policy writes before selecting the admin capability', async () => {
     const adminRepository = stubPolicyAdminRepository();
-    const app = createApiApp({
-      config: testConfig(),
-      repository: stubRepository(),
+    const app = openTestApp({
       policyAdminRepository: adminRepository,
     });
-    openApps.push(app);
     const payload = {
       flag_key: 'llm_ranker',
       flag_value: true,
       adr_id: 'ADR-SYNTHETIC-001',
     };
 
-    const unauthorized = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: { 'idempotency-key': 'synthetic-policy-001' },
-      payload,
-    });
+    const unauthorized = await writePolicyFlag(app, payload, { 'idempotency-key': 'synthetic-policy-001' });
     expect(unauthorized.statusCode).toBe(401);
     expect(adminRepository.setPolicyFlag).not.toHaveBeenCalled();
 
-    const forbidden = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: {
-        'x-mock-user': 'usr_synthetic_agent_001',
-        'x-mock-role': 'agent',
-        'idempotency-key': 'synthetic-policy-001',
-      },
-      payload,
+    const forbidden = await writePolicyFlag(app, payload, {
+      ...mockAgentHeaders,
+      'idempotency-key': 'synthetic-policy-001',
     });
     expect(forbidden.statusCode).toBe(403);
     expect(forbidden.json()).toMatchObject({ error: { code: 'FORBIDDEN' } });
     expect(adminRepository.setPolicyFlag).not.toHaveBeenCalled();
 
-    const hardOff = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: {
-        'x-mock-user': 'usr_synthetic_owner_001',
-        'x-mock-role': 'owner',
+    const hardOff = await writePolicyFlag(
+      app,
+      { flag_key: 'rewrite', flag_value: true, adr_id: 'ADR-SYNTHETIC-002' },
+      {
+        ...mockOwnerHeaders,
         'idempotency-key': 'synthetic-policy-002',
       },
-      payload: { flag_key: 'rewrite', flag_value: true, adr_id: 'ADR-SYNTHETIC-002' },
-    });
+    );
     expect(hardOff.statusCode).toBe(403);
     expect(hardOff.json()).toMatchObject({
       error: {
@@ -667,26 +596,12 @@ describe('Application API bootstrap', () => {
     });
     expect(adminRepository.setPolicyFlag).not.toHaveBeenCalled();
 
-    const missingKey = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: {
-        'x-mock-user': 'usr_synthetic_owner_001',
-        'x-mock-role': 'owner',
-      },
-      payload,
-    });
+    const missingKey = await writePolicyFlag(app, payload, mockOwnerHeaders);
     expect(missingKey.statusCode).toBe(400);
 
-    const success = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: {
-        'x-mock-user': 'usr_synthetic_owner_001',
-        'x-mock-role': 'owner',
-        'idempotency-key': 'synthetic-policy-003',
-      },
-      payload,
+    const success = await writePolicyFlag(app, payload, {
+      ...mockOwnerHeaders,
+      'idempotency-key': 'synthetic-policy-003',
     });
     expect(success.statusCode).toBe(200);
     expect(success.headers['cache-control']).toBe('no-store');
@@ -698,15 +613,9 @@ describe('Application API bootstrap', () => {
     expect(adminRepository.setPolicyFlag).toHaveBeenCalledOnce();
 
     adminRepository.setPolicyFlag.mockResolvedValueOnce({ ok: false, code: 'OVERLOADED' });
-    const unavailable = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: {
-        'x-mock-user': 'usr_synthetic_owner_001',
-        'x-mock-role': 'owner',
-        'idempotency-key': 'synthetic-policy-004',
-      },
-      payload,
+    const unavailable = await writePolicyFlag(app, payload, {
+      ...mockOwnerHeaders,
+      'idempotency-key': 'synthetic-policy-004',
     });
     expect(unavailable.statusCode).toBe(503);
   });
@@ -748,27 +657,20 @@ describe('Application API bootstrap', () => {
         end: vi.fn().mockResolvedValue(undefined),
         on: vi.fn(),
       });
-      const app = createApiApp({
-        config: testConfig(),
-        repository: stubRepository(),
-        policyAdminRepository,
-      });
-      openApps.push(app);
+      const app = openTestApp({ policyAdminRepository });
 
-      const response = await app.inject({
-        method: 'POST',
-        url: '/v1/policy/flags',
-        headers: {
-          'x-mock-user': 'usr_synthetic_owner_001',
-          'x-mock-role': 'owner',
-          'idempotency-key': `synthetic-policy-${label}`,
-        },
-        payload: {
+      const response = await writePolicyFlag(
+        app,
+        {
           flag_key: 'llm_ranker',
           flag_value: true,
           adr_id: 'ADR-SYNTHETIC-RETRY',
         },
-      });
+        {
+          ...mockOwnerHeaders,
+          'idempotency-key': `synthetic-policy-${label}`,
+        },
+      );
 
       expect(response.statusCode, label).toBe(503);
       expect(response.headers['retry-after'], label).toBe('1');
@@ -1261,16 +1163,14 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
     });
     const repository = createServiceRepository(bootstrap.runtimeDatabase);
     const policyAdminRepository = createPolicyAdminRepository(bootstrap.policyAdminDatabase);
-    const app = createApiApp({
-      config: testConfig(),
+    const app = openTestApp({
       repository,
       policyAdminRepository,
     });
-    openApps.push(app);
 
     await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
     await expect(repository.readPolicyFlags()).resolves.toEqual(PHASE1_POLICY_OFF);
-    const response = await app.inject({ method: 'GET', url: '/ready' });
+    const response = await app.inject('/ready');
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({ status: 'not_ready', checks: M1_AUTH_READY });
 
@@ -1286,19 +1186,22 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       await runtimeClient.end();
     }
 
-    const policyWrite = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: {
-        'x-mock-user': 'usr_synthetic_owner_001',
-        'x-mock-role': 'owner',
+    const policyWrite = await writePolicyFlag(
+      app,
+      { flag_key: 'llm_ranker', flag_value: true, adr_id: 'ADR-SYNTHETIC-PG15' },
+      {
+        ...mockOwnerHeaders,
         'idempotency-key': 'synthetic-policy-pg15-001',
       },
-      payload: { flag_key: 'llm_ranker', flag_value: true, adr_id: 'ADR-SYNTHETIC-PG15' },
-    });
+    );
     expect(policyWrite.statusCode).toBe(200);
     expect(policyWrite.json()).toEqual({ ok: true, flag_key: 'llm_ranker', flag_value: true });
 
+    const disablePolicyFlag = (suffix: string) => writePolicyFlag(
+      app,
+      { flag_key: 'llm_ranker', flag_value: false, adr_id: null },
+      { ...mockOwnerHeaders, 'idempotency-key': `synthetic-policy-pg15-${suffix}` },
+    );
     const ownerAfterPolicyWrite = await harness.connect(database.config);
     try {
       const persisted = await ownerAfterPolicyWrite.query<{
@@ -1321,14 +1224,7 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
           schema: 'not_ready',
         });
         await expect(repository.readPolicyFlags()).resolves.toBeNull();
-        const policyUnderDrift = await app.inject({
-          method: 'GET',
-          url: '/v1/policy',
-          headers: {
-            'x-mock-user': 'usr_synthetic_agent_001',
-            'x-mock-role': 'agent',
-          },
-        });
+        const policyUnderDrift = await app.inject({ url: '/v1/policy', headers: mockAgentHeaders });
         expect(policyUnderDrift.statusCode).toBe(503);
       } finally {
         await ownerAfterPolicyWrite.query('REVOKE SELECT ON public.content_current FROM w5_runtime');
@@ -1339,32 +1235,14 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       });
 
       await ownerAfterPolicyWrite.query('GRANT app_runtime TO w1b_admin');
-      const mixedRole = await app.inject({
-        method: 'POST',
-        url: '/v1/policy/flags',
-        headers: {
-          'x-mock-user': 'usr_synthetic_owner_001',
-          'x-mock-role': 'owner',
-          'idempotency-key': 'synthetic-policy-pg15-002',
-        },
-        payload: { flag_key: 'llm_ranker', flag_value: false, adr_id: null },
-      });
+      const mixedRole = await disablePolicyFlag('002');
       expect(mixedRole.statusCode).toBe(403);
       await ownerAfterPolicyWrite.query('REVOKE app_runtime FROM w1b_admin');
 
       await ownerAfterPolicyWrite.query('CREATE ROLE w1b_admin_inheritor LOGIN');
       try {
         await ownerAfterPolicyWrite.query('GRANT w1b_admin TO w1b_admin_inheritor');
-        const inheritedLogin = await app.inject({
-          method: 'POST',
-          url: '/v1/policy/flags',
-          headers: {
-            'x-mock-user': 'usr_synthetic_owner_001',
-            'x-mock-role': 'owner',
-            'idempotency-key': 'synthetic-policy-pg15-003',
-          },
-          payload: { flag_key: 'llm_ranker', flag_value: false, adr_id: null },
-        });
+        const inheritedLogin = await disablePolicyFlag('003');
         expect(inheritedLogin.statusCode).toBe(403);
       } finally {
         await ownerAfterPolicyWrite.query('REVOKE w1b_admin FROM w1b_admin_inheritor')
@@ -1375,16 +1253,7 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       await ownerAfterPolicyWrite.query('CREATE ROLE w1b_admin_peer LOGIN');
       try {
         await ownerAfterPolicyWrite.query('GRANT app_content_admin TO w1b_admin_peer');
-        const sharedCapability = await app.inject({
-          method: 'POST',
-          url: '/v1/policy/flags',
-          headers: {
-            'x-mock-user': 'usr_synthetic_owner_001',
-            'x-mock-role': 'owner',
-            'idempotency-key': 'synthetic-policy-pg15-004',
-          },
-          payload: { flag_key: 'llm_ranker', flag_value: false, adr_id: null },
-        });
+        const sharedCapability = await disablePolicyFlag('004');
         expect(sharedCapability.statusCode).toBe(403);
       } finally {
         await ownerAfterPolicyWrite.query('REVOKE app_content_admin FROM w1b_admin_peer')
@@ -1397,16 +1266,7 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
         SECURITY INVOKER
       `);
       try {
-        const driftedFunction = await app.inject({
-          method: 'POST',
-          url: '/v1/policy/flags',
-          headers: {
-            'x-mock-user': 'usr_synthetic_owner_001',
-            'x-mock-role': 'owner',
-            'idempotency-key': 'synthetic-policy-pg15-005',
-          },
-          payload: { flag_key: 'llm_ranker', flag_value: false, adr_id: null },
-        });
+        const driftedFunction = await disablePolicyFlag('005');
         expect(driftedFunction.statusCode).toBe(403);
       } finally {
         await ownerAfterPolicyWrite.query(`
@@ -1430,91 +1290,69 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       `).catch(() => undefined);
       await ownerAfterPolicyWrite.end();
     }
-    const policyRestore = await app.inject({
-      method: 'POST',
-      url: '/v1/policy/flags',
-      headers: {
-        'x-mock-user': 'usr_synthetic_owner_001',
-        'x-mock-role': 'owner',
-        'idempotency-key': 'synthetic-policy-pg15-006',
-      },
-      payload: { flag_key: 'llm_ranker', flag_value: false, adr_id: null },
-    });
+    const policyRestore = await disablePolicyFlag('006');
     expect(policyRestore.statusCode).toBe(200);
 
     const owner = await harness.connect(database.config);
-    let originalSearchFunctionDefinition: string | undefined;
-    let originalScopeFunctionDefinition: string | undefined;
-    let originalQuestionValidationDefinition: string | undefined;
-    let originalQuestionHashDefinition: string | undefined;
-    let originalPublicQuestionsDefinition: string | undefined;
+    const originalDefinitions: string[] = [];
+    async function saveFunctionDefinition(signature: string, missingDefinition: string) {
+      const saved = await owner.query<{ definition: string }>(
+        'SELECT pg_catalog.pg_get_functiondef($1::pg_catalog.regprocedure) AS definition',
+        [signature],
+      );
+      const definition = saved.rows[0]?.definition;
+      if (!definition) throw new Error(missingDefinition);
+      originalDefinitions.push(definition);
+      return definition;
+    }
     try {
       await owner.query("UPDATE public.policy_flags SET flag_value=TRUE WHERE flag_key='rewrite'");
       await expect(repository.readPolicyFlags()).resolves.toBeNull();
       await owner.query("UPDATE public.policy_flags SET flag_value=FALSE WHERE flag_key='rewrite'");
       await expect(repository.readPolicyFlags()).resolves.toEqual(PHASE1_POLICY_OFF);
 
-      const expectSchemaNotReady = async () => {
-        await expect(repository.readiness()).resolves.toMatchObject({
+      const expectSchemaNotReady = async (operation?: string) => {
+        await expect(repository.readiness(), operation).resolves.toMatchObject({
           database: 'ok',
           schema: 'not_ready',
         });
       };
-      const functionDefinition = await owner.query<{ function_definition: string }>(`
-        SELECT pg_catalog.pg_get_functiondef(
-          'public.search_recommendable_scripts(text,text,text,text)'::pg_catalog.regprocedure
-        ) AS function_definition
-      `);
-      originalSearchFunctionDefinition = functionDefinition.rows[0]?.function_definition;
-      if (!originalSearchFunctionDefinition) {
-        throw new Error('Expected the frozen search function definition');
+      async function expectSchemaDrift(change: string, restore: string) {
+        await owner.query(change);
+        await expectSchemaNotReady(change);
+        await owner.query(restore);
+        await expect(repository.readiness(), restore).resolves.toEqual(W5_NOT_READY);
       }
-      const scopeFunctionDefinition = await owner.query<{ function_definition: string }>(`
-        SELECT pg_catalog.pg_get_functiondef(
-          'public.content_scope_matches(text[],text,text[],text,text,text)'::pg_catalog.regprocedure
-        ) AS function_definition
-      `);
-      originalScopeFunctionDefinition = scopeFunctionDefinition.rows[0]?.function_definition;
-      if (!originalScopeFunctionDefinition) {
-        throw new Error('Expected the frozen scope function definition');
-      }
-      const questionValidationDefinition = await owner.query<{ function_definition: string }>(`
-        SELECT pg_catalog.pg_get_functiondef(
-          'public.content_questions_are_valid(jsonb)'::pg_catalog.regprocedure
-        ) AS function_definition
-      `);
-      originalQuestionValidationDefinition = questionValidationDefinition.rows[0]?.function_definition;
-      if (!originalQuestionValidationDefinition) {
-        throw new Error('Expected the frozen question validation function definition');
-      }
-      const questionHashDefinition = await owner.query<{ function_definition: string }>(`
-        SELECT pg_catalog.pg_get_functiondef(
-          'public.content_question_hash(jsonb)'::pg_catalog.regprocedure
-        ) AS function_definition
-      `);
-      originalQuestionHashDefinition = questionHashDefinition.rows[0]?.function_definition;
-      if (!originalQuestionHashDefinition) {
-        throw new Error('Expected the frozen question hash function definition');
-      }
-      const publicQuestionsDefinition = await owner.query<{ function_definition: string }>(`
-        SELECT pg_catalog.pg_get_functiondef(
-          'public.content_public_questions(jsonb)'::pg_catalog.regprocedure
-        ) AS function_definition
-      `);
-      originalPublicQuestionsDefinition = publicQuestionsDefinition.rows[0]?.function_definition;
-      if (!originalPublicQuestionsDefinition) {
-        throw new Error('Expected the frozen public question projection definition');
-      }
+      const originalSearchFunctionDefinition = await saveFunctionDefinition(
+        'public.search_recommendable_scripts(text,text,text,text)',
+        'Expected the frozen search function definition',
+      );
+      const originalScopeFunctionDefinition = await saveFunctionDefinition(
+        'public.content_scope_matches(text[],text,text[],text,text,text)',
+        'Expected the frozen scope function definition',
+      );
+      const originalQuestionValidationDefinition = await saveFunctionDefinition(
+        'public.content_questions_are_valid(jsonb)',
+        'Expected the frozen question validation function definition',
+      );
+      const originalQuestionHashDefinition = await saveFunctionDefinition(
+        'public.content_question_hash(jsonb)',
+        'Expected the frozen question hash function definition',
+      );
+      const originalPublicQuestionsDefinition = await saveFunctionDefinition(
+        'public.content_public_questions(jsonb)',
+        'Expected the frozen public question projection definition',
+      );
 
-      await owner.query('GRANT SELECT ON public.content_current TO w5_runtime');
-      await expectSchemaNotReady();
-      await owner.query('REVOKE SELECT ON public.content_current FROM w5_runtime');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'GRANT SELECT ON public.content_current TO w5_runtime',
+        'REVOKE SELECT ON public.content_current FROM w5_runtime',
+      );
 
-      await owner.query('GRANT app_content_admin TO w5_runtime');
-      await expectSchemaNotReady();
-      await owner.query('REVOKE app_content_admin FROM w5_runtime');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'GRANT app_content_admin TO w5_runtime',
+        'REVOKE app_content_admin FROM w5_runtime',
+      );
 
       await owner.query('REVOKE app_runtime FROM w5_runtime');
       await owner.query('GRANT app_runtime TO w5_runtime WITH ADMIN OPTION');
@@ -1523,18 +1361,18 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       await owner.query('GRANT app_runtime TO w5_runtime');
       await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
 
-      await owner.query('ALTER ROLE w5_runtime SUPERUSER');
-      await expectSchemaNotReady();
-      await owner.query('ALTER ROLE w5_runtime NOSUPERUSER');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'ALTER ROLE w5_runtime SUPERUSER',
+        'ALTER ROLE w5_runtime NOSUPERUSER',
+      );
 
-      await owner.query('ALTER ROLE app_runtime SUPERUSER');
-      await expectSchemaNotReady();
-      await owner.query(`
-        ALTER ROLE app_runtime
-        NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'ALTER ROLE app_runtime SUPERUSER',
+        `
+          ALTER ROLE app_runtime
+          NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+        `,
+      );
 
       await owner.query('CREATE ROLE w5_definer_attacker NOLOGIN');
       await owner.query('GRANT cs_ai_definer TO w5_definer_attacker');
@@ -1571,80 +1409,80 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       await owner.query('REVOKE SET ON PARAMETER session_replication_role FROM w5_runtime');
       await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
 
-      await owner.query('ALTER ROLE cs_ai_definer SUPERUSER');
-      await expectSchemaNotReady();
-      await owner.query(`
-        ALTER ROLE cs_ai_definer
-        NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'ALTER ROLE cs_ai_definer SUPERUSER',
+        `
+          ALTER ROLE cs_ai_definer
+          NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+        `,
+      );
 
-      await owner.query('GRANT SELECT ON public.release_items TO app_runtime');
-      await expectSchemaNotReady();
-      await owner.query('REVOKE SELECT ON public.release_items FROM app_runtime');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'GRANT SELECT ON public.release_items TO app_runtime',
+        'REVOKE SELECT ON public.release_items FROM app_runtime',
+      );
 
-      await owner.query('REVOKE SELECT ON public.app_users FROM app_runtime');
-      await expectSchemaNotReady();
-      await owner.query('GRANT SELECT ON public.app_users TO app_runtime');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'REVOKE SELECT ON public.app_users FROM app_runtime',
+        'GRANT SELECT ON public.app_users TO app_runtime',
+      );
 
-      await owner.query(`
-        GRANT EXECUTE ON FUNCTION public.publish_content_release(TEXT,TEXT,TEXT,TEXT,TEXT)
-        TO app_runtime
-      `);
-      await expectSchemaNotReady();
-      await owner.query(`
-        REVOKE EXECUTE ON FUNCTION public.publish_content_release(TEXT,TEXT,TEXT,TEXT,TEXT)
-        FROM app_runtime
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          GRANT EXECUTE ON FUNCTION public.publish_content_release(TEXT,TEXT,TEXT,TEXT,TEXT)
+          TO app_runtime
+        `,
+        `
+          REVOKE EXECUTE ON FUNCTION public.publish_content_release(TEXT,TEXT,TEXT,TEXT,TEXT)
+          FROM app_runtime
+        `,
+      );
 
-      await owner.query('GRANT SELECT (answer_text) ON public.release_items TO w5_runtime');
-      await expectSchemaNotReady();
-      await owner.query('REVOKE SELECT (answer_text) ON public.release_items FROM w5_runtime');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'GRANT SELECT (answer_text) ON public.release_items TO w5_runtime',
+        'REVOKE SELECT (answer_text) ON public.release_items FROM w5_runtime',
+      );
 
-      await owner.query('GRANT SELECT (answer_text) ON public.release_items TO app_runtime');
-      await expectSchemaNotReady();
-      await owner.query('REVOKE SELECT (answer_text) ON public.release_items FROM app_runtime');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'GRANT SELECT (answer_text) ON public.release_items TO app_runtime',
+        'REVOKE SELECT (answer_text) ON public.release_items FROM app_runtime',
+      );
 
-      await owner.query(`
-        REVOKE SELECT (tenant_id) ON public.authoritative_source_versions
-        FROM app_runtime
-      `);
-      await expectSchemaNotReady();
-      await owner.query(`
-        GRANT SELECT (tenant_id) ON public.authoritative_source_versions
-        TO app_runtime
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          REVOKE SELECT (tenant_id) ON public.authoritative_source_versions
+          FROM app_runtime
+        `,
+        `
+          GRANT SELECT (tenant_id) ON public.authoritative_source_versions
+          TO app_runtime
+        `,
+      );
 
       await owner.query('CREATE TABLE public.w5_runtime_owned_probe (id INTEGER)');
-      await owner.query('ALTER TABLE public.w5_runtime_owned_probe OWNER TO app_runtime');
-      await expectSchemaNotReady();
-      await owner.query('DROP TABLE public.w5_runtime_owned_probe');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'ALTER TABLE public.w5_runtime_owned_probe OWNER TO app_runtime',
+        'DROP TABLE public.w5_runtime_owned_probe',
+      );
 
-      await owner.query(`ALTER DATABASE "${database.name}" OWNER TO app_runtime`);
-      await expectSchemaNotReady();
-      await owner.query(`ALTER DATABASE "${database.name}" OWNER TO "${harness.owner}"`);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `ALTER DATABASE "${database.name}" OWNER TO app_runtime`,
+        `ALTER DATABASE "${database.name}" OWNER TO "${harness.owner}"`,
+      );
 
       await owner.query('CREATE SCHEMA w5_extra_scope');
       await owner.query('CREATE TABLE w5_extra_scope.private_probe (value TEXT)');
       await owner.query("INSERT INTO w5_extra_scope.private_probe VALUES ('private')");
       await owner.query('GRANT USAGE ON SCHEMA w5_extra_scope TO app_runtime');
-      await owner.query('GRANT SELECT ON w5_extra_scope.private_probe TO app_runtime');
-      await expectSchemaNotReady();
-      await owner.query('DROP SCHEMA w5_extra_scope CASCADE');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'GRANT SELECT ON w5_extra_scope.private_probe TO app_runtime',
+        'DROP SCHEMA w5_extra_scope CASCADE',
+      );
 
-      await owner.query('GRANT CREATE ON SCHEMA public TO PUBLIC');
-      await expectSchemaNotReady();
-      await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        'GRANT CREATE ON SCHEMA public TO PUBLIC',
+        'REVOKE CREATE ON SCHEMA public FROM PUBLIC',
+      );
 
       await owner.query('CREATE ROLE w5_public_schema_writer NOLOGIN');
       await owner.query('GRANT CREATE ON SCHEMA public TO w5_public_schema_writer');
@@ -1653,157 +1491,157 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       await owner.query('DROP ROLE w5_public_schema_writer');
       await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
 
-      await owner.query(`
-        GRANT EXECUTE ON FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        TO w5_runtime
-      `);
-      await expectSchemaNotReady();
-      await owner.query(`
-        REVOKE EXECUTE ON FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        FROM w5_runtime
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          GRANT EXECUTE ON FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          TO w5_runtime
+        `,
+        `
+          REVOKE EXECUTE ON FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          FROM w5_runtime
+        `,
+      );
 
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        SECURITY INVOKER
-      `);
-      await expectSchemaNotReady();
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        SECURITY DEFINER
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          SECURITY INVOKER
+        `,
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          SECURITY DEFINER
+        `,
+      );
 
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        SET search_path TO pg_catalog, public
-      `);
-      await expectSchemaNotReady();
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        SET search_path TO pg_catalog, public, pg_temp
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          SET search_path TO pg_catalog, public
+        `,
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          SET search_path TO pg_catalog, public, pg_temp
+        `,
+      );
 
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        VOLATILE
-      `);
-      await expectSchemaNotReady();
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        STABLE
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          VOLATILE
+        `,
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          STABLE
+        `,
+      );
 
-      await owner.query(`
-        CREATE OR REPLACE FUNCTION public.search_recommendable_scripts(
-          p_actor_user_id TEXT,
-          p_platform TEXT,
-          p_product_context_type TEXT,
-          p_product_context_ref TEXT
-        ) RETURNS TABLE(
-          is_candidate BOOLEAN,
-          script_id TEXT,
-          script_version INTEGER,
-          content_hash TEXT,
-          title TEXT,
-          category TEXT,
-          answer_text TEXT,
-          platform_scope TEXT[],
-          product_scope_type TEXT,
-          product_scope_refs TEXT[],
-          effective_from TIMESTAMPTZ,
-          effective_to TIMESTAMPTZ,
-          intent_taxonomy_version TEXT,
-          intent_id TEXT,
-          risk_level TEXT,
-          risk_categories TEXT[],
-          has_conflict BOOLEAN,
-          placeholder_keys TEXT[],
-          questions JSONB,
-          search_document TSVECTOR,
-          search_fallback_text TEXT,
-          release_id TEXT,
-          source_binding_hash TEXT
-        )
-        LANGUAGE plpgsql
-        SECURITY DEFINER
-        STABLE
-        SET search_path = pg_catalog, public, pg_temp
-        AS $function$
-        BEGIN
-          RETURN;
-        END;
-        $function$
-      `);
-      await expectSchemaNotReady();
-      await owner.query(originalSearchFunctionDefinition);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          CREATE OR REPLACE FUNCTION public.search_recommendable_scripts(
+            p_actor_user_id TEXT,
+            p_platform TEXT,
+            p_product_context_type TEXT,
+            p_product_context_ref TEXT
+          ) RETURNS TABLE(
+            is_candidate BOOLEAN,
+            script_id TEXT,
+            script_version INTEGER,
+            content_hash TEXT,
+            title TEXT,
+            category TEXT,
+            answer_text TEXT,
+            platform_scope TEXT[],
+            product_scope_type TEXT,
+            product_scope_refs TEXT[],
+            effective_from TIMESTAMPTZ,
+            effective_to TIMESTAMPTZ,
+            intent_taxonomy_version TEXT,
+            intent_id TEXT,
+            risk_level TEXT,
+            risk_categories TEXT[],
+            has_conflict BOOLEAN,
+            placeholder_keys TEXT[],
+            questions JSONB,
+            search_document TSVECTOR,
+            search_fallback_text TEXT,
+            release_id TEXT,
+            source_binding_hash TEXT
+          )
+          LANGUAGE plpgsql
+          SECURITY DEFINER
+          STABLE
+          SET search_path = pg_catalog, public, pg_temp
+          AS $function$
+          BEGIN
+            RETURN;
+          END;
+          $function$
+        `,
+        originalSearchFunctionDefinition,
+      );
 
-      await owner.query(`
-        CREATE OR REPLACE FUNCTION public.content_scope_matches(
-          p_platform_scope TEXT[],
-          p_product_scope_type TEXT,
-          p_product_scope_refs TEXT[],
-          p_platform TEXT,
-          p_product_context_type TEXT,
-          p_product_context_ref TEXT
-        ) RETURNS BOOLEAN
-        LANGUAGE sql
-        IMMUTABLE
-        PARALLEL SAFE
-        SET search_path = pg_catalog, public, pg_temp
-        AS 'SELECT TRUE'
-      `);
-      await expectSchemaNotReady();
-      await owner.query(originalScopeFunctionDefinition);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          CREATE OR REPLACE FUNCTION public.content_scope_matches(
+            p_platform_scope TEXT[],
+            p_product_scope_type TEXT,
+            p_product_scope_refs TEXT[],
+            p_platform TEXT,
+            p_product_context_type TEXT,
+            p_product_context_ref TEXT
+          ) RETURNS BOOLEAN
+          LANGUAGE sql
+          IMMUTABLE
+          PARALLEL SAFE
+          SET search_path = pg_catalog, public, pg_temp
+          AS 'SELECT TRUE'
+        `,
+        originalScopeFunctionDefinition,
+      );
 
-      await owner.query(`
-        CREATE OR REPLACE FUNCTION public.content_questions_are_valid(
-          p_questions JSONB
-        ) RETURNS BOOLEAN
-        LANGUAGE sql
-        IMMUTABLE
-        PARALLEL SAFE
-        SET search_path = pg_catalog, public, pg_temp
-        AS 'SELECT TRUE'
-      `);
-      await expectSchemaNotReady();
-      await owner.query(originalQuestionValidationDefinition);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          CREATE OR REPLACE FUNCTION public.content_questions_are_valid(
+            p_questions JSONB
+          ) RETURNS BOOLEAN
+          LANGUAGE sql
+          IMMUTABLE
+          PARALLEL SAFE
+          SET search_path = pg_catalog, public, pg_temp
+          AS 'SELECT TRUE'
+        `,
+        originalQuestionValidationDefinition,
+      );
 
-      await owner.query(`
-        CREATE OR REPLACE FUNCTION public.content_question_hash(
-          p_question JSONB
-        ) RETURNS TEXT
-        LANGUAGE sql
-        IMMUTABLE
-        STRICT
-        PARALLEL SAFE
-        SET search_path = pg_catalog, public, pg_temp
-        AS 'SELECT repeat(''0'', 64)'
-      `);
-      await expectSchemaNotReady();
-      await owner.query(originalQuestionHashDefinition);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          CREATE OR REPLACE FUNCTION public.content_question_hash(
+            p_question JSONB
+          ) RETURNS TEXT
+          LANGUAGE sql
+          IMMUTABLE
+          STRICT
+          PARALLEL SAFE
+          SET search_path = pg_catalog, public, pg_temp
+          AS 'SELECT repeat(''0'', 64)'
+        `,
+        originalQuestionHashDefinition,
+      );
 
-      await owner.query(`
-        CREATE OR REPLACE FUNCTION public.content_public_questions(
-          p_questions JSONB
-        ) RETURNS JSONB
-        LANGUAGE sql
-        IMMUTABLE
-        STRICT
-        PARALLEL SAFE
-        SET search_path = pg_catalog, public, pg_temp
-        AS 'SELECT ''[]''::jsonb'
-      `);
-      await expectSchemaNotReady();
-      await owner.query(originalPublicQuestionsDefinition);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          CREATE OR REPLACE FUNCTION public.content_public_questions(
+            p_questions JSONB
+          ) RETURNS JSONB
+          LANGUAGE sql
+          IMMUTABLE
+          STRICT
+          PARALLEL SAFE
+          SET search_path = pg_catalog, public, pg_temp
+          AS 'SELECT ''[]''::jsonb'
+        `,
+        originalPublicQuestionsDefinition,
+      );
 
       for (const signature of [
         'public.owner_acceptance_release_ready(text)',
@@ -1824,16 +1662,16 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       }
 
       await owner.query('CREATE ROLE w5_alternate_definer NOLOGIN');
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        OWNER TO w5_alternate_definer
-      `);
-      await expectSchemaNotReady();
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        OWNER TO cs_ai_definer
-      `);
-      await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
+      await expectSchemaDrift(
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          OWNER TO w5_alternate_definer
+        `,
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          OWNER TO cs_ai_definer
+        `,
+      );
 
       await owner.query('CREATE ROLE w5_digest_owner NOLOGIN');
       await owner.query('ALTER FUNCTION public.digest(BYTEA,TEXT) OWNER TO w5_digest_owner');
@@ -1869,77 +1707,69 @@ describePg15('Application API PostgreSQL 15 runtime boundary', () => {
       await expect(repository.readiness()).resolves.toEqual(W5_NOT_READY);
     } finally {
       await owner.query('RESET ROLE').catch(() => undefined);
-      if (originalSearchFunctionDefinition) {
-        await owner.query(originalSearchFunctionDefinition).catch(() => undefined);
+      for (const definition of originalDefinitions) {
+        await owner.query(definition).catch(() => undefined);
       }
-      if (originalScopeFunctionDefinition) {
-        await owner.query(originalScopeFunctionDefinition).catch(() => undefined);
+      for (const statement of [
+        `ALTER DATABASE "${database.name}" OWNER TO "${harness.owner}"`,
+        'DROP SCHEMA IF EXISTS w5_extra_scope CASCADE',
+        'DROP FUNCTION IF EXISTS public.w5_public_default_probe()',
+        'DROP TABLE IF EXISTS public.w5_runtime_owned_probe',
+        'REVOKE CREATE ON SCHEMA public FROM PUBLIC',
+        'REVOKE CREATE ON SCHEMA public FROM w5_public_schema_writer',
+        'REVOKE CREATE ON SCHEMA public FROM w5_default_function_owner',
+        `ALTER FUNCTION public.digest(BYTEA,TEXT) OWNER TO "${harness.owner}"`,
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          OWNER TO cs_ai_definer
+        `,
+        `
+          ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          SECURITY DEFINER STABLE
+          SET search_path TO pg_catalog, public, pg_temp
+        `,
+        `
+          REVOKE EXECUTE ON FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
+          FROM w5_runtime
+        `,
+        `
+          REVOKE EXECUTE ON FUNCTION public.publish_content_release(TEXT,TEXT,TEXT,TEXT,TEXT)
+          FROM app_runtime
+        `,
+        'REVOKE SELECT (answer_text) ON public.release_items FROM w5_runtime',
+        'REVOKE SELECT (answer_text) ON public.release_items FROM app_runtime',
+        'REVOKE SELECT ON public.release_items FROM app_runtime',
+        'GRANT SELECT ON public.app_users TO app_runtime',
+        `
+          GRANT SELECT (tenant_id) ON public.authoritative_source_versions
+          TO app_runtime
+        `,
+        'ALTER ROLE w5_runtime NOSUPERUSER',
+        'ALTER ROLE w5_runtime RESET session_replication_role',
+        'REVOKE SET ON PARAMETER session_replication_role FROM w5_runtime',
+        `
+          ALTER ROLE app_runtime
+          NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+        `,
+        `
+          ALTER ROLE cs_ai_definer
+          NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+        `,
+        'REVOKE SELECT ON public.content_current FROM w5_runtime',
+        'REVOKE app_content_admin FROM w5_runtime',
+        'REVOKE cs_ai_definer FROM w5_definer_attacker',
+        'REVOKE w5_runtime FROM w5_unlisted_login',
+        'REVOKE app_runtime FROM w5_runtime',
+        'GRANT app_runtime TO w5_runtime',
+        'DROP ROLE IF EXISTS w5_default_function_owner',
+        'DROP ROLE IF EXISTS w5_alternate_definer',
+        'DROP ROLE IF EXISTS w5_definer_attacker',
+        'DROP ROLE IF EXISTS w5_unlisted_login',
+        'DROP ROLE IF EXISTS w5_public_schema_writer',
+        'DROP ROLE IF EXISTS w5_digest_owner',
+      ]) {
+        await owner.query(statement).catch(() => undefined);
       }
-      if (originalQuestionValidationDefinition) {
-        await owner.query(originalQuestionValidationDefinition).catch(() => undefined);
-      }
-      if (originalQuestionHashDefinition) {
-        await owner.query(originalQuestionHashDefinition).catch(() => undefined);
-      }
-      if (originalPublicQuestionsDefinition) {
-        await owner.query(originalPublicQuestionsDefinition).catch(() => undefined);
-      }
-      await owner.query(`ALTER DATABASE "${database.name}" OWNER TO "${harness.owner}"`).catch(() => undefined);
-      await owner.query('DROP SCHEMA IF EXISTS w5_extra_scope CASCADE').catch(() => undefined);
-      await owner.query('DROP FUNCTION IF EXISTS public.w5_public_default_probe()').catch(() => undefined);
-      await owner.query('DROP TABLE IF EXISTS public.w5_runtime_owned_probe').catch(() => undefined);
-      await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC').catch(() => undefined);
-      await owner.query('REVOKE CREATE ON SCHEMA public FROM w5_public_schema_writer').catch(() => undefined);
-      await owner.query('REVOKE CREATE ON SCHEMA public FROM w5_default_function_owner').catch(() => undefined);
-      await owner.query(`ALTER FUNCTION public.digest(BYTEA,TEXT) OWNER TO "${harness.owner}"`).catch(() => undefined);
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        OWNER TO cs_ai_definer
-      `).catch(() => undefined);
-      await owner.query(`
-        ALTER FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        SECURITY DEFINER STABLE
-        SET search_path TO pg_catalog, public, pg_temp
-      `).catch(() => undefined);
-      await owner.query(`
-        REVOKE EXECUTE ON FUNCTION public.search_recommendable_scripts(TEXT,TEXT,TEXT,TEXT)
-        FROM w5_runtime
-      `).catch(() => undefined);
-      await owner.query(`
-        REVOKE EXECUTE ON FUNCTION public.publish_content_release(TEXT,TEXT,TEXT,TEXT,TEXT)
-        FROM app_runtime
-      `).catch(() => undefined);
-      await owner.query('REVOKE SELECT (answer_text) ON public.release_items FROM w5_runtime').catch(() => undefined);
-      await owner.query('REVOKE SELECT (answer_text) ON public.release_items FROM app_runtime').catch(() => undefined);
-      await owner.query('REVOKE SELECT ON public.release_items FROM app_runtime').catch(() => undefined);
-      await owner.query('GRANT SELECT ON public.app_users TO app_runtime').catch(() => undefined);
-      await owner.query(`
-        GRANT SELECT (tenant_id) ON public.authoritative_source_versions
-        TO app_runtime
-      `).catch(() => undefined);
-      await owner.query('ALTER ROLE w5_runtime NOSUPERUSER').catch(() => undefined);
-      await owner.query('ALTER ROLE w5_runtime RESET session_replication_role').catch(() => undefined);
-      await owner.query('REVOKE SET ON PARAMETER session_replication_role FROM w5_runtime').catch(() => undefined);
-      await owner.query(`
-        ALTER ROLE app_runtime
-        NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-      `).catch(() => undefined);
-      await owner.query(`
-        ALTER ROLE cs_ai_definer
-        NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-      `).catch(() => undefined);
-      await owner.query('REVOKE SELECT ON public.content_current FROM w5_runtime').catch(() => undefined);
-      await owner.query('REVOKE app_content_admin FROM w5_runtime').catch(() => undefined);
-      await owner.query('REVOKE cs_ai_definer FROM w5_definer_attacker').catch(() => undefined);
-      await owner.query('REVOKE w5_runtime FROM w5_unlisted_login').catch(() => undefined);
-      await owner.query('REVOKE app_runtime FROM w5_runtime').catch(() => undefined);
-      await owner.query('GRANT app_runtime TO w5_runtime').catch(() => undefined);
-      await owner.query('DROP ROLE IF EXISTS w5_default_function_owner').catch(() => undefined);
-      await owner.query('DROP ROLE IF EXISTS w5_alternate_definer').catch(() => undefined);
-      await owner.query('DROP ROLE IF EXISTS w5_definer_attacker').catch(() => undefined);
-      await owner.query('DROP ROLE IF EXISTS w5_unlisted_login').catch(() => undefined);
-      await owner.query('DROP ROLE IF EXISTS w5_public_schema_writer').catch(() => undefined);
-      await owner.query('DROP ROLE IF EXISTS w5_digest_owner').catch(() => undefined);
       await owner.end();
     }
   }, 120_000);

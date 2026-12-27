@@ -239,7 +239,8 @@ export function IntakePermissions({
   const [job,setJob]=useState<'grants'|'seats'>(canViewGrantSettings ? 'grants' : 'seats');
   const [grantOpen,setGrantOpen]=useState(false),[seatCreateOpen,setSeatCreateOpen]=useState(false);
   const [seatBatchOpen, setSeatBatchOpen] = useState(false);
-  const batchAvailable = active && canManageAccounts && job === 'seats';
+  const accountsActive = active && canManageAccounts && job === 'seats';
+  const [accountsVisited, setAccountsVisited] = useState(accountsActive);
   const [eligibilityEnded,setEligibilityEnded]=useState(false);
   const mounted=useRef(true),generation=useRef(0),pending=useRef(false);
   const allowReadRef=useRef(active && canViewGrantSettings);
@@ -315,8 +316,9 @@ export function IntakePermissions({
     if (job === 'seats' && !canManageAccounts && canViewGrantSettings) setJob('grants');
   },[job, canViewGrantSettings, canManageAccounts]);
   useEffect(() => {
-    if (!batchAvailable) setSeatBatchOpen(false);
-  }, [batchAvailable]);
+    if (accountsActive || !canManageAccounts) setAccountsVisited(accountsActive);
+    if (!accountsActive) setSeatBatchOpen(false);
+  }, [accountsActive, canManageAccounts]);
   useEffect(()=>{
     if (!canViewGrantSettings) return;
     const api=window.dashboardPermissions;if(!api)return;
@@ -439,7 +441,7 @@ export function IntakePermissions({
         {canManageAccounts && job==='seats'
           ? <DeskButton type="primary" style={{marginBottom:0}} onClick={()=>setSeatCreateOpen(true)}>新建账号</DeskButton>
           : null}
-        {batchAvailable && <DeskButton onClick={() => setSeatBatchOpen(true)}>批量建号</DeskButton>}
+        {accountsActive && <DeskButton onClick={() => setSeatBatchOpen(true)}>批量建号</DeskButton>}
       </span>
     </div>
     {canViewGrantSettings && job==='grants' && view && <>
@@ -513,7 +515,9 @@ export function IntakePermissions({
           </section>}
       </Modal>
     </>}
-    {canManageAccounts ? <div hidden={job!=='seats'}><SeatAccounts disabled={false} createOpen={seatCreateOpen} setCreateOpen={setSeatCreateOpen}
-      batch={batchAvailable ? { open: seatBatchOpen, close: () => setSeatBatchOpen(false) } : null} /></div> : null}
+    {canManageAccounts && (accountsActive || accountsVisited) ? <div hidden={!accountsActive}>
+      <SeatAccounts disabled={false} createOpen={seatCreateOpen} setCreateOpen={setSeatCreateOpen}
+        batch={accountsActive ? { open: seatBatchOpen, close: () => setSeatBatchOpen(false) } : null} />
+    </div> : null}
   </section></div></IntakeAntdTheme>;
 }

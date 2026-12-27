@@ -9,6 +9,8 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isServicePort, loopbackService } from '../packages/unified-contracts/src/runtime-ports.ts';
+import { portInUse, processCommandLine } from './synthetic-stack/process.ts';
 import { parseEnvFile } from './synthetic-stack/profile.ts';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,10 +19,15 @@ const envFile = path.join(formalRoot, 'api.env');
 const logDirectory = path.join(formalRoot, 'logs');
 
 function loadEnv() {
-  // Shares the stack-root env parser so a duplicate or malformed line fails the
-  // same way here as it does for feishu.env and content.env, instead of this
-  // loader quietly taking the last of two conflicting values.
   const env = Object.fromEntries(parseEnvFile(readFileSync(envFile, 'utf8'), 'api.env'));
+  env.CUSTOMER_AGENT_API_PORT ??= '43110';
+  const port = Number(env.CUSTOMER_AGENT_API_PORT);
+  if (!isServicePort(port) || String(port) !== env.CUSTOMER_AGENT_API_PORT) {
+    throw new Error('api.env: invalid or reserved CUSTOMER_AGENT_API_PORT');
+  }
+  if (env.SYNTHETIC_IDENTITY_PROVIDER_ORIGIN !== undefined && !loopbackService(env.SYNTHETIC_IDENTITY_PROVIDER_ORIGIN)) {
+    throw new Error('api.env: invalid or reserved SYNTHETIC_IDENTITY_PROVIDER_ORIGIN');
+  }
   env.PATH = process.env.PATH ?? '';
   env.CONTENT_INTENT_TAXONOMY_VERSION = env.CONTENT_INTENT_TAXONOMY_VERSION ?? 'itax_synthetic_stack_v1';
   env.CONTENT_INTENT_ID = env.CONTENT_INTENT_ID ?? 'intent_synthetic_stack_shipping';
@@ -35,55 +42,45 @@ function loadEnv() {
   return env;
 }
 
-function listening(port) {
+const api = 'apps/api/dist/main.js';
+const worker = 'apps/api/dist/content-worker-main.js';
+
+function ownsProcess(pid, script) {
+  const command = processCommandLine(pid);
+  const packageRoot = path.join(repositoryRoot, 'apps/api');
+  const entry = path.relative(packageRoot, path.join(repositoryRoot, script));
+  const cwd = command === `${process.execPath} ${script}` ? repositoryRoot
+    : command === `node ${entry}` || command === `${process.execPath} ${entry}` ? packageRoot : undefined;
+  if (!cwd) return false;
   try {
-    execFileSync('lsof', ['-nP', `-iTCP:${String(port)}`, '-sTCP:LISTEN'], { stdio: 'ignore' });
-    return true;
+    const files = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd,txt', '-Fn'], { encoding: 'utf8' }).split('\n');
+    return files.includes('n' + cwd) && files.includes('n' + process.execPath);
   } catch {
     return false;
   }
 }
 
-function sleep(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function processAlive(pid) {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  try {
-    const stat = execFileSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' }).trim();
-    return stat.length > 0 && !stat.includes('Z');
-  } catch {
-    return false;
+function requireApiListener(port) {
+  const args = ['-nP', '-a', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fpn'];
+  const lines = execFileSync('lsof', args, { encoding: 'utf8' }).split('\n').filter(line => /^[pn]/u.test(line));
+  if (lines.length !== 2 || !/^p\d+$/u.test(lines[0]) || lines[1] !== `n127.0.0.1:${port}`
+    || !ownsProcess(Number(lines[0].slice(1)), api)) {
+    throw new Error('Cannot verify formal-dev API listener');
   }
 }
 
 function formalWorkerPid() {
-  let lines = '';
+  let lines;
   try {
-    lines = execFileSync('pgrep', ['-fl', 'content-worker-main.js'], { encoding: 'utf8' });
-  } catch {
-    return null;
+    lines = execFileSync('pgrep', ['-f', path.basename(worker)], { encoding: 'utf8' });
+  } catch (error) {
+    if (error.status === 1) return null;
+    throw error;
   }
-  const matches = [];
-  for (const line of lines.split('\n')) {
-    if (!line || line.includes('wt-dashboard')) continue;
-    const pid = Number(line.trim().split(/\s+/, 1)[0]);
-    if (!Number.isInteger(pid) || !processAlive(pid)) continue;
-    try {
-      const cwd = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8' });
-      if (cwd.includes(repositoryRoot) && !cwd.includes('wt-dashboard')) matches.push(pid);
-    } catch {
-      // The process exited between pgrep and lsof.
-    }
-  }
-  if (matches.length === 0) return null;
-  sleep(1000);
-  return matches.find((pid) => processAlive(pid)) ?? null;
+  const matches = lines.trim().split('\n').map(Number).filter(pid => ownsProcess(pid, worker));
+  if (!matches.length) return null;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+  return matches.find(pid => ownsProcess(pid, worker)) ?? null;
 }
 
 function spawnDetached(script, logName) {
@@ -91,7 +88,7 @@ function spawnDetached(script, logName) {
   const log = openSync(path.join(logDirectory, logName), 'a');
   const child = spawn(process.execPath, [script], {
     cwd: repositoryRoot,
-    env: loadEnv(),
+    env,
     detached: true,
     stdio: ['ignore', log, log],
   });
@@ -100,11 +97,12 @@ function spawnDetached(script, logName) {
 }
 
 const env = loadEnv();
-const apiPort = Number(env.CUSTOMER_AGENT_API_PORT ?? '43110');
-if (listening(apiPort)) {
+const apiPort = Number(env.CUSTOMER_AGENT_API_PORT);
+if (await portInUse(apiPort)) {
+  requireApiListener(apiPort);
   console.log(`api already listening on ${String(apiPort)}`);
 } else {
-  const pid = spawnDetached('apps/api/dist/main.js', 'api.log');
+  const pid = spawnDetached(api, 'api.log');
   console.log(`api started pid ${String(pid)}`);
 }
 
@@ -112,6 +110,6 @@ const workerPid = formalWorkerPid();
 if (workerPid !== null) {
   console.log(`worker already running pid ${String(workerPid)}`);
 } else {
-  const pid = spawnDetached('apps/api/dist/content-worker-main.js', 'worker.log');
+  const pid = spawnDetached(worker, 'worker.log');
   console.log(`worker started pid ${String(pid)}`);
 }

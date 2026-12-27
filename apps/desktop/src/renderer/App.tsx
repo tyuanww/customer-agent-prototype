@@ -1,9 +1,21 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { DashboardApp } from './DashboardApp';
 import { FoxApp } from './FoxApp';
 import { QueryApp } from './QueryApp';
-import { readRoleFromLocation } from './lib/window-role';
+import { isIntakePreview } from './lib/window-role';
 import type { RendererRole } from '@shared/overlay-events';
+
+const DashboardApp = lazy(async () => {
+  const module = await import('./DashboardApp');
+  if (isIntakePreview(window.location)) {
+    try {
+      const preview = await import('./intake-review-bridge');
+      preview.installIntakeReviewBridge();
+    } catch {
+      console.warn('工作台预览资料加载失败。');
+    }
+  }
+  return { default: module.DashboardApp };
+});
 
 const LoginApp = lazy(async () => {
   const module = await import('./LoginApp');
@@ -15,33 +27,11 @@ const SopApp = lazy(async () => {
   return { default: module.SopApp };
 });
 
-type AppProps = {
-  role?: RendererRole;
-};
-
-export function App({ role }: AppProps) {
-  const resolved = role ?? readRoleFromLocation();
-  if (resolved === 'fox') {
-    return <FoxApp />;
-  }
-  if (resolved === 'dashboard') {
-    return <DashboardApp />;
-  }
-  if (resolved === 'login') {
-    return (
-      <Suspense fallback={null}>
-        <LoginApp />
-      </Suspense>
-    );
-  }
-  if (resolved === 'sop') {
-    return (
-      <Suspense fallback={null}>
-        <SopApp />
-      </Suspense>
-    );
-  }
-  return <QueryEntry />;
+export function App({ role }: { role: RendererRole }) {
+  if (role === 'fox') return <FoxApp />;
+  if (role === 'query') return <QueryEntry />;
+  const WindowApp = role === 'dashboard' ? DashboardApp : role === 'sop' ? SopApp : LoginApp;
+  return <Suspense fallback={null}><WindowApp /></Suspense>;
 }
 
 /** Resolve Main's profile before mounting query effects; a failed handshake must
@@ -55,9 +45,9 @@ function QueryEntry() {
     const api = window.customerAgent?.intakeQuery;
     if (!api) { setMode(false); return; }
     setError(false);
-    void api.mode().then(result => {
+    void Promise.resolve().then(() => alive ? api.mode() : undefined).then(result => {
       if (!alive) return;
-      if (result.ok) setMode(result.enabled); else setError(true);
+      if (result?.ok) setMode(result.enabled); else setError(true);
     }).catch(() => { if (alive) setError(true); });
     return () => { alive = false; };
   }, [attempt]);

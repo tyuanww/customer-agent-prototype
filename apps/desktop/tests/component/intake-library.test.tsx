@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -36,6 +37,42 @@ function setup() {
  window.dashboardIntakeCatalog={command,current:vi.fn(async():Promise<IntakeCatalogReply>=>({ok:true,view:structuredClone(view)})),onInvalidated:fn=>{listeners.add(fn);return()=>{listeners.delete(fn);};}};
  return {command,listeners,setView:(v:IntakeCatalogView)=>{view=v;}};
 }
+it('starts one read under StrictMode and waits for the shop list before offering a choice', async () => {
+ const { command } = setup();
+ let finish!: (reply: IntakeCatalogReply) => void;
+ command.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+ render(<StrictMode><IntakeLibrary active /></StrictMode>);
+ await waitFor(() => expect(command).toHaveBeenCalledOnce());
+ expect(screen.getByRole('status', { name: '正在读取可用资料' })).toBeVisible();
+ expect(screen.queryByText(/暂无可用店铺/)).toBeNull();
+ expect(screen.queryByRole('tablist')).toBeNull();
+ const view = { ...data(), context: { ...data().context, shopId: null }, validUntil: null, releaseId: null, rows: [] };
+ await act(async () => finish({ ok: true, view }));
+ expect(screen.getByText('选择店铺后，可用话术会出现在这里。')).toBeVisible();
+ expect(screen.getByRole('combobox', { name: '目录店铺' })).toBeEnabled();
+ expect(screen.queryByText(/没有可用店铺/)).toBeNull();
+ expect(screen.queryByRole('tablist')).toBeNull();
+});
+
+it('distinguishes an empty shop list from a pending selection', async () => {
+ const { command } = setup();
+ command.mockResolvedValueOnce({ ok: true, view: { ...data(), context: emptyIntakeQueryContext(), validUntil: null, releaseId: null, rows: [] } });
+ render(<IntakeLibrary active />);
+ expect(await screen.findByText('暂无可用店铺，请联系主管核对权限。')).toBeVisible();
+ expect(screen.queryByRole('combobox', { name: '目录店铺' })).toBeNull();
+ expect(screen.queryByRole('tablist')).toBeNull();
+});
+
+it.each(['NO_GRANT', 'UNAUTHORIZED'])('never displays a snapshot returned alongside %s', async code => {
+ const { command } = setup();
+ command.mockResolvedValueOnce({ ok: false, code, message: '没有权限，请找人开通。', view: data() });
+ render(<IntakeLibrary active />);
+ await screen.findByText(code === 'NO_GRANT' ? '没有权限，请找人开通。' : '请先在查询窗口登录。');
+ expect(screen.queryByText(/合成原文|当前显示 .* 条|暂无可用店铺/)).toBeNull();
+ expect(screen.queryByRole('tablist')).toBeNull();
+ expect(screen.queryByRole('table')).toBeNull();
+});
+
 it('shows entry dates and the read deadline in the same local time zone with an explicit offset',async()=>{
  vi.stubEnv('TZ','America/New_York');vi.useFakeTimers({toFake:['Date']});vi.setSystemTime(new Date('2026-01-15T14:59:00Z'));
  const f=setup(),view=data();view.rows[0]!.effectiveFrom='2026-01-15T15:00:00Z';view.rows[0]!.effectiveTo='2026-01-15T16:00:00Z';
@@ -128,6 +165,8 @@ it('withdraws old content when a refresh fails instead of treating it as an empt
  f.command.mockResolvedValueOnce({ok:false,code:'UNAVAILABLE',message:'合成读取失败',view:null});
  await user.click(screen.getByRole('button',{name:'刷新可用资料'}));
  expect(await screen.findByRole('alert')).toHaveTextContent('合成读取失败');
+ expect(screen.queryByText(/暂无可用店铺|选择店铺后/)).toBeNull();
+ expect(screen.queryByRole('tablist')).toBeNull();
  expect(screen.getByRole('button',{name:'重试'})).toBeVisible();
  expect(screen.queryByText('合成原文 product')).not.toBeInTheDocument();
 });
@@ -188,7 +227,13 @@ it.each(['LIMIT','UNAVAILABLE'] as const)('preserves a real Main command failure
   expect(await screen.findByRole('alert')).toHaveTextContent(`目录失败 ${code}`);
   expect(screen.getByRole('button',{name:'重试'})).toBeVisible();
   expect(screen.queryByRole('row',{name:/洁面用法 0/})).not.toBeInTheDocument();
-  expect(screen.getByRole('button',{name:'刷新可用资料'})).toBeEnabled();expect(invalidations).not.toHaveBeenCalled();
+  expect(screen.queryByRole('button',{name:'刷新可用资料'})).toBeNull();
+  expect(invalidations).not.toHaveBeenCalled();
+  fail=false;
+  await user.click(screen.getByRole('button',{name:'重试'}));
+  expect(await screen.findByRole('row',{name:/洁面用法 0/})).toBeVisible();
+  expect(screen.getByRole('button',{name:'刷新可用资料'})).toBeEnabled();
+  expect(screen.queryByRole('button',{name:'重试'})).toBeNull();
  }finally{cleanup();owner.dispose();}
 });
 
@@ -237,6 +282,7 @@ it('counts a fresh empty snapshot as zero available rows',async()=>{
 it('stores a missing catalog API as the unavailable sentence with a retry',async()=>{
  render(<IntakeLibrary active/>);
  expect(await screen.findByRole('alert')).toHaveTextContent('可用资料暂不可读取，请重试。');
+ expect(screen.queryByRole('button',{name:'刷新可用资料'})).toBeNull();
  expect(screen.getByRole('button',{name:'重试'})).toBeVisible();
  expect(screen.queryByText('请先在查询窗口登录。')).not.toBeInTheDocument();
  expect(screen.queryByRole('heading',{name:'系统同步'})).not.toBeInTheDocument();
@@ -248,6 +294,8 @@ it('stores a signed-out catalog as the logged-out sentence without a retry',asyn
  f.command.mockResolvedValueOnce({ok:true,view});
  render(<IntakeLibrary active/>);
  expect(await screen.findByText('请先在查询窗口登录。')).toBeVisible();
+ expect(screen.queryByText(/暂无可用店铺/)).toBeNull();
+ expect(screen.queryByRole('tablist')).toBeNull();
  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
  expect(screen.queryByRole('button',{name:'重试'})).not.toBeInTheDocument();
  expect(screen.queryByRole('heading',{name:'系统同步'})).not.toBeInTheDocument();

@@ -98,7 +98,7 @@ test('existing generation check rejects artifact drift and missing unified sourc
   assert.equal(readFileSync(target, 'utf8'), original);
 });
 
-test('snapshot consumption accepts the exact 92 tail and locked 87–91 predecessors', async t => {
+test('snapshot consumption accepts the exact 94 tail and locked 87–93 predecessors', async t => {
   const root = copyProduct(t);
   const migrationManifest = path.join(root, 'packages/database/migrations/manifest.generated.json');
   const originalManifest = readFileSync(migrationManifest, 'utf8');
@@ -107,7 +107,7 @@ test('snapshot consumption accepts the exact 92 tail and locked 87–91 predeces
     return 'verified';
   });
   assert.equal(await consume(), 'verified');
-  for (const count of [91, 90, 89, 88, 87]) {
+  for (const count of [93, 92, 91, 90, 89, 88, 87]) {
     const previous = JSON.parse(originalManifest);
     previous.migrations = previous.migrations.slice(0, count);
     if (count === 87) delete previous.compatibility.sop_resource_overlay;
@@ -152,6 +152,10 @@ test('snapshot consumption accepts the exact 92 tail and locked 87–91 predeces
     value => { value.migrations[90].sha256 = '0'.repeat(64); },
     value => { value.migrations[91].id = '0092_other'; },
     value => { value.migrations[91].sha256 = '0'.repeat(64); },
+    value => { value.migrations[93].id = '0094_other'; },
+    value => { value.migrations[93].sha256 = '0'.repeat(64); },
+    value => { value.migrations[92].id = '0093_other'; },
+    value => { value.migrations[92].sha256 = '0'.repeat(64); },
     value => { value.migrations[88].source_ranges = [{ start_line: 1, end_line: 1 }]; },
     value => { value.migrations[88].bytes += 1; },
     value => { value.migrations[88].sha256 = '0'.repeat(64); },
@@ -186,6 +190,10 @@ test('snapshot consumption accepts the exact 92 tail and locked 87–91 predeces
     'packages/database/overlays/0091_sop_entry_stop_batch.sql',
     'packages/database/migrations/0092_production_admin_query_policy.sql',
     'packages/database/overlays/0092_production_admin_query_policy.sql',
+    'packages/database/migrations/0093_access_query_plans.sql',
+    'packages/database/overlays/0093_access_query_plans.sql',
+    'packages/database/migrations/0094_access_revision_json.sql',
+    'packages/database/overlays/0094_access_revision_json.sql',
     'contracts/upstream/customer-agent/sop-unified-contract-set.lock.json',
     'contracts/upstream/customer-agent/sop-unified-corrected-contract-set.lock.json',
     `contracts/upstream/customer-agent/${manifest.contract_set_id}/storage.v1.sql`,

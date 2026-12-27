@@ -14,6 +14,8 @@ const LOGIN_BROWSER_LAUNCH_TIMEOUT_MS = 15_000;
 export const LOGIN_IDENTITY_TIMEOUT_MS = 15_000;
 
 export type LoginWindowHost = {
+  beforeShow?(previous: BrowserWindow | null): void;
+  loginMode?: 'account' | undefined;
   openExternal(url: string): Promise<void>;
   fetch: typeof fetch;
 };
@@ -82,6 +84,7 @@ export function createLoginWindow(
   host: Partial<LoginWindowHost> = {},
 ): LoginWindow & { focus(): void } {
   const provider = productOrigin(providerOrigin); const api = productOrigin(apiOrigin);
+  const { loginMode } = host;
   const openExternal = host.openExternal ?? ((url: string) => shell.openExternal(url));
   const transport = host.fetch ?? desktopFetch;
   // Keep a password-free recovery hint through chooser closure and login expiry.
@@ -172,7 +175,7 @@ export function createLoginWindow(
         };
         ipcMain.handle(IPC_CHANNELS.LOGIN_WINDOW_CHOOSE_FEISHU, async (event) => {
           if (!isLoginSender(event) || handedOff) return { ok: false, code: 'CANCELLED' } satisfies LoginWindowCommandResult;
-          if (accountPending) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
+          if (loginMode === 'account' || accountPending) return { ok: false, code: 'UNAVAILABLE' } satisfies LoginWindowCommandResult;
           initialUsername = null;
           accountPending = true;
           try {
@@ -276,8 +279,8 @@ export function createLoginWindow(
           cancel();
         });
         const passwordChange = recovery && (recovery.outcome === 'confirmed' ? 'confirmed' : 'unknown');
-        void loadChooser(window, passwordChange, devServerUrl?.()).then(() => {
-          if (!closed && !window.isDestroyed()) presentLoginWindow(window);
+        void loadChooser(window, passwordChange, loginMode, devServerUrl?.()).then(() => {
+          if (!closed && !window.isDestroyed()) presentLoginWindow(window, host.beforeShow);
         }).catch(() => finish(new ProductHttpError('UNAVAILABLE')));
       });
     },
@@ -390,7 +393,7 @@ async function changeInitialPassword(
   return { ok: false, code: 'CHANGE_UNCERTAIN' };
 }
 
-function presentLoginWindow(window: BrowserWindow): void {
+function presentLoginWindow(window: BrowserWindow, beforeShow: LoginWindowHost['beforeShow']): void {
   const previous = BrowserWindow.getFocusedWindow();
   if (process.platform !== 'darwin') {
     window.setAlwaysOnTop(true);
@@ -398,6 +401,7 @@ function presentLoginWindow(window: BrowserWindow): void {
     // A Query window is already above normal macOS windows.
     window.setAlwaysOnTop(true, 'modal-panel');
   }
+  beforeShow?.(previous);
   window.show();
   focusLoginWindow(window);
   window.once('closed', () => restorePreviousFocus(previous, window));
@@ -419,8 +423,9 @@ function restorePreviousFocus(previous: BrowserWindow | null, login: BrowserWind
   }
 }
 
-async function loadChooser(window: BrowserWindow, passwordChange: FirstPasswordRecovery | null, devServerUrl?: string) {
-  const query: Record<string, string> = { role: 'login', platform: process.platform };
+async function loadChooser(window: BrowserWindow, passwordChange: FirstPasswordRecovery | null,
+  loginMode: LoginWindowHost['loginMode'], devServerUrl?: string) {
+  const query: Record<string, string> = { role: 'login', platform: process.platform, loginMode: loginMode ?? 'both' };
   if (passwordChange) query.passwordChange = passwordChange;
   if (devServerUrl) {
     const target = new URL(devServerUrl);

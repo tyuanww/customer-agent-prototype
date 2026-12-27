@@ -73,6 +73,14 @@ function scriptedPool(
   };
 }
 
+function afterLookupMiss(handle: (sql: string) => unknown) {
+  return scriptedPool((sql) => {
+    if (sql.includes('idempotency_request_hash_version')) return { rows: [{ version: null }] };
+    if (sql.includes('idempotency_lookup')) return { rows: [{ action: 'miss' }] };
+    return handle(sql);
+  });
+}
+
 describe('iteration task repository', () => {
   it('lists empty, filtered, and cursor pages without inventing ticket rows', async () => {
     const server = readFileSync(
@@ -211,11 +219,21 @@ describe('iteration task repository', () => {
     });
   });
 
+  it('rejects a missing lookup row before claiming the task', async () => {
+    const missing = scriptedPool((sql) => {
+      if (sql.includes('idempotency_request_hash_version')) return { rows: [{ version: null }] };
+      return { rows: [] };
+    });
+    expect(await createIterationTaskRepository(missing.pool as never).start(startRequest())).toEqual({
+      ok: false,
+      code: 'INTERNAL',
+    });
+    expect(missing.query.mock.calls.some(([sql]) => sql.includes('idempotency_claim'))).toBe(false);
+  });
+
   it('starts and closes through idempotency proceed, replay, conflict, and SQL errors', async () => {
     const startedRow = taskRow({ status: 'in_progress', version: 2 });
-    const proceed = scriptedPool((sql) => {
-      if (sql.includes('idempotency_request_hash_version')) return { rows: [{ version: null }] };
-      if (sql.includes('idempotency_lookup')) return { rows: [{ action: 'miss' }] };
+    const proceed = afterLookupMiss((sql) => {
       if (sql.includes('idempotency_claim')) return { rows: [{ action: 'proceed', lease_version: 1 }] };
       if (sql.includes('start_iteration_task')) return { rows: [startedRow] };
       if (sql.includes('close_iteration_task')) {
@@ -302,9 +320,7 @@ describe('iteration task repository', () => {
       code: 'INTERNAL',
     });
 
-    const claimReplay = scriptedPool((sql) => {
-      if (sql.includes('idempotency_request_hash_version')) return { rows: [{ version: null }] };
-      if (sql.includes('idempotency_lookup')) return { rows: [{ action: 'miss' }] };
+    const claimReplay = afterLookupMiss((sql) => {
       if (sql.includes('idempotency_claim')) {
         return { rows: [{ action: 'replay', response_body: replayBody }] };
       }
@@ -315,7 +331,7 @@ describe('iteration task repository', () => {
       response: { status: 'in_progress' },
     });
 
-    const claimConflict = scriptedPool((sql) => {
+    const claimConflict = afterLookupMiss((sql) => {
       if (sql.includes('idempotency_claim')) return { rows: [{ action: 'conflict' }] };
       return { rows: [] };
     });
@@ -324,7 +340,7 @@ describe('iteration task repository', () => {
       code: 'CONFLICT',
     });
 
-    const claimMiss = scriptedPool((sql) => {
+    const claimMiss = afterLookupMiss((sql) => {
       if (sql.includes('idempotency_claim')) return { rows: [{ action: 'miss' }] };
       return { rows: [] };
     });
@@ -333,7 +349,7 @@ describe('iteration task repository', () => {
       code: 'INTERNAL',
     });
 
-    const emptyRow = scriptedPool((sql) => {
+    const emptyRow = afterLookupMiss((sql) => {
       if (sql.includes('idempotency_claim')) return { rows: [{ action: 'proceed', lease_version: 1 }] };
       if (sql.includes('start_iteration_task')) return { rows: [] };
       return { rows: [] };
@@ -343,7 +359,7 @@ describe('iteration task repository', () => {
       code: 'INTERNAL',
     });
 
-    const notFound = scriptedPool((sql) => {
+    const notFound = afterLookupMiss((sql) => {
       if (sql.includes('idempotency_claim')) return { rows: [{ action: 'proceed', lease_version: 1 }] };
       if (sql.includes('start_iteration_task')) {
         throw Object.assign(new Error('missing'), { code: 'ZA002', detail: 'NOT_FOUND' });
@@ -355,7 +371,7 @@ describe('iteration task repository', () => {
       code: 'NOT_FOUND',
     });
 
-    const pgConflict = scriptedPool((sql) => {
+    const pgConflict = afterLookupMiss((sql) => {
       if (sql.includes('idempotency_claim')) return { rows: [{ action: 'proceed', lease_version: 1 }] };
       if (sql.includes('close_iteration_task')) {
         throw Object.assign(new Error('cas'), { code: 'ZA003', detail: 'CONFLICT' });
@@ -367,7 +383,7 @@ describe('iteration task repository', () => {
       code: 'CONFLICT',
     });
 
-    const brokenRollback = scriptedPool((sql) => {
+    const brokenRollback = afterLookupMiss((sql) => {
       if (sql === 'ROLLBACK') throw new Error('rollback failed');
       if (sql.includes('idempotency_claim')) return { rows: [{ action: 'proceed', lease_version: 1 }] };
       if (sql.includes('start_iteration_task')) {

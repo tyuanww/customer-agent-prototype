@@ -1,7 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { assertOffRepoIndexPath } from './retrieval-index-store.ts';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { assertOffRepoIndexPath, desktopRepoRoot, writeIndexAtomically } from './retrieval-file.ts';
 import { runtimeStackReadPath } from './packaged-retrieval-paths.ts';
 
 export const RETRIEVAL_TELEMETRY_VERSION = 1;
@@ -50,13 +49,6 @@ const emptyDocument: RetrievalTelemetryDocument = Object.freeze({
   version: RETRIEVAL_TELEMETRY_VERSION,
   events: Object.freeze([]),
 });
-
-function writeAtomic(path: string, body: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tempPath = `${path}.${process.pid}.tmp`;
-  writeFileSync(tempPath, body);
-  renameSync(tempPath, path);
-}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -176,7 +168,7 @@ export function createFileTelemetry(path: string, repoRoot: string): RetrievalTe
     return [...parseRetrievalTelemetry(readFileSync(indexPath, 'utf8')).events];
   };
   const write = (events: readonly TelemetryQuery[]): void => {
-    writeAtomic(indexPath, `${JSON.stringify({
+    writeIndexAtomically(indexPath, `${JSON.stringify({
       version: RETRIEVAL_TELEMETRY_VERSION,
       events: cap(events),
     })}\n`);
@@ -241,10 +233,6 @@ export function defaultTelemetryPath(
   const hydrate = (env.CUSTOMER_AGENT_HYDRATE_INDEX ?? '').trim();
   if (hydrate.length === 0) return '';
   return join(dirname(hydrate), 'retrieval-telemetry.json');
-}
-
-function desktopRepoRoot(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 }
 
 export function loadRetrievalTelemetryStore(

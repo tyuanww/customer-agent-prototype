@@ -51,369 +51,76 @@ function catalogueError(message: string): never {
   throw new DatabaseMigrationError('MIGRATION_CATALOGUE_INVALID', message);
 }
 
-interface CatalogueSuccessorStep {
-  index: number;
-  minimumCatalogueLength: number;
-  id: string;
-  predecessorId?: string;
-  requiresPredecessor: string;
-}
-
 type CatalogueMigration = ExecutableMigrationCatalogue['migrations'][number];
 type SignedSuccessor = ExecutableMigrationCatalogue['compatibility']['repairSuccessor'];
 
-// Named steps after the additive suffix. Repair has no predecessor id.
-// Repair and readiness carry signed provenance; every later step also pins the frozen 0042 checksum.
-const CATALOGUE_SUCCESSOR_STEPS: readonly CatalogueSuccessorStep[] = [
-  {
-    index: 39,
-    minimumCatalogueLength: 40,
-    id: '0040_intake_repair_successor_v1_28',
-    requiresPredecessor: 'Repair requires the preceding additive successor',
-  },
-  {
-    index: 40,
-    minimumCatalogueLength: 41,
-    id: '0041_intake_readiness_v1_29',
-    predecessorId: '0040_intake_repair_successor_v1_28',
-    requiresPredecessor: 'Readiness requires the preceding repair successor',
-  },
-  {
-    index: 41,
-    minimumCatalogueLength: 42,
-    id: '0042_intake_occupied_domain_publish',
-    predecessorId: '0041_intake_readiness_v1_29',
-    requiresPredecessor: 'Occupied-domain publication requires the readiness successor',
-  },
-  {
-    index: 42,
-    minimumCatalogueLength: 43,
-    id: '0043_intake_publish_default_tenant',
-    predecessorId: '0042_intake_occupied_domain_publish',
-    requiresPredecessor: 'Default-tenant publication requires the occupied-domain successor',
-  },
-  {
-    index: 43,
-    minimumCatalogueLength: 44,
-    id: '0044_intake_role_defaults',
-    predecessorId: '0043_intake_publish_default_tenant',
-    requiresPredecessor: 'Role defaults require the default-tenant successor',
-  },
-  {
-    index: 44,
-    minimumCatalogueLength: 45,
-    id: '0045_feishu_agent_admit',
-    predecessorId: '0044_intake_role_defaults',
-    requiresPredecessor: 'Feishu agent admission requires the role-default successor',
-  },
-  {
-    index: 45,
-    minimumCatalogueLength: 46,
-    id: '0046_project_feishu_roster',
-    predecessorId: '0045_feishu_agent_admit',
-    requiresPredecessor: 'Roster projection requires the Feishu agent admission',
-  },
-  {
-    index: 46,
-    minimumCatalogueLength: 47,
-    id: '0047_roster_query_signer',
-    predecessorId: '0046_project_feishu_roster',
-    requiresPredecessor: 'Query signer requires the roster projection',
-  },
-  {
-    index: 47,
-    minimumCatalogueLength: 48,
-    id: '0048_roster_store_set',
-    predecessorId: '0047_roster_query_signer',
-    requiresPredecessor: 'Store set requires the query signer',
-  },
-  {
-    index: 48,
-    minimumCatalogueLength: 49,
-    id: '0049_roster_lifecycle',
-    predecessorId: '0048_roster_store_set',
-    requiresPredecessor: 'Roster lifecycle requires the store set',
-  },
-  {
-    index: 49,
-    minimumCatalogueLength: 50,
-    id: '0050_authorization_sources',
-    predecessorId: '0049_roster_lifecycle',
-    requiresPredecessor: 'Authorization sources require the roster lifecycle',
-  },
-  {
-    index: 50,
-    minimumCatalogueLength: 51,
-    id: '0051_publish_source_set',
-    predecessorId: '0050_authorization_sources',
-    requiresPredecessor: 'Publish source set requires authorization sources',
-  },
-  {
-    index: 51,
-    minimumCatalogueLength: 52,
-    id: '0052_import_source_set',
-    predecessorId: '0051_publish_source_set',
-    requiresPredecessor: 'Import source set requires the publish source set',
-  },
-  {
-    index: 52,
-    minimumCatalogueLength: 53,
-    id: '0053_search_source_set',
-    predecessorId: '0052_import_source_set',
-    requiresPredecessor: 'Search source set requires the import source set',
-  },
-  {
-    index: 53,
-    minimumCatalogueLength: 54,
-    id: '0054_legacy_batch_owner_only',
-    predecessorId: '0053_search_source_set',
-    requiresPredecessor: 'Batch operator admission requires the search source set',
-  },
-  {
-    index: 54,
-    minimumCatalogueLength: 55,
-    id: '0055_grant_steward_required',
-    predecessorId: '0054_legacy_batch_owner_only',
-    requiresPredecessor: 'Steward requirement requires the batch operator admission',
-  },
-  {
-    index: 55,
-    minimumCatalogueLength: 56,
-    id: '0056_cancel_import_owner_only',
-    predecessorId: '0055_grant_steward_required',
-    requiresPredecessor: 'Cancel admission requires the steward requirement',
-  },
-  {
-    index: 56,
-    minimumCatalogueLength: 57,
-    id: '0057_role_ceiling',
-    predecessorId: '0056_cancel_import_owner_only',
-    requiresPredecessor: 'Role ceiling requires the cancel admission',
-  },
-  {
-    index: 57,
-    minimumCatalogueLength: 58,
-    id: '0058_grant_steward_no_restore',
-    predecessorId: '0057_role_ceiling',
-    requiresPredecessor: 'One-way steward requires the role ceiling',
-  },
-  {
-    index: 58,
-    minimumCatalogueLength: 59,
-    id: '0059_query_grant_restamp',
-    predecessorId: '0058_grant_steward_no_restore',
-    requiresPredecessor: 'Query restamp requires the one-way steward guard',
-  },
-  {
-    index: 59,
-    minimumCatalogueLength: 60,
-    id: '0060_grant_issuer_authority',
-    predecessorId: '0059_query_grant_restamp',
-    requiresPredecessor: 'Issuer authority requires the restamped query grants',
-  },
-  {
-    index: 60,
-    minimumCatalogueLength: 61,
-    id: '0061_sop_entry_code_identity',
-    predecessorId: '0060_grant_issuer_authority',
-    requiresPredecessor: 'SOP entry-code identity requires the issuer authority',
-  },
-  {
-    index: 61,
-    minimumCatalogueLength: 62,
-    id: '0062_store_set_authority_retention',
-    predecessorId: '0061_sop_entry_code_identity',
-    requiresPredecessor: 'Store-set retention requires the SOP entry-code identity',
-  },
-  {
-    index: 62,
-    minimumCatalogueLength: 63,
-    id: '0063_store_set_keep_members_boundary',
-    predecessorId: '0062_store_set_authority_retention',
-    requiresPredecessor: 'Keep-members boundary requires the retention trigger',
-  },
-  {
-    index: 63,
-    minimumCatalogueLength: 64,
-    id: '0064_roster_query_requires_reader',
-    predecessorId: '0063_store_set_keep_members_boundary',
-    requiresPredecessor: 'Reader requirement requires the keep-members boundary',
-  },
-  {
-    index: 64,
-    minimumCatalogueLength: 65,
-    id: '0065_legacy_orphan_fk_not_valid',
-    predecessorId: '0064_roster_query_requires_reader',
-    requiresPredecessor: 'Legacy orphan foreign keys require the roster issuance body',
-  },
-  {
-    index: 65,
-    minimumCatalogueLength: 66,
-    id: '0066_policy_version_restamp',
-    predecessorId: '0065_legacy_orphan_fk_not_valid',
-    requiresPredecessor: 'Policy restamp requires the legacy foreign-key repair',
-  },
-  {
-    index: 66,
-    minimumCatalogueLength: 67,
-    id: '0067_inaccuracy_outcome',
-    predecessorId: '0066_policy_version_restamp',
-    requiresPredecessor: 'Inaccuracy outcome read requires the policy restamp',
-  },
-  {
-    index: 67,
-    minimumCatalogueLength: 68,
-    id: '0068_seat_lifecycle',
-    predecessorId: '0067_inaccuracy_outcome',
-    requiresPredecessor: 'Seat lifecycle requires the inaccuracy outcome read',
-  },
-  {
-    index: 68,
-    minimumCatalogueLength: 69,
-    id: '0069_feishu_login_link',
-    predecessorId: '0068_seat_lifecycle',
-    requiresPredecessor: 'Feishu login link requires the seat lifecycle',
-  },
-  {
-    index: 69,
-    minimumCatalogueLength: 70,
-    id: '0070_analytics_question_v1',
-    predecessorId: '0069_feishu_login_link',
-    requiresPredecessor: 'Question ratios require the Feishu login link',
-  },
-  {
-    index: 70,
-    minimumCatalogueLength: 71,
-    id: '0071_analytics_runtime_execute',
-    predecessorId: '0070_analytics_question_v1',
-    requiresPredecessor: 'Runtime execute requires the question function',
-  },
-  {
-    index: 71,
-    minimumCatalogueLength: 72,
-    id: '0072_seat_post_grants',
-    predecessorId: '0071_analytics_runtime_execute',
-    requiresPredecessor: 'Seat post grants require runtime execute',
-  },
-  {
-    index: 72,
-    minimumCatalogueLength: 73,
-    id: '0073_feishu_query_grant',
-    predecessorId: '0072_seat_post_grants',
-    requiresPredecessor: 'Feishu query grants require seat post grants',
-  },
-  {
-    index: 73,
-    minimumCatalogueLength: 74,
-    id: '0074_authorization_deadline_engineer',
-    predecessorId: '0073_feishu_query_grant',
-    requiresPredecessor: 'Authorization deadline engineer support requires Feishu query grants',
-  },
-  {
-    index: 74,
-    minimumCatalogueLength: 75,
-    id: '0075_authorization_deadline_source_null',
-    predecessorId: '0074_authorization_deadline_engineer',
-    requiresPredecessor: 'Authorization deadline source null handling requires engineer support',
-  },
-  {
-    index: 75,
-    minimumCatalogueLength: 76,
-    id: '0076_authorization_decision',
-    predecessorId: '0075_authorization_deadline_source_null',
-    requiresPredecessor: 'Unified authorization requires the source-null successor',
-  },
-  {
-    index: 76,
-    minimumCatalogueLength: 77,
-    id: '0077_manual_identity_grants',
-    predecessorId: '0076_authorization_decision',
-    requiresPredecessor: 'Manual identity grants require unified authorization',
-  },
-  {
-    index: 77,
-    minimumCatalogueLength: 78,
-    id: '0078_seat_manual_grants',
-    predecessorId: '0077_manual_identity_grants',
-    requiresPredecessor: 'Manual seat grants require manual identity grants',
-  },
-  {
-    index: 78,
-    minimumCatalogueLength: 79,
-    id: '0079_directory_identity_activity',
-    predecessorId: '0078_seat_manual_grants',
-    requiresPredecessor: 'Directory link status requires manual seat grants',
-  },
-  {
-    index: 79,
-    minimumCatalogueLength: 80,
-    id: '0080_bind_import_batch_tenant',
-    predecessorId: '0079_directory_identity_activity',
-    requiresPredecessor: 'Actor-bound import tenancy requires directory identity activity',
-  },
-  {
-    index: 80,
-    minimumCatalogueLength: 81,
-    id: '0081_require_import_batch_principal',
-    predecessorId: '0080_bind_import_batch_tenant',
-    requiresPredecessor: 'Required import tenant binding requires actor-bound import tenancy',
-  },
-  {
-    index: 81,
-    minimumCatalogueLength: 82,
-    id: '0082_access_evaluator',
-    predecessorId: '0081_require_import_batch_principal',
-    requiresPredecessor: 'ACL projection requires the import batch identity boundary',
-  },
-  {
-    index: 82,
-    minimumCatalogueLength: 83,
-    id: '0083_sop_pipeline_projection',
-    predecessorId: '0082_access_evaluator',
-    requiresPredecessor: 'SOP release projection requires the ACL projection',
-  },
-  {
-    index: 83,
-    minimumCatalogueLength: 84,
-    id: '0084_sop_unified_storage',
-    predecessorId: '0083_sop_pipeline_projection',
-    requiresPredecessor: 'Unified SOP storage requires the complete formal predecessor',
-  },
-  {
-    index: 84,
-    minimumCatalogueLength: 85,
-    id: '0085_sop_unified_lifecycle',
-    predecessorId: '0084_sop_unified_storage',
-    requiresPredecessor: 'SOP lifecycle requires the exact unified storage predecessor',
-  },
-  { index: 85, minimumCatalogueLength: 86, id: '0086_sop_unified_query',
-    predecessorId: '0085_sop_unified_lifecycle', requiresPredecessor: 'SOP query requires the exact normal lifecycle predecessor' },
-  { index: 86, minimumCatalogueLength: 87, id: '0087_sop_unified_continuation',
-    predecessorId: '0086_sop_unified_query', requiresPredecessor: 'SOP continuation requires the exact normal query predecessor' },
-  { index: 87, minimumCatalogueLength: 88, id: '0088_sop_resource_lifecycle',
-    predecessorId: '0087_sop_unified_continuation', requiresPredecessor: 'SOP resource lifecycle requires the exact continuation predecessor' },
-  { index: 88, minimumCatalogueLength: 89, id: '0089_seat_display_projection',
-    predecessorId: '0088_sop_resource_lifecycle', requiresPredecessor: 'Seat display projection requires the exact resource lifecycle predecessor' },
-  { index: 89, minimumCatalogueLength: 90, id: '0090_owner_reviewed_sop_query_facts',
-    predecessorId: '0089_seat_display_projection', requiresPredecessor: 'Owner-reviewed SOP facts require the exact seat projection predecessor' },
-  { index: 90, minimumCatalogueLength: 91, id: '0091_sop_entry_stop_batch',
-    predecessorId: '0090_owner_reviewed_sop_query_facts', requiresPredecessor: 'SOP entry stop batching requires the exact owner review predecessor' },
-  { index: 91, minimumCatalogueLength: 92, id: '0092_production_admin_query_policy',
-    predecessorId: '0091_sop_entry_stop_batch', requiresPredecessor: 'Production admin query policy requires the exact SOP entry stop predecessor' },
-];
+const REPAIR_INDEX = 39;
+const SUCCESSOR_IDS = [
+  '0040_intake_repair_successor_v1_28',
+  '0041_intake_readiness_v1_29',
+  '0042_intake_occupied_domain_publish',
+  '0043_intake_publish_default_tenant',
+  '0044_intake_role_defaults',
+  '0045_feishu_agent_admit',
+  '0046_project_feishu_roster',
+  '0047_roster_query_signer',
+  '0048_roster_store_set',
+  '0049_roster_lifecycle',
+  '0050_authorization_sources',
+  '0051_publish_source_set',
+  '0052_import_source_set',
+  '0053_search_source_set',
+  '0054_legacy_batch_owner_only',
+  '0055_grant_steward_required',
+  '0056_cancel_import_owner_only',
+  '0057_role_ceiling',
+  '0058_grant_steward_no_restore',
+  '0059_query_grant_restamp',
+  '0060_grant_issuer_authority',
+  '0061_sop_entry_code_identity',
+  '0062_store_set_authority_retention',
+  '0063_store_set_keep_members_boundary',
+  '0064_roster_query_requires_reader',
+  '0065_legacy_orphan_fk_not_valid',
+  '0066_policy_version_restamp',
+  '0067_inaccuracy_outcome',
+  '0068_seat_lifecycle',
+  '0069_feishu_login_link',
+  '0070_analytics_question_v1',
+  '0071_analytics_runtime_execute',
+  '0072_seat_post_grants',
+  '0073_feishu_query_grant',
+  '0074_authorization_deadline_engineer',
+  '0075_authorization_deadline_source_null',
+  '0076_authorization_decision',
+  '0077_manual_identity_grants',
+  '0078_seat_manual_grants',
+  '0079_directory_identity_activity',
+  '0080_bind_import_batch_tenant',
+  '0081_require_import_batch_principal',
+  '0082_access_evaluator',
+  '0083_sop_pipeline_projection',
+  '0084_sop_unified_storage',
+  '0085_sop_unified_lifecycle',
+  '0086_sop_unified_query',
+  '0087_sop_unified_continuation',
+  '0088_sop_resource_lifecycle',
+  '0089_seat_display_projection',
+  '0090_owner_reviewed_sop_query_facts',
+  '0091_sop_entry_stop_batch',
+  '0092_production_admin_query_policy',
+  '0093_access_query_plans',
+  '0094_access_revision_json',
+] as const;
 
-function requiredSuccessorStep(
-  predicate: (step: CatalogueSuccessorStep) => boolean,
-  label: string,
-): CatalogueSuccessorStep {
-  const step = CATALOGUE_SUCCESSOR_STEPS.find(predicate);
-  if (step === undefined) throw new Error(`Catalogue successor table is missing ${label}`);
-  return step;
+export function catalogueSuccessorAt(index: number) {
+  const offset = index - REPAIR_INDEX;
+  return SUCCESSOR_IDS[offset];
 }
 
-const repairSuccessorStep = requiredSuccessorStep((step) => step.predecessorId === undefined, 'repair');
-const readinessSuccessorStep = requiredSuccessorStep((step) => step.predecessorId === repairSuccessorStep.id, 'readiness');
-const occupiedSuccessorStep = requiredSuccessorStep((step) => step.predecessorId === readinessSuccessorStep.id, 'occupied-domain');
+const REPAIR = SUCCESSOR_IDS[0];
+const READINESS = SUCCESSOR_IDS[1];
+const OCCUPIED = SUCCESSOR_IDS[2];
 
 function sameSignedSuccessor(migration: CatalogueMigration, signed: SignedSuccessor): boolean {
   return signed != null
@@ -424,50 +131,37 @@ function sameSignedSuccessor(migration: CatalogueMigration, signed: SignedSucces
 }
 
 function matchesCatalogueSuccessorStep(
-  step: CatalogueSuccessorStep,
+  id: string,
   index: number,
   migration: CatalogueMigration,
   catalogue: ExecutableMigrationCatalogue,
   repair: SignedSuccessor,
   readiness: SignedSuccessor,
 ): boolean {
-  if (
-    index !== step.index
-    || catalogue.migrations.length < step.minimumCatalogueLength
-    || migration.id !== step.id
-    || (step.predecessorId !== undefined && catalogue.migrations[step.index - 1]?.id !== step.predecessorId)
-  ) {
-    return false;
-  }
-  if (step === repairSuccessorStep) return sameSignedSuccessor(migration, repair);
-  if (step === readinessSuccessorStep) {
-    const repairMigration = catalogue.migrations[repairSuccessorStep.index];
+  if (migration.id !== id) return false;
+  if (id === REPAIR) return sameSignedSuccessor(migration, repair);
+  if (catalogue.migrations[index - 1]?.id !== catalogueSuccessorAt(index - 1)) return false;
+  if (id === READINESS) {
     return sameSignedSuccessor(migration, readiness)
       && repair != null
-      && repairMigration?.sha256 === repair.migrationSha256;
+      && catalogue.migrations[index - 1]?.sha256 === repair.migrationSha256;
   }
   if (readiness == null) return false;
-  const occupiedChecksum = step === occupiedSuccessorStep
-    ? migration.sha256
-    : catalogue.migrations[occupiedSuccessorStep.index]?.sha256;
-  return occupiedChecksum === FROZEN_OCCUPIED_SHA256
-    && (step.id !== '0089_seat_display_projection' || migration.sha256 === generatedMigrationCatalogue.migrations[88]?.sha256)
-    && (step.id !== '0090_owner_reviewed_sop_query_facts' || migration.sha256 === generatedMigrationCatalogue.migrations[89]?.sha256)
-    && (step.id !== '0092_production_admin_query_policy' || migration.sha256 === generatedMigrationCatalogue.migrations[91]?.sha256)
-    && (step.id !== '0091_sop_entry_stop_batch' || migration.sha256 === generatedMigrationCatalogue.migrations[90]?.sha256)
-    && (step.id !== '0088_sop_resource_lifecycle' || sameSignedSuccessor(migration, catalogue.compatibility.sopResourceOverlay)
+  if (migration.position >= 89 && migration.sha256 !== generatedMigrationCatalogue.migrations[index]?.sha256) return false;
+  return catalogue.migrations[REPAIR_INDEX + 2]?.sha256 === FROZEN_OCCUPIED_SHA256
+    && (id !== '0088_sop_resource_lifecycle' || sameSignedSuccessor(migration, catalogue.compatibility.sopResourceOverlay)
       && migration.sha256 === generatedMigrationCatalogue.migrations[87]?.sha256
       && catalogue.migrations[86]?.sha256 === catalogue.compatibility.sopContinuationOverlay?.migrationSha256)
-    && (step.id !== '0087_sop_unified_continuation' || sameSignedSuccessor(migration, catalogue.compatibility.sopContinuationOverlay)
+    && (id !== '0087_sop_unified_continuation' || sameSignedSuccessor(migration, catalogue.compatibility.sopContinuationOverlay)
       && migration.sha256 === generatedMigrationCatalogue.migrations[86]?.sha256
       && catalogue.migrations[85]?.sha256 === catalogue.compatibility.sopQueryOverlay?.migrationSha256)
-    && (step.id !== '0086_sop_unified_query' || sameSignedSuccessor(migration, catalogue.compatibility.sopQueryOverlay)
+    && (id !== '0086_sop_unified_query' || sameSignedSuccessor(migration, catalogue.compatibility.sopQueryOverlay)
       && migration.sha256 === generatedMigrationCatalogue.migrations[85]?.sha256
       && catalogue.migrations[84]?.sha256 === catalogue.compatibility.sopLifecycleOverlay?.migrationSha256)
-    && (step.id !== '0085_sop_unified_lifecycle' || sameSignedSuccessor(migration, catalogue.compatibility.sopLifecycleOverlay)
+    && (id !== '0085_sop_unified_lifecycle' || sameSignedSuccessor(migration, catalogue.compatibility.sopLifecycleOverlay)
       && migration.sha256 === generatedMigrationCatalogue.migrations[84]?.sha256
       && catalogue.migrations[83]?.sha256 === catalogue.compatibility.sopUnifiedSuccessor?.migrationSha256)
-    && (step.id !== '0084_sop_unified_storage' || sameSignedSuccessor(migration, catalogue.compatibility.sopUnifiedSuccessor));
+    && (id !== '0084_sop_unified_storage' || sameSignedSuccessor(migration, catalogue.compatibility.sopUnifiedSuccessor));
 }
 
 export function assertMigrationCatalogue(catalogue: ExecutableMigrationCatalogue): void {
@@ -551,32 +245,32 @@ export function assertMigrationCatalogue(catalogue: ExecutableMigrationCatalogue
     const expectedProvenance = prior !== null && index < prior.migrationCount
       ? prior
       : reviewedUpgrades.find(({ migrationCount }) => index < migrationCount) ?? catalogue;
-    const matchesSuccessor = successor !== null
+    const matchesAdditive = index < REPAIR_INDEX
+      && successor !== null
       && migration.contractSetId === successor.contractSetId
       && migration.sourceGitSha === successor.sourceGitSha
       && migration.sourceSchemaSha256 === successor.sourceSchemaSha256
       && successor.contractSetId !== catalogue.contractSetId;
     if (
-      index === occupiedSuccessorStep.index
-      && migration.id === occupiedSuccessorStep.id
+      migration.id === OCCUPIED
       && migration.sha256 !== FROZEN_OCCUPIED_SHA256
     ) {
       catalogueError('Frozen occupied-domain migration 0042 drifted');
     }
-    const step = CATALOGUE_SUCCESSOR_STEPS.find((candidate) => candidate.index === index);
+    const step = catalogueSuccessorAt(index);
     let matchesRepair = false;
     let matchesReadiness = false;
     let matchesUnified = false;
     if (step !== undefined && matchesCatalogueSuccessorStep(step, index, migration, catalogue, repair, readiness)) {
-      if (!successorSuffix) catalogueError(step.requiresPredecessor);
-      matchesRepair = step === repairSuccessorStep;
-      matchesReadiness = step === readinessSuccessorStep;
-      matchesUnified = ['0084_sop_unified_storage', '0085_sop_unified_lifecycle', '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle'].includes(step.id);
+      if (!successorSuffix) catalogueError(`${step} requires the preceding catalogue successor`);
+      matchesRepair = step === REPAIR;
+      matchesReadiness = step === READINESS;
+      matchesUnified = ['0084_sop_unified_storage', '0085_sop_unified_lifecycle', '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle'].includes(step);
       successorSuffix = true;
-    } else if (matchesSuccessor) successorSuffix = true;
+    } else if (matchesAdditive) successorSuffix = true;
     else if (successorSuffix) catalogueError(`Migration catalogue successor suffix is interrupted at ${migration.id}`);
     if (
-      !matchesSuccessor && !matchesRepair && !matchesReadiness && !matchesUnified
+      !matchesAdditive && !matchesRepair && !matchesReadiness && !matchesUnified
       && (migration.contractSetId !== expectedProvenance.contractSetId
       || migration.sourceGitSha !== expectedProvenance.sourceGitSha
       || migration.sourceSchemaSha256 !== expectedProvenance.sourceSchemaSha256)

@@ -6,6 +6,7 @@
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isServicePort } from '../../packages/unified-contracts/src/runtime-ports.ts';
 import { STACK_ROOT } from './profile.ts';
 import { passwordBindingAllowedFromStack } from './seat-binding-lookup.ts';
 import { isAdmittedHost, type PasswordBindingAllowed } from './identity-admission.ts';
@@ -24,6 +25,7 @@ export function createIdentityProvider(
     seatBindingEnabled?: PasswordBindingAllowed;
   }>,
 ) {
+  if (!isServicePort(port)) throw new Error('Invalid identity port');
   const passwordRoutes = createPasswordIdentityRoutes({
     accountsFile, bindingAllowed: bindingAllowed ?? seatBindingEnabled, mode: 'synthetic-fixture',
   });
@@ -40,7 +42,7 @@ export function createIdentityProvider(
       let target: URL;
       try { target = new URL(redirect); } catch { sendIdentityResponse(response, 400, { error: 'invalid_redirect' }); return; }
       if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1'
-        || target.pathname !== '/v1/auth/callback') {
+        || !isServicePort(Number(target.port)) || target.pathname !== '/v1/auth/callback') {
         sendIdentityResponse(response, 400, { error: 'invalid_redirect' }); return;
       }
       // The synthetic provider always grants the default subject; a test that
@@ -84,8 +86,8 @@ export async function runIdentityProvider(port: number): Promise<void> {
 // Spawned directly by stack.ts as `identity-provider.ts <port>`.
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const port = Number(process.argv[2]);
-  if (!Number.isInteger(port) || port < 1024 || port > 65_535) {
-    console.error('[identity] FAILED: a loopback port 1024..65535 is required');
+  if (!isServicePort(port)) {
+    console.error('[identity] FAILED: invalid or reserved identity port');
     process.exitCode = 1;
   } else {
     void runIdentityProvider(port);

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { applyDatabaseMigrations } from '../src/runner.js';
+import { applyDatabaseMigrations, applyMigrationPrefix } from '../src/runner.js';
 import { Pg15Harness } from '../src/testkit/index.js';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -105,14 +105,23 @@ describe.runIf(process.env.CUSTOMER_AGENT_DB_PG15_INTEGRATION === '1')('database
     harness = new Pg15Harness();
     harness.start();
     client = await harness.connect(harness.createDatabase('role_split').config);
-    await applyDatabaseMigrations(client);
+    await applyMigrationPrefix(client, 76);
   }, 120_000);
   afterAll(async () => {
     await client?.end();
     harness?.stop();
   }, 60_000);
 
-  it('denies the crossed execute privileges', async () => {
+  it('retires roster issuance at 0077 and keeps search and snapshot execution separate', async () => {
+    const canIssue = async () => (await client.query<{ allowed: boolean }>(`
+      SELECT pg_catalog.has_function_privilege('intake_business',
+        'content_intake.issue_roster_query(text,text,text)', 'EXECUTE') AS allowed`)).rows[0]?.allowed;
+    expect(await canIssue()).toBe(true);
+    await applyMigrationPrefix(client, 77);
+    expect(await canIssue()).toBe(false);
+    await applyDatabaseMigrations(client);
+    expect(await canIssue()).toBe(false);
+
     const shared = await client.query<{ rolname: string }>(`
       SELECT login.rolname
       FROM pg_catalog.pg_roles login
@@ -131,14 +140,17 @@ describe.runIf(process.env.CUSTOMER_AGENT_DB_PG15_INTEGRATION === '1')('database
       ORDER BY login.rolname`);
     expect(shared.rows).toEqual([]);
     const privileges = await client.query<{
-      runtime_issue: boolean; business_search: boolean; runtime_search: boolean; business_issue: boolean;
+      runtime_issue: boolean; business_search: boolean; runtime_search: boolean;
+      business_snapshot: boolean; runtime_snapshot: boolean; public_snapshot: boolean;
       public_issue: boolean; public_search: boolean; search_owner: string;
     }>(`
       SELECT
         pg_catalog.has_function_privilege('app_runtime', 'content_intake.issue_roster_query(text,text,text)', 'EXECUTE') AS runtime_issue,
         pg_catalog.has_function_privilege('intake_business', 'public.search_recommendable_scripts(text,text,text,text)', 'EXECUTE') AS business_search,
         pg_catalog.has_function_privilege('app_runtime', 'public.search_recommendable_scripts(text,text,text,text)', 'EXECUTE') AS runtime_search,
-        pg_catalog.has_function_privilege('intake_business', 'content_intake.issue_roster_query(text,text,text)', 'EXECUTE') AS business_issue,
+        pg_catalog.has_function_privilege('intake_business', 'content_intake.access_snapshot(text,timestamptz,text[])', 'EXECUTE') AS business_snapshot,
+        pg_catalog.has_function_privilege('app_runtime', 'content_intake.access_snapshot(text,timestamptz,text[])', 'EXECUTE') AS runtime_snapshot,
+        pg_catalog.has_function_privilege('public', 'content_intake.access_snapshot(text,timestamptz,text[])', 'EXECUTE') AS public_snapshot,
         pg_catalog.has_function_privilege('public', 'content_intake.issue_roster_query(text,text,text)', 'EXECUTE') AS public_issue,
         pg_catalog.has_function_privilege('public', 'public.search_recommendable_scripts(text,text,text,text)', 'EXECUTE') AS public_search,
         pg_catalog.pg_get_userbyid(p.proowner) AS search_owner
@@ -148,10 +160,12 @@ describe.runIf(process.env.CUSTOMER_AGENT_DB_PG15_INTEGRATION === '1')('database
       runtime_issue: false,
       business_search: false,
       runtime_search: true,
-      business_issue: true,
+      business_snapshot: true,
+      runtime_snapshot: false,
+      public_snapshot: false,
       public_issue: false,
       public_search: false,
       search_owner: 'cs_ai_definer',
     });
-  });
+  }, 120_000);
 });

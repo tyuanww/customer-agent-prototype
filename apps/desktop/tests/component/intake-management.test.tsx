@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { IntakeManagement } from '../../src/renderer/features/dashboard/IntakeManagement';
+import { visibleIntakeDestinations } from '../../src/renderer/features/dashboard/intake-destination-rows';
 import { renderIntakeDestinations, type IntakeDestinationContext } from '../../src/renderer/features/dashboard/intake-destinations';
 import { ContentIntakeManagement } from '../../src/main/content-intake-management';
 import { ProductHttpError } from '../../src/main/product-http';
@@ -30,13 +31,20 @@ async function choose(user: ReturnType<typeof userEvent.setup>, name: string, op
   await user.click(await screen.findByRole('option', { name: option }));
 }
 
-function destinationContext(overrides: Partial<IntakeDestinationContext> = {}): IntakeDestinationContext {
-  return {
-    active: 'materials', canViewGrantSettings: false, canManageAccounts: false, canUploadSop: false,
-    seatLibraryOnly: false, jobKnown: true, jobPending: false, sessionKey: 'owner:director', workbenchMode: 'faq-v2',
+function destinationContext(overrides: Partial<Omit<IntakeDestinationContext, 'visibleRows'>> = {}): IntakeDestinationContext {
+  const context: Omit<IntakeDestinationContext, 'visibleRows'> = {
+    active: 'materials', grantGate: null, canManageAccounts: false, sopPage: undefined,
+    seatLibraryOnly: false, sessionPhase: 'ready', sessionKey: 'owner:director', workbenchMode: 'faq-v2',
     workbenchStatus: 'ready', showManualSopHint: false, onRetryWorkbench: () => undefined,
-    snapshot: { phase: 'signed-out' }, onOpen: () => undefined, onTodoCount: () => undefined,
+    onOpen: () => undefined, onTodoCount: () => undefined,
     ...overrides,
+  };
+  return {
+    ...context,
+    visibleRows: visibleIntakeDestinations({
+      staffAccess: context.sessionPhase === 'ready' && !context.seatLibraryOnly,
+      settingsOpen: context.sessionPhase === 'ready' && (context.grantGate !== null || context.canManageAccounts),
+    }),
   };
 }
 
@@ -44,7 +52,9 @@ it('reuses the authorized overview list when opening the review page', async () 
   const f = setup(), onOpen = vi.fn();
   const page = render(renderIntakeDestinations(destinationContext({ active: 'overview', onOpen })));
   try {
-    expect(await screen.findByRole('cell', { name: /产品 \/ candidate-a/ })).toBeInTheDocument();
+    const batch = within(await screen.findByRole('row', { name: /candidate-a/ }));
+    expect(batch.getByRole('cell', { name: /candidate-a/ })).toBeInTheDocument();
+    expect(batch.getByRole('cell', { name: '产品' })).toBeInTheDocument();
     expect(screen.getByTestId('module-overview')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '上传资料' })).not.toBeInTheDocument();
     await f.user.click(screen.getByRole('button', { name: '查看全部资料' }));
@@ -93,7 +103,7 @@ it('clears hidden materials on logout, session change and invalidation', async (
       await f.user.type(screen.getByRole('textbox', { name: '来源版本' }), 'private-draft');
     };
     await fill();
-    page.rerender(renderIntakeDestinations(destinationContext({ active: 'overview', jobKnown: false, sessionKey: 'signed-out' })));
+    page.rerender(renderIntakeDestinations(destinationContext({ active: 'overview', sessionPhase: 'signed-out', sessionKey: 'signed-out' })));
     expect(screen.queryByDisplayValue('private-draft')).not.toBeInTheDocument();
     page.rerender(renderIntakeDestinations(destinationContext()));
     await fill();
@@ -110,16 +120,26 @@ it('clears hidden materials on logout, session change and invalidation', async (
   } finally { f.main.dispose(); }
 });
 
-it('clears a hidden draft when invalidation immediately returns a fresh authorized view', async () => {
+it('reads the current projection once and clears a hidden draft on invalidation', async () => {
   const f = setup();
-  const page = render(renderIntakeDestinations(destinationContext()));
+  const current = vi.fn(window.dashboardIntake!.current);
+  window.dashboardIntake!.current = current;
+  const page = render(renderIntakeDestinations(destinationContext({ active: 'sop' })));
   try {
+    await act(async () => { f.listeners.forEach(listener => listener()); });
+    expect(current).not.toHaveBeenCalled();
+    expect(f.command).not.toHaveBeenCalled();
+
+    page.rerender(renderIntakeDestinations(destinationContext()));
     await f.user.click(await screen.findByRole('button', { name: /^(审核|查看) 产品 \/ candidate-a$/ }));
     await f.user.click(screen.getByRole('button', { name: '查看材料' }));
     await f.user.type(screen.getByRole('textbox', { name: '来源版本' }), 'private-draft');
-    page.rerender(renderIntakeDestinations(destinationContext({ active: 'overview' })));
+    page.rerender(renderIntakeDestinations(destinationContext({ active: 'sop' })));
+    const commandsBeforeInvalidation = f.command.mock.calls.length;
     await act(async () => { f.listeners.forEach(listener => listener()); });
     expect(screen.queryByDisplayValue('private-draft')).not.toBeInTheDocument();
+    expect(current).toHaveBeenCalledOnce();
+    expect(f.command).toHaveBeenCalledTimes(commandsBeforeInvalidation);
   } finally { f.main.dispose(); }
 });
 it('loads after a development remount instead of sticking on 会话待确认', async () => {
@@ -133,6 +153,7 @@ it('loads after a development remount instead of sticking on 会话待确认', a
     render(<StrictMode><IntakeManagement /></StrictMode>);
     await act(async () => { release({ ok: true, view: f.main.view() }); });
     expect(await screen.findByText('合成审核员')).toBeInTheDocument();
+    expect(window.dashboardIntake!.command).toHaveBeenCalledOnce();
     expect(screen.queryByText('会话待确认')).not.toBeInTheDocument();
   } finally { f.main.dispose(); }
 });
@@ -522,7 +543,9 @@ it('opens a full-width batch list, then a single detail with on-demand original 
     await screen.findByRole('columnheader', { name: '资料批次' });
     expect(screen.getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['资料批次', '分类', '更新时间', '审核状态', '下一步', '操作']);
     expect(screen.getByRole('heading', { name: '资料审核' })).toBeInTheDocument();
-    expect(screen.getByText('产品 / candidate-a')).toBeInTheDocument();
+    expect(screen.getByTitle('candidate-a')).toHaveTextContent(/^candidate-a$/);
+    expect(screen.getByRole('cell', { name: '产品' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '下一页批次' })).not.toBeInTheDocument();
     expect(screen.queryByText(/该店铺|source-a/)).not.toBeInTheDocument();
     expect(screen.getByText('修订 1')).toBeInTheDocument();
     const filter = screen.getByRole('radiogroup', { name: '批次筛选' });
@@ -630,7 +653,9 @@ it('shows publishing as its status and does not offer a material check', async (
   render(<IntakeManagement />);
   try {
     expect(await screen.findByRole('cell', { name: '产品' })).toBeInTheDocument();
-    expect(screen.getAllByRole('cell', { name: '发布中' })).toHaveLength(2);
+    expect(screen.getByRole('cell', { name: '发布中' })).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: '等待发布结果' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '查看 产品 / candidate-a' })).toBeEnabled();
     expect(screen.queryByRole('cell', { name: '核对材料' })).not.toBeInTheDocument();
     expect(screen.queryByRole('cell', { name: '质量检查' })).not.toBeInTheDocument();
   } finally { f.main.dispose(); }
@@ -697,14 +722,15 @@ it('shows only authorized open batches in overview, with distinct batch IDs and 
     view.authorized = false;
     window.dashboardIntake!.current = async () => ({ ok: true, view: structuredClone(view) });
     await act(async () => { f.listeners.forEach(listener => listener()); });
-    expect(overview.queryByRole('cell', { name: /atch-/ })).not.toBeInTheDocument();
+    expect(within(screen.getByTestId('module-overview')).queryAllByRole('cell', { name: /atch-/ })).toHaveLength(0);
     view.authorized = true; view.candidates = [];
     await act(async () => { f.listeners.forEach(listener => listener()); });
-    expect(overview.getByText('当前页没有待审核资料，后续批次尚未读取。')).toBeInTheDocument();
-    expect(overview.getByText(/这里只显示当前已读取的批次/)).toBeInTheDocument();
+    const refreshed = within(screen.getByTestId('module-overview'));
+    expect(refreshed.getByText('当前页没有待审核资料，后续批次尚未读取。')).toBeInTheDocument();
+    expect(refreshed.getByText(/这里只显示当前已读取的批次/)).toBeInTheDocument();
     view.moreCandidates = false;
     await act(async () => { f.listeners.forEach(listener => listener()); });
-    expect(overview.getByText('有可处理的资料批次时，会显示在这里。')).toBeInTheDocument();
+    expect(within(screen.getByTestId('module-overview')).getByText('有可处理的资料批次时，会显示在这里。')).toBeInTheDocument();
   } finally { page.unmount(); f.main.dispose(); }
 });
 
@@ -813,8 +839,9 @@ it.each([
   const confirmed = await f.main.command({ action: 'list', next: false });
   f.data.state.allowed = false;
   let finish!: (reply: IntakeManagementReply) => void;
+  const firstPage = new Promise<IntakeManagementReply>(resolve => { finish = resolve; });
   window.dashboardIntake!.command = vi.fn<NonNullable<typeof window.dashboardIntake>['command']>()
-    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockReturnValueOnce(firstPage)
     .mockImplementation(f.command);
   const current = vi.fn(window.dashboardIntake!.current);
   window.dashboardIntake!.current = current;

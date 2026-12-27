@@ -13,6 +13,22 @@ pnpm test:backup:integration
 
 该命令先构建数据库运行模块，再分别以迁移 75、76、77 前缀和当前完整目录运行真实 PG15 备份与 full restore。它还验证并发备份被拒绝、失败后释放锁，以及进程被强制终止后可以重新备份。普通归档、校验和保留策略用例随 `pnpm test:workflow` 执行。测试通过不等于生产演练通过。
 
+## Mac 恢复后重新登录
+
+在 Mac 核对工具、PG15 路径和证据目录。`backup_set` 指向获准的备份副本，`evidence_file` 取支持硬链接的私有目录中的新路径。重名会失败并保留原件。在仓库根目录执行。
+
+```sh
+CUSTOMER_AGENT_RESTORE_EVIDENCE_FILE="${evidence_file:?}" \
+CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW=0 \
+  scripts/ops/customer-agent-restore-drill.sh "${backup_set:?}" --isolate-mac-logins
+```
+
+可用默认临时目录。若缩短私有子目录名后套接字路径仍超过 103 字节，工具报 `SCRATCH_INVALID`。为本次运行指定更短的私有 `TMPDIR`，用新回执路径重试。
+
+核对命令成功、`scratchCleaned` 为 `true`，且 `status`、`verifierStatus`、`metadataAndObjectFidelity` 和 `loginIsolation.status` 均为 `PASS`。按[登录隔离规则](reference-backup-and-restore.md#mac-恢复副本的登录状态)对照备份时的登录状态核验两项计数。旧工具、普通演练或缺少 `loginIsolation` 均无法证明已隔离。
+
+演练后自动清理临时库，不启动应用。应用交接另在隔离环境验证旧登录失效、独立账号重新登录、原授权范围、原文复制与退出。禁止为测试撤销源库会话。
+
 ## 受控备份
 
 以可读取既有 stack profile、Unix socket 和对象目录的服务用户执行。不要使用 root 运行临时 PostgreSQL。以下是配置示例，路径须指向已核对的现有部署和受控备份目录。

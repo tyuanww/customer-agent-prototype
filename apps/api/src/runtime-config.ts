@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { CONTRACT_PROVENANCE } from '@customer-agent/contracts/provenance';
+import { isMacBusinessPort, isServicePort } from '@customer-agent/unified-contracts/runtime-ports';
 import {
   DEFAULT_DB_POOL_MAX,
   DEFAULT_POLICY_ADMIN_DB_POOL_MAX,
@@ -115,7 +116,7 @@ function resolveListenPort(
   const token = parseListenPortToken(environment, issues);
   if (token.kind === 'absent') return profile === 'test' ? 0 : DEFAULT_API_PORT;
   if (token.kind === 'rejected') return DEFAULT_API_PORT;
-  const allowed = token.port >= 1_024 || (profile === 'test' && token.port === 0);
+  const allowed = isServicePort(token.port) || (profile === 'test' && token.port === 0);
   if (!allowed) {
     issues.push(issue('CUSTOMER_AGENT_API_PORT', 'invalid'));
     return DEFAULT_API_PORT;
@@ -146,6 +147,9 @@ export function parseApiRuntimeConfig(
   }
   const requestedHost = parseRequestedHost(environment, issues);
   const port = resolveListenPort(environment, profile, issues);
+  if (isMacBusinessPort(Number(environment.CUSTOMER_AGENT_REVIEW_LOGIN_PORT))) {
+    issues.push(issue('CUSTOMER_AGENT_REVIEW_LOGIN_PORT', 'invalid'));
+  }
   const buildVersion = parseBuildVersion(environment, issues);
 
   const runnable = profile === 'formal-dev' || profile === 'test' || profile === 'production';

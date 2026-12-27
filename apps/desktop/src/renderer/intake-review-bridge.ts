@@ -6,8 +6,7 @@ import type { DashboardUsageLogApi, UsageLogRow } from '@shared/dashboard-usage-
 import { usageExportPreviewCounts } from '@shared/usage-log-csv';
 import type { DashboardWordingEntry, DashboardWordingView } from '@shared/dashboard-wording';
 import type { SeatAccountIntent, SeatAccountReply, SeatAccountStatusRecord } from '@shared/seat-account-intent';
-
-const REVIEW_HOSTS = new Set(['127.0.0.1', 'localhost']);
+import { isIntakePreview } from './lib/window-role';
 
 function candidate(sourceId: string, state: 'awaiting-evidence' | 'publishing' | 'published'): IntakeManagementView['candidates'][number]['candidate'] {
   return {
@@ -139,8 +138,8 @@ function exposePreview(key: string, value: unknown): void {
 }
 
 /** Local layout fixture for the workbench pages. It never reads the account file or the database. */
-export function installIntakeReviewBridge(location: Location = window.location): boolean {
-  if (!REVIEW_HOSTS.has(location.hostname) || new URLSearchParams(location.search).get('preview') !== 'intake') return false;
+export function installIntakeReviewBridge(): void {
+  if (!isIntakePreview(window.location)) return;
   let materials = managementView();
   const permissions = permissionView();
   let seats: SeatAccountStatusRecord[] = [
@@ -208,5 +207,4 @@ export function installIntakeReviewBridge(location: Location = window.location):
       return { ok: true, action: 'disable', username: intent.username };
     },
   });
-  return true;
 }

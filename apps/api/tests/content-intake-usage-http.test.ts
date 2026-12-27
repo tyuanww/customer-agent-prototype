@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { request as httpRequest } from 'node:http';
 import { afterEach, expect, it, vi } from 'vitest';
 import { validateContractSchema, type components } from '@customer-agent/contracts';
+import { IdentityFailure } from '../src/product-auth-service.js';
 import type { ProductAuthService } from '../src/auth-service.js';
 import { contentIntakeUsageRoutes } from '../src/content-intake/usage-http.js';
 import type { IntakeResult } from '../src/content-intake/transaction.js';
@@ -91,6 +92,19 @@ it('retains duplicate and unknown query fields for strict rejection; only decode
   expect(f.snapshot).toHaveBeenNthCalledWith(1, actor, { entitlementId: 'a', limit: 100 });
   expect(f.snapshot).toHaveBeenNthCalledWith(2, actor, { entitlementId: 'a', limit: ['1', '2'] });
   expect(f.snapshot).toHaveBeenNthCalledWith(3, actor, { entitlementId: 'a', sessionId: 'spoof', limit: '1e2' });
+});
+
+it('reports unavailable authentication before serving a snapshot and keeps the diagnostic private', async () => {
+  const f = await host();
+  const error = new IdentityFailure('DEPENDENCY_UNAVAILABLE');
+  vi.mocked(f.auth.authenticate).mockRejectedValueOnce(error);
+  const response = await f.app.inject({ url: '/v1/intake/snapshot?entitlementId=a&limit=100', headers });
+  expect(f.snapshot).not.toHaveBeenCalled();
+  expect(response.statusCode).toBe(503);
+  expect(validateContractSchema('IntakeError', response.json()).ok).toBe(true);
+  expect(response.json().error).toMatchObject({ code: 'OVERLOADED', details: { reason: 'ORG_FACTS_UNAVAILABLE' } });
+  expect(response.body).not.toMatch(/synthetic-token|DEPENDENCY_UNAVAILABLE/u);
+  expect(f.report).toHaveBeenCalledWith(response.json().error.details.diagnosticId, error);
 });
 
 it.each([false, true])('hides provider details even when the diagnostic sink fails (%s)', async sinkFails => {

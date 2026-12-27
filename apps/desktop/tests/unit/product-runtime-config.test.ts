@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { RUNTIME_PORT_PAIRS } from '../../src/shared/runtime-ports';
+import { RUNTIME_PORT_PAIRS } from '@customer-agent/unified-contracts/runtime-ports';
 import { workbenchKind } from '../../src/shared/workbench-mode';
+import { productOrigin, ProductHttpError } from '../../src/main/product-http';
 import {
   PackagedProfileError,
   SYNTHETIC_OFFLINE_PROFILE_JSON,
@@ -47,56 +48,70 @@ afterEach(() => {
 });
 
 describe('packaged synthetic product profile', () => {
+  it('uses the same remote origin rules at startup and when sending requests', () => {
+    const directory = userDataDirectory();
+    const remote = { mode: 'product-remote', identityOrigin: 'https://identity.example.test' };
+    const canonical = 'https://api.example.test';
+    const apiOrigin = 'https://API.example.test:443/';
+    write(directory, { ...remote, apiOrigin });
+    expect(readPackagedProductProfile(directory)).toEqual({ ...remote, apiOrigin: canonical });
+    expect(productOrigin(apiOrigin)).toBe(canonical);
+    for (const invalid of ['http://api.example.test', 'https://127.0.0.1', 'https://api.localhost',
+      'https://user@api.example.test', canonical + ':8443', canonical + '/path', canonical + '?q=a', canonical + '#hash']) {
+      write(directory, { ...remote, apiOrigin: invalid });
+      expect(() => readPackagedProductProfile(directory)).toThrow(PackagedProfileError);
+      expect(() => productOrigin(invalid)).toThrow(ProductHttpError);
+    }
+  });
+
   it('accepts a product-remote https profile', () => {
     const directory = userDataDirectory();
-    write(directory, {
+    const remote = {
       mode: 'product-remote',
       apiOrigin: 'https://agent-auth.jianghua.site',
       identityOrigin: 'https://agent-id.jianghua.site',
-    });
-    expect(readPackagedProductProfile(directory)).toEqual({
-      mode: 'product-remote',
-      apiOrigin: 'https://agent-auth.jianghua.site',
-      identityOrigin: 'https://agent-id.jianghua.site',
-    });
-    write(directory, {
-      mode: 'product-remote',
-      apiOrigin: 'https://10.0.0.5',
-      identityOrigin: 'https://agent-id.jianghua.site',
-    });
-    expect(() => readPackagedProductProfile(directory)).toThrow(PACKAGED_PROFILE_ERROR);
-    write(directory, {
-      mode: 'synthetic-local',
-      apiOrigin: 'https://agent-auth.jianghua.site',
-      identityOrigin: 'https://agent-id.jianghua.site',
-    });
-    expect(() => readPackagedProductProfile(directory)).toThrow(PACKAGED_PROFILE_ERROR);
+    };
+    write(directory, remote);
+    expect(readPackagedProductProfile(directory)).toEqual(remote);
+    for (const overrides of [{ apiOrigin: 'https://10.0.0.5' }, { mode: 'synthetic-local' }]) {
+      write(directory, { ...remote, ...overrides });
+      expect(() => readPackagedProductProfile(directory)).toThrow(PACKAGED_PROFILE_ERROR);
+    }
+  });
+
+  it('restricts account-only profiles to explicit local origins and isolates packaged settings', () => {
+    const directory = userDataDirectory();
+    const env = { ...LOOPBACK_ENV, CUSTOMER_AGENT_DESKTOP_LOGIN_MODE: 'account' };
+    const local = { ...STACK_PROFILE, loginMode: 'account' };
+    expect(developmentProductProfile(env)?.loginMode).toBe('account');
+    write(directory, STACK_PROFILE);
+    expect(resolveProductProfile(true, directory, env)).toEqual(STACK_PROFILE);
+    write(directory, local);
+    expect(resolveProductProfile(true, directory, LOOPBACK_ENV)).toEqual(local);
+    for (const mode of ['both', '', false, null]) {
+      write(directory, { ...local, loginMode: mode });
+      expect(() => readPackagedProductProfile(directory)).toThrow();
+    }
+    expect(() => developmentProductProfile({ ...env, CUSTOMER_AGENT_DESKTOP_LOGIN_MODE: 'both' })).toThrow();
+    expect(() => developmentProductProfile({ CUSTOMER_AGENT_DESKTOP_LOGIN_MODE: 'account' })).toThrow();
   });
 
   it('accepts the exact loopback profile the stack writes', () => {
     const directory = userDataDirectory();
     write(directory, STACK_PROFILE);
-    expect(readPackagedProductProfile(directory)).toEqual({
-      mode: 'synthetic-local',
-      apiOrigin: 'http://127.0.0.1:43100',
-      identityOrigin: 'http://127.0.0.1:43101',
-    });
+    expect(readPackagedProductProfile(directory)).toEqual(STACK_PROFILE);
   });
 
   it('accepts the WSL test pair and rejects production or cross-wired loopback pairs', () => {
     const directory = userDataDirectory();
-    write(directory, {
+    const pair = {
       mode: 'synthetic-local',
       apiOrigin: `http://127.0.0.1:${String(RUNTIME_PORT_PAIRS.wslTest.api)}`,
       identityOrigin: `http://127.0.0.1:${String(RUNTIME_PORT_PAIRS.wslTest.identity)}`,
       contentIntake: 'faq-v2',
-    });
-    expect(readPackagedProductProfile(directory)).toEqual({
-      mode: 'synthetic-local',
-      apiOrigin: `http://127.0.0.1:${String(RUNTIME_PORT_PAIRS.wslTest.api)}`,
-      identityOrigin: `http://127.0.0.1:${String(RUNTIME_PORT_PAIRS.wslTest.identity)}`,
-      contentIntake: 'faq-v2',
-    });
+    };
+    write(directory, pair);
+    expect(readPackagedProductProfile(directory)).toEqual(pair);
 
     for (const [api, identity] of [
       [RUNTIME_PORT_PAIRS.production.api, RUNTIME_PORT_PAIRS.production.identity],
@@ -109,6 +124,30 @@ describe('packaged synthetic product profile', () => {
       });
       expect(() => readPackagedProductProfile(directory), String(api)).toThrow(PACKAGED_PROFILE_ERROR);
     }
+  });
+
+  it.each([43209, 43210, 43211])('isolates Mac business ports from a synthetic pair starting at %i', api => {
+    const directory = userDataDirectory();
+    const apiOrigin = `http://127.0.0.1:${String(api)}`;
+    const identityOrigin = `http://127.0.0.1:${String(api + 1)}`;
+    write(directory, { mode: 'synthetic-local', apiOrigin, identityOrigin, contentIntake: 'faq-v2' });
+    expect(() => readPackagedProductProfile(directory)).toThrow(PACKAGED_PROFILE_ERROR);
+    expect(() => developmentProductProfile({
+      CUSTOMER_AGENT_DESKTOP_API_ORIGIN: apiOrigin,
+      CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: identityOrigin,
+    })).toThrow();
+  });
+
+  it.each([
+    ['https://api.example.test', 'http://127.0.0.1:43211'],
+    ['https://api.example.test', 'http://127.1:043211/'],
+    ['http://2130706433:043210', 'https://identity.example.test'],
+    ['http://127.0.0.1:43210', 'https://identity.example.test'],
+  ])('refuses to mix a remote origin and a Mac business service (%s, %s)', (apiOrigin, identityOrigin) => {
+    expect(() => developmentProductProfile({
+      CUSTOMER_AGENT_DESKTOP_API_ORIGIN: apiOrigin,
+      CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: identityOrigin,
+    })).toThrow();
   });
 
   it('fail-closes for a missing, malformed or widened profile', () => {
@@ -200,74 +239,35 @@ describe('packaged synthetic product profile', () => {
     );
   });
 
+  function expectProfileError(directory: string, kind: PackagedProfileError['kind']) {
+    try {
+      readPackagedProductProfile(directory);
+      expect.unreachable('invalid profile loaded');
+    } catch (error) {
+      expect(error).toBeInstanceOf(PackagedProfileError);
+      expect(error).toMatchObject({ kind });
+    }
+  }
+
   it('distinguishes a missing profile from a rejected one so the notice can differ', () => {
     const directory = userDataDirectory();
-    // Absent file: the operator is told to install/start the stack.
-    try {
-      readPackagedProductProfile(directory);
-      expect.unreachable('missing profile must fail closed');
-    } catch (error: unknown) {
-      expect(error).toBeInstanceOf(PackagedProfileError);
-      expect((error as PackagedProfileError).kind).toBe('missing');
-    }
-
-    // Present but rejected (bad mode here): a different explanation, same fail-closed exit.
+    expectProfileError(directory, 'missing');
     write(directory, { ...STACK_PROFILE, mode: 'production' });
-    try {
-      readPackagedProductProfile(directory);
-      expect.unreachable('invalid profile must fail closed');
-    } catch (error: unknown) {
-      expect(error).toBeInstanceOf(PackagedProfileError);
-      expect((error as PackagedProfileError).kind).toBe('invalid');
-    }
-
-    // Non-JSON content and a symlinked file are rejected files, not missing ones.
+    expectProfileError(directory, 'invalid');
     writeFileSync(path.join(directory, SYNTHETIC_STACK_PROFILE_FILE), 'not json');
-    expect(() => readPackagedProductProfile(directory)).toThrow(
-      expect.objectContaining({ kind: 'invalid' }),
-    );
+    expectProfileError(directory, 'invalid');
   });
 
-  it('reports an unreadable profile as unreadable, not as missing', () => {
-    const directory = userDataDirectory();
-    const nested = path.join(directory, 'locked');
-    mkdirSync(nested);
-    write(nested, STACK_PROFILE);
-
-    // A directory the process cannot traverse makes lstatSync throw EACCES even
-    // though the file is present. Telling the operator to install the stack
-    // there would send them after the wrong problem.
-    chmodSync(nested, 0o000);
-    try {
-      readPackagedProductProfile(nested);
-      expect.unreachable('unreadable profile must fail closed');
-    } catch (error: unknown) {
-      expect(error).toBeInstanceOf(PackagedProfileError);
-      expect((error as PackagedProfileError).kind).toBe('unreadable');
-    } finally {
-      chmodSync(nested, 0o700);
-    }
-  });
-
-  it('reports a present but unreadable profile file as unreadable, not as rejected', () => {
-    const directory = userDataDirectory();
-    const profile = path.join(directory, SYNTHETIC_STACK_PROFILE_FILE);
+  it.each(['directory', 'file'])('reports an unreadable profile %s as unreadable', kind => {
+    const directory = path.join(userDataDirectory(), 'locked');
+    mkdirSync(directory);
     write(directory, STACK_PROFILE);
-
-    // The directory stays traversable, so lstatSync succeeds and this looks like
-    // a well-formed file of the right size; only opening it fails. A read
-    // failure is an access problem the operator can fix and retry, so it must
-    // not be reported as a rejected file — that would claim a validation ran
-    // and would withhold the retry the unreadable explanation offers.
-    chmodSync(profile, 0o000);
+    const target = kind === 'directory' ? directory : path.join(directory, SYNTHETIC_STACK_PROFILE_FILE);
+    chmodSync(target, 0o000);
     try {
-      readPackagedProductProfile(directory);
-      expect.unreachable('unreadable profile must fail closed');
-    } catch (error: unknown) {
-      expect(error).toBeInstanceOf(PackagedProfileError);
-      expect((error as PackagedProfileError).kind).toBe('unreadable');
+      expectProfileError(directory, 'unreadable');
     } finally {
-      chmodSync(profile, 0o600);
+      chmodSync(target, kind === 'directory' ? 0o700 : 0o600);
     }
   });
 
@@ -286,11 +286,7 @@ describe('packaged synthetic product profile', () => {
     expect(() => resolveProductProfile(true, directory, LOOPBACK_ENV)).toThrow(PACKAGED_PROFILE_ERROR);
 
     write(directory, STACK_PROFILE);
-    expect(resolveProductProfile(true, directory, LOOPBACK_ENV)).toEqual({
-      mode: 'synthetic-local',
-      apiOrigin: 'http://127.0.0.1:43100',
-      identityOrigin: 'http://127.0.0.1:43101',
-    });
+    expect(resolveProductProfile(true, directory, LOOPBACK_ENV)).toEqual(STACK_PROFILE);
     expect(resolveProductProfile(false, directory, {})).toBeUndefined();
     expect(resolveProductProfile(false, directory, LOOPBACK_ENV)).toEqual({
       mode: 'synthetic-local',
@@ -494,10 +490,12 @@ describe('managed remote SOP opt-in', () => {
     write(directory, { ...remote, ...v12 });
     expect(resolveProductProfile(true, directory, LOOPBACK_ENV)).toEqual({ ...remote, ...v12 });
     expect(developmentProductProfile(env)).toEqual(remote);
+    expect(() => developmentProductProfile({ ...env, CUSTOMER_AGENT_DESKTOP_LOGIN_MODE: 'account' })).toThrow();
     expect(developmentProductProfile({ ...env, ...v12Env })).toEqual({ ...remote, ...v12 });
   });
 
   it.each([
+    { loginMode: 'account' },
     { sopQuery: ['menokin-sop-unified-v12'] },
     { sopQuery: 'menokin-sop-query-v1', sopContractSet: undefined },
     { sopQuery: 'menokin-sop-unified-v11', sopContractSet: SOP_UNIFIED_CONTRACT },

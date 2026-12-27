@@ -26,13 +26,13 @@
 **不需要新的数据库对象**：`app_runtime` 在 0008 里已经有 `privacy_notices` 的 SELECT 与 `notice_decisions` 的 SELECT+INSERT。
 `notice_decisions` 的主键 `(notice_version, user_id)` 本身就是幂等键，所以没有另建幂等表。
 
-## 还差什么 —— **需要你提供**
+## 已撤回的桌面方案
 
 ### 1. 告知正文（2026-10-15 撤回，不入库）
 
 2026-10-15 决定：告知、同意弹窗、登录后默认收集、静默入库、六页写入训练表，这一整条都不要做。下面的草稿不要插入任何库。服务端现有的告知门也先保持原样，这次不改。
 
-2026-10-15 按现有代码起草。弹窗标题仍是「试点采集告知」，正文里不写 Demo。点「同意并继续」之后，旧工作台查询会把问题写入 `query_events`；复制会再写 `adoption_events`。脱敏只替换手机号和身份证号。六页的搜索和复制仍不写这两张表。
+以下是当时的文案草稿。当前桌面查询窗没有采集告知弹窗。
 
 版本号：`notice-2026-10-15`
 
@@ -42,22 +42,8 @@
 
 `content_hash` 是上面这一整段正文的 sha256，不含版本号：`df5f162a6c50449b1100b145c83bd02589203c2f81d30a6d188f07c990d92415`。正文改一个字，哈希就作废。确认用字、并点名写入哪一个库之前，不执行插入。正式库不写「合成告知」，也不把这段草稿当成已经发布。
 
-### 2. 客户端同意弹窗（桌面端）
+## 旧查询链路的实际行为
 
-合同要求：`decision` 为 `null` 时，客户端必须展示一次明确告知，不得把页面浏览等同于接受。
-查询窗已经会拉 `/v1/notices/current`，决定为空时展示 `QueryNoticeDialog`。没有当前告知时接口是 404，窗口不弹。
+旧版 [ProductSearch](../apps/desktop/src/main/product-search.ts) 会请求当前告知。无论已同意、已拒绝还是读取失败，发给 `/v1/search` 的请求都使用 `pilot_recorded`。[对应测试](../apps/desktop/tests/unit/product-search.test.ts) 覆盖了这些分支。该字段不能证明用户已同意，也不能证明服务端已入库。
 
-### 3. 让客户端开始发 `pilot_recorded`
-
-`product-search.ts` 在当前告知的 `decision === 'accepted'` 时发送 `pilot_recorded`，并改走 `/v1/search`，让这一行进入该 API 所连库的 `query_events`。
-没有告知、尚未决定或已拒绝时仍发送 `synthetic`。因此 ① 的正文入库之前，正式采集不会打开，已有查询也不会被 403。
-
-## 顺序
-
-```
-① 你改定上面的草稿并点名数据库，再入库
-② 坐席在已有弹窗里点一次同意
-③ 该坐席之后的旧工作台查询写入 query_events
-```
-
-② 的弹窗和 ③ 的切换已经在桌面端。① 没做之前不会出现 `pilot_recorded` 请求。一旦发出，未同意或校验失败仍然 403，这是设计。
+[服务端装配](../apps/api/src/server.ts) 提供 `hasAcceptedCurrentNotice` 时，[搜索路由](../apps/api/src/search-routes.ts) 会在校验失败时拒绝请求。核验正式采集前须确认实际运行配置和同意记录。FAQ 的独立检索链路不适用这段说明。

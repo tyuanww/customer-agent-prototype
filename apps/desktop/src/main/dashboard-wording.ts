@@ -1,15 +1,9 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { runtimeStackReadPath } from './packaged-retrieval-paths';
 import { parseRetrievalIndex, scriptsOf } from '../shared/retrieval-index';
-import { assertOffRepoIndexPath } from './retrieval-index-store.ts';
+import { assertOffRepoIndexPath, desktopRepoRoot } from './retrieval-file.ts';
 import type { HydrateSnapshotItem } from './hydrate-catalog.ts';
 import type { DashboardWordingDomain, DashboardWordingEntry, DashboardWordingView } from '../shared/dashboard-wording';
-
-function desktopRepoRoot(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
-}
 
 function offRepoFile(path: string): string | null {
   try {

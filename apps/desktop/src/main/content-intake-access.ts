@@ -20,8 +20,6 @@ export type IntakeAccess = Access<C['IntakeSource'], C['IntakeAuthorization']['c
 export type SopIntakeAccess = Access<S['IntakeSource'], S['IntakeAuthorization']['capabilities'][number]>;
 type AccessVersions = { factsVersion: number; policyVersion: number; revocationGeneration: number };
 
-export { intakeAccessDenial };
-
 // Legacy discovery keeps the FAQ-compatible template and scope for registered SOP workbooks.
 export function isLegacySopIntakeSource(source: Pick<C['IntakeSource'], 'mappingVersion'>): boolean {
   return source.mappingVersion === SOP_RULE_VERSION;

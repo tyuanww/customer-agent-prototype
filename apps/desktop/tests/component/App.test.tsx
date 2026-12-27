@@ -1,4 +1,5 @@
 import { render, screen } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/renderer/App';
 
@@ -49,16 +50,30 @@ describe('App role switch', () => {
     expect(screen.getByTestId('question-input')).toBeInTheDocument();
   });
 
+  it('confirms the query profile only once and stays closed when refused', async () => {
+    const mode = vi.fn(async () => ({ ok: false }));
+    vi.stubGlobal('customerAgent', { intakeQuery: { mode } });
+    try {
+      render(<StrictMode><App role="query" /></StrictMode>);
+      await screen.findByRole('button', { name: '重试' });
+      expect(mode).toHaveBeenCalledOnce();
+      expect(screen.queryByTestId('question-input')).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('does not fall through an identified sop role to QueryApp', () => {
     render(<App role="sop" />);
     expect(screen.queryByTestId('question-input')).not.toBeInTheDocument();
     expect(screen.queryByTestId('fox-button')).not.toBeInTheDocument();
   });
 
-  it('renders the dashboard workbench when role=dashboard and does not require customerAgent', () => {
+  it('renders the dashboard workbench when role=dashboard and does not require customerAgent', async () => {
     delete window.customerAgent;
     render(<App role="dashboard" />);
-    expect(screen.getByTestId('dashboard-shell')).toBeInTheDocument();
+    expect(screen.queryByTestId('question-input')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('dashboard-shell')).toBeInTheDocument();
     expect(screen.getByTestId('module-overview')).toBeInTheDocument();
     expect(window.customerAgent).toBeUndefined();
   });

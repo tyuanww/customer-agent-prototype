@@ -1,24 +1,12 @@
-/**
- * Single configuration source for the local synthetic stack.
- *
- * Everything the stack starts (isolated PostgreSQL 15 cluster, synthetic
- * identity provider, API, worker, desktop client) derives its ports, origins,
- * database names and paths from this module. Nothing else may invent a second
- * set of values, and nothing here may point at the user's existing PostgreSQL
- * instance or a non-loopback address.
- *
- * The resolved profile is written atomically to `profile.json` under the stack
- * root so the desktop client (development and packaged) can read the same
- * origins without duplicating them.
- */
+/** The stack root owns database selection, ports and desktop handoff. */
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  RUNTIME_PORT_PAIRS, isAdjacentPortPair, isProductionRuntimePort, isReservedSyntheticPort,
-} from '../../apps/desktop/src/shared/runtime-ports.ts';
+  RUNTIME_PORT_PAIRS, isMacBusinessPort, isReservedSyntheticPort, syntheticDesktopOrigins,
+} from '../../packages/unified-contracts/src/runtime-ports.ts';
 
 export const DEFAULT_STACK_ROOT = path.join(os.homedir(), '.customer-agent-synthetic-stack');
 export const PRODUCTION_STACK_ROOT = '/srv/customer-agent/stack';
@@ -26,11 +14,10 @@ export const WSL_TEST_STACK_ROOT = '/srv/customer-agent/test-stack';
 
 function canonicalPath(value: string): string {
   const resolved = path.resolve(value);
-  try {
-    return realpathSync.native(resolved);
-  } catch {
-    return resolved;
-  }
+  // A new root below a macOS alias such as /tmp must keep the same path and ports after mkdir.
+  let base = resolved;
+  while (!existsSync(base) && path.dirname(base) !== base) base = path.dirname(base);
+  return path.join(realpathSync.native(base), path.relative(base, resolved));
 }
 
 export const STACK_ROOT = canonicalPath(process.env.CUSTOMER_AGENT_STACK_ROOT
@@ -61,27 +48,13 @@ export function stackPortPairForRoot(root: string): { readonly api: number; read
   };
 }
 
-/**
- * TCP loopback ports are shared machine-wide, so two stacks need two sets. The
- * offset is derived from the stack root rather than passed in, because a root
- * has to resolve to the same ports before `profile.json` exists and after it is
- * deleted; the default root keeps the ports it has always used.
- *
- * The PostgreSQL cluster needs no offset: it listens on a Unix socket inside the
- * stack root, so two clusters cannot collide even on the same port number.
- */
+/** Stable root-derived HTTP ports. PG sockets are already private per root. */
 export function stackPortOffset(stackRoot: string): number {
   const canonicalRoot = canonicalPath(stackRoot);
   if (canonicalRoot === canonicalPath(DEFAULT_STACK_ROOT)) return 0;
   let hash = 0;
   for (const byte of Buffer.from(canonicalRoot, 'utf8')) hash = (hash * 31 + byte) % 1000;
-  // The same offset is added to every preferred port, and those ports are one
-  // apart, so an offset that is not a multiple of the span interleaves two
-  // stacks: offsets 75 and 76 put the first stack's `identity` port and the
-  // second stack's `api` port on the same number (43176). Stepping by the span
-  // is what makes "a second stack gets its own ports" actually true. The bucket
-  // count keeps the highest shifted port (43197) below PG_PORT, so a shifted
-  // stack never claims a number the cluster is documented to own.
+  // Step by pairs to avoid overlap. The highest shifted port stays below PG_PORT.
   const span = Math.max(...Object.values(PREFERRED_PORTS)) - Math.min(...Object.values(PREFERRED_PORTS)) + 1;
   const candidates = Array.from({ length: 48 }, (_, index) => span * (index + 1))
     .filter((offset) => !isReservedSyntheticPort(RUNTIME_PORT_PAIRS.macSynthetic.api + offset)
@@ -107,13 +80,7 @@ const FEISHU_APP_ID_PATTERN = /^cli_[a-z0-9]{8,32}$/;
 const FEISHU_OPEN_ID_PATTERN = /^ou_[A-Za-z0-9]{6,64}$/;
 const FEISHU_ROLES = new Set<FeishuBindingRole>(['agent', 'coach', 'owner']);
 
-/**
- * Parse a `key=value` env file. Every loader of a stack-root env file goes
- * through here — `feishu.env`, `content.env`, and `formal-dev-up.mjs` — so a
- * malformed line or a duplicate key fails the same way in each, naming the file
- * it came from. Duplicates are an error rather than last-one-wins: a stack that
- * silently picked one of two review leads would be very hard to explain later.
- */
+/** All stack env files reject duplicates so a second value cannot silently replace the first. */
 export function parseEnvFile(contents: string, label: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const line of contents.split(/\r?\n/u)) {
@@ -164,13 +131,7 @@ export function loadFeishuStackConfig(file = FEISHU_ENV_FILE): FeishuStackConfig
   return parseFeishuEnvFile(readFileSync(file, 'utf8'));
 }
 
-/**
- * The content-side values a real deployment has to supply. The synthetic stack
- * hard-codes them; a stack that answers real office machines must not, because
- * a review record filed under `synthetic_coach` looks plausible and fails
- * silently. Absent file means "use the synthetic defaults"; a present but
- * malformed file is an error, never a quiet fallback.
- */
+/** Only an absent file permits synthetic content defaults. */
 export type ContentStackConfig = Readonly<{
   databaseName?: string;
   intentTaxonomyVersion?: string;
@@ -180,13 +141,7 @@ export type ContentStackConfig = Readonly<{
   reviewEvidenceId?: string;
 }>;
 
-/**
- * A database name the stack is willing to interpolate into `CREATE DATABASE`
- * and into five DSNs. `CREATE DATABASE` takes no bind parameter, so this pattern
- * is the only thing between the name and the statement. It therefore has to hold
- * wherever the name comes from - including `profile.json`, which is the source
- * every `start` after the first one reads.
- */
+/** Both profile and content.env feed CREATE DATABASE, which cannot bind the identifier. */
 const SQL_IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]*$/u;
 
 const CONTENT_ENV_KEYS: Readonly<Record<string, keyof ContentStackConfig>> = Object.freeze({
@@ -201,8 +156,7 @@ const CONTENT_ENV_KEYS: Readonly<Record<string, keyof ContentStackConfig>> = Obj
 export function parseContentEnvFile(contents: string): ContentStackConfig {
   const values = parseEnvFile(contents, 'content.env');
   const unknown = [...values.keys()].filter((key) => !(key in CONTENT_ENV_KEYS)).sort();
-  // A misspelled key would otherwise be ignored and the stack would quietly keep
-  // the synthetic value the caller was trying to replace.
+  // Typos must not fall back to synthetic defaults.
   if (unknown.length > 0) throw new Error(`content.env: unknown key ${unknown.join(', ')}`);
 
   type MutableContentStackConfig = { -readonly [K in keyof ContentStackConfig]: ContentStackConfig[K] };
@@ -224,25 +178,10 @@ export function loadContentStackConfig(file = CONTENT_ENV_FILE): ContentStackCon
   return parseContentEnvFile(readFileSync(file, 'utf8'));
 }
 
-/**
- * Portable production values: secrets and identity, never locations.
- *
- * `stack.ts` is the production entry point (`formal-dev-up.mjs`, which used to
- * read `api.env` verbatim, is not), and without this file it can only ever run
- * with the synthetic secrets and `AUTH_MODE=mock`. So a real deployment has to
- * hand it the few values the profile cannot invent.
- *
- * Everything the profile *can* derive is refused instead of accepted, because a
- * file copied from another machine carries that machine's paths and the failures
- * are uneven: a wrong socket directory fails loudly at connect, but a stale
- * object store directory, or a DSN whose socket directory happens to exist on
- * both hosts, keeps working and writes where nobody looks. Refusing the derived
- * keys turns that whole class into a start-time error that names the key.
- */
+/** Reject derived DSNs, paths and ports so a copied api.env cannot redirect a stack. */
 export type ApiStackConfig = Readonly<Record<string, string>>;
 
 const API_ENV_DERIVED_KEYS: readonly string[] = Object.freeze([
-  // Resolved from the stack root by `resolveProfile` / `apiEnvironment`.
   'PATH',
   'CUSTOMER_AGENT_STACK_ROOT',
   'CUSTOMER_AGENT_API_HOST',
@@ -254,8 +193,7 @@ const API_ENV_DERIVED_KEYS: readonly string[] = Object.freeze([
   'CONTENT_WORKER_DATABASE_URL',
   'SYNTHETIC_IDENTITY_PROVIDER_ORIGIN',
   'CONTENT_OBJECT_STORE_DIR',
-  // Feishu already has a validated channel in feishu.env, and AUTH_MODE is
-  // derived from whether that file is present. A second source could disagree.
+  // Only feishu.env may select Feishu.
   'AUTH_MODE',
   'FEISHU_APP_ID',
   'FEISHU_APP_SECRET',
@@ -269,6 +207,12 @@ const PROFILE_NAME_PATTERN = /^[a-z][a-z0-9-]{1,31}$/u;
 
 export function parseApiEnvFile(contents: string): ApiStackConfig {
   const values = parseEnvFile(contents, 'api.env');
+  if (values.has('CUSTOMER_AGENT_PILOT_IDENTITY_MODE')) {
+    throw new Error('api.env: CUSTOMER_AGENT_PILOT_IDENTITY_MODE belongs to the launcher');
+  }
+  if (isMacBusinessPort(Number(values.get('CUSTOMER_AGENT_REVIEW_LOGIN_PORT')))) {
+    throw new Error('api.env: reserved CUSTOMER_AGENT_REVIEW_LOGIN_PORT');
+  }
   const derived = [...values.keys()].filter((key) => API_ENV_DERIVED_KEYS.includes(key)).sort();
   if (derived.length > 0) {
     throw new Error(
@@ -282,6 +226,9 @@ export function parseApiEnvFile(contents: string): ApiStackConfig {
   if (profileName !== undefined && !PROFILE_NAME_PATTERN.test(profileName)) {
     throw new Error('api.env: CUSTOMER_AGENT_PROFILE must be a lower-case profile name');
   }
+  if (profileName !== undefined && !['formal-dev', 'test', 'production'].includes(profileName)) {
+    throw new Error('api.env: CUSTOMER_AGENT_PROFILE is not available for this stack');
+  }
   return Object.freeze(Object.fromEntries(values));
 }
 
@@ -290,11 +237,7 @@ export function loadApiStackConfig(file = API_ENV_FILE): ApiStackConfig | undefi
   return parseApiEnvFile(readFileSync(file, 'utf8'));
 }
 
-/**
- * Both files are merged into one override map, so a key set in both would be
- * decided by merge order alone and the losing value would look applied. Make the
- * overlap an error instead, the same way a duplicate line inside one file is.
- */
+/** Reject conflicts across files regardless of merge order. */
 export function mergeStackOverrides(
   content: Readonly<Record<string, string>>,
   api: Readonly<Record<string, string>>,
@@ -304,19 +247,7 @@ export function mergeStackOverrides(
   return { ...content, ...api };
 }
 
-/**
- * Whether `start` may import the demo catalog.
- *
- * `--no-seed` describes what this stack *is* - one that serves a real catalog -
- * not what a single invocation should do, so the stack root gets a vote too:
- * naming your own database in `content.env` is what declaring a real deployment
- * looks like, and the import publishes the synthetic scripts as the live
- * catalog when it runs against a database that has nothing published yet.
- *
- * The flag alone was not enough. The systemd unit passes it, but a person
- * repairing the stack types `restart` - the natural verb - and would re-enter
- * the seed path with no sign that anything was different.
- */
+/** A named catalog must survive restart without an accidental demo import. */
 export function shouldSeedSyntheticCatalog(
   argv: readonly string[],
   declaredDatabaseName: string | undefined,
@@ -342,12 +273,7 @@ export const DATABASE_ROLES = Object.freeze({
   worker: 'stack_backend_worker',
 });
 
-/**
- * Loopback ports. These are preferences, not reservations: `start` checks each
- * one and fails closed with a locatable reason instead of silently binding
- * something else, because the desktop client reads the resolved origin from
- * `profile.json` and a silent move would desynchronise the two sides.
- */
+/** Occupied ports fail startup. The desktop uses the origins recorded in profile.json. */
 export const PREFERRED_PORTS = Object.freeze({
   api: RUNTIME_PORT_PAIRS.macSynthetic.api,
   identity: RUNTIME_PORT_PAIRS.macSynthetic.identity,
@@ -370,7 +296,6 @@ export const LOCAL_SECRETS = Object.freeze({
 });
 
 export type StackProfile = Readonly<{
-  version: 1;
   environment: StackEnvironment;
   createdAt: string;
   stackRoot: string;
@@ -383,7 +308,8 @@ export type StackProfile = Readonly<{
   pgSocketDirectory: string;
   objectStoreDirectory: string;
   clientId: string;
-}>;
+} & ({ version: 1; identityMode?: never }
+  | { version: 2; environment: 'synthetic-local'; identityMode: 'password' })>;
 
 /** Shared database-source checks for profile resolution and API preflight. */
 export function validateStackDatabaseConfig({ stackRoot, content, profile }: Readonly<{
@@ -410,18 +336,7 @@ export function validateStackDatabaseConfig({ stackRoot, content, profile }: Rea
   }
 }
 
-/**
- * Where the packaged desktop client looks for its synthetic profile. Must match
- * Electron `app.getPath('userData')` after `app.setName`:
- * macOS `~/Library/Application Support/<name>`, Windows `%APPDATA%/<name>`,
- * Linux `$XDG_CONFIG_HOME/<name>` or `~/.config/<name>`. Resolved when called
- * so test env and `XDG_CONFIG_HOME` are not frozen at import. The stack writes
- * the file; the client re-validates every field before using it and fail-closes
- * if the file is missing or not a valid profile.
- *
- * `CUSTOMER_AGENT_DESKTOP_USERDATA` overrides the location for tests and for a
- * client launched with `--user-data-dir`.
- */
+/** Match Electron userData after app.setName. Resolve overrides at call time. */
 export const DESKTOP_APP_NAME = '客服话术浮窗 Demo';
 
 export type DesktopUserDataLocator = Readonly<{
@@ -454,31 +369,11 @@ export function desktopPackagedProfilePath(options: DesktopUserDataLocator = {})
   return path.join(defaultDesktopUserDataDirectory(options), 'synthetic-stack.json');
 }
 
-function packagedLoopbackOrigin(value: string): string | undefined {
-  let url: URL;
-  try { url = new URL(value); } catch { return undefined; }
-  const port = Number(url.port);
-  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port
-    || !Number.isInteger(port) || port < 1024 || port > 65_535
-    || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return undefined;
-  return url.origin;
-}
-
-function existingPackagedFaqV2(packagedPath: string): boolean {
-  if (!existsSync(packagedPath)) return false;
-  try {
-    const value: unknown = JSON.parse(readFileSync(packagedPath, 'utf8'));
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const record = value as Record<string, unknown>;
-    return record.mode === 'synthetic-local' && record.contentIntake === 'faq-v2';
-  } catch {
-    return false;
-  }
-}
-
 export function writeDesktopPackagedProfile(
   profile: StackProfile,
   locator: DesktopUserDataLocator = {},
+  intake?: boolean,
+  accountOnly = false,
 ): string {
   const rootEnvironment = stackEnvironmentForRoot(profile.stackRoot);
   if (profile.environment !== rootEnvironment) {
@@ -488,24 +383,22 @@ export function writeDesktopPackagedProfile(
     throw new Error('A production stack cannot write a synthetic desktop profile');
   }
   const packagedPath = desktopPackagedProfilePath(locator);
-  const apiOrigin = packagedLoopbackOrigin(profile.apiOrigin);
-  const identityOrigin = packagedLoopbackOrigin(profile.identityOrigin);
-  if (apiOrigin === undefined || identityOrigin === undefined || apiOrigin === identityOrigin
-    || !isAdjacentPortPair({ api: profile.apiPort, identity: profile.identityPort })
-    || isProductionRuntimePort(profile.apiPort) || isProductionRuntimePort(profile.identityPort)) {
+  const origins = syntheticDesktopOrigins(profile.apiOrigin, profile.identityOrigin);
+  if (!origins || origins.apiOrigin !== `http://127.0.0.1:${String(profile.apiPort)}`
+    || origins.identityOrigin !== `http://127.0.0.1:${String(profile.identityPort)}`) {
     throw new Error('Synthetic desktop profile requires two non-production loopback origins');
   }
   const existing = readPackagedProfileForWrite(packagedPath);
   if (existing !== undefined && existing.mode !== 'synthetic-local' && existing.mode !== 'synthetic-offline') {
     throw new Error(`Refusing to replace an existing ${existing.mode} desktop profile`);
   }
-  const keepFaqV2 = existingPackagedFaqV2(packagedPath);
+  const keepFaqV2 = intake ?? (existing?.mode === 'synthetic-local' && existing.contentIntake === 'faq-v2');
   mkdirSync(path.dirname(packagedPath), { recursive: true });
   const temporary = `${packagedPath}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify({
     mode: 'synthetic-local',
-    apiOrigin: profile.apiOrigin,
-    identityOrigin: profile.identityOrigin,
+    ...origins,
+    ...(accountOnly ? { loginMode: 'account' } : {}),
     ...(keepFaqV2 ? { contentIntake: 'faq-v2' as const } : {}),
   }, null, 2)}\n`, { mode: 0o600 });
   renameSync(temporary, packagedPath);
@@ -513,7 +406,7 @@ export function writeDesktopPackagedProfile(
 }
 
 function readPackagedProfileForWrite(packagedPath: string):
-  | { readonly mode: string }
+  | { readonly mode: string; readonly contentIntake: unknown }
   | undefined {
   if (!existsSync(packagedPath)) return undefined;
   const stat = lstatSync(packagedPath);
@@ -528,7 +421,7 @@ function readPackagedProfileForWrite(packagedPath: string):
   if (typeof record.mode !== 'string') {
     throw new Error('Refusing to replace an invalid desktop profile');
   }
-  return { mode: record.mode };
+  return { mode: record.mode, contentIntake: record.contentIntake };
 }
 
 export function ensureStackDirectories(): void {
@@ -564,7 +457,7 @@ export function parseStackProfile(
     throw new Error(`Invalid stack profile: ${file}: expected an object`);
   }
   const profile = value as Record<string, unknown>;
-  if (profile.version !== 1 || typeof profile.createdAt !== 'string'
+  if ((profile.version !== 1 && profile.version !== 2) || typeof profile.createdAt !== 'string'
     || typeof profile.apiOrigin !== 'string' || typeof profile.identityOrigin !== 'string'
     || typeof profile.stackRoot !== 'string' || typeof profile.databaseName !== 'string'
     || typeof profile.clientId !== 'string' || !Number.isSafeInteger(profile.apiPort)
@@ -579,6 +472,13 @@ export function parseStackProfile(
     throw new Error(`Invalid stack profile: ${file}: stack root mismatch`);
   }
   const environment = stackEnvironmentForRoot(root);
+  const password = profile.version === 2;
+  if (password
+    ? process.platform !== 'darwin' || environment !== 'synthetic-local'
+      || profile.environment !== environment || profile.identityMode !== 'password'
+    : Object.hasOwn(profile, 'identityMode')) {
+    throw new Error(`Invalid stack profile: ${file}: password identity requires a Mac synthetic-local version 2 profile`);
+  }
   if (profile.environment !== undefined && profile.environment !== environment) {
     throw new Error(`Invalid stack profile: ${file}: environment does not match stack root`);
   }
@@ -611,9 +511,9 @@ export function parseStackProfile(
     || identity.username || identity.password || identity.pathname !== '/' || identity.search || identity.hash) {
     throw new Error(`Invalid stack profile: ${file}: origins do not match profile ports`);
   }
-  return Object.freeze({
-    version: 1,
-    environment,
+  return Object.freeze<StackProfile>({
+    ...(password ? { version: 2, environment: 'synthetic-local', identityMode: 'password' }
+      : { version: 1, environment }),
     createdAt: profile.createdAt,
     stackRoot: root,
     apiOrigin: api.origin,
@@ -652,11 +552,7 @@ export function writeProfile(profile: StackProfile): void {
   renameSync(temporary, PROFILE_FILE);
 }
 
-/**
- * Content defaults and reviewer precedence shared by API startup and preflight.
- * Explicit content reviewers precede the Feishu owner binding. Equal resolved
- * subjects omit the content-side manager override.
- */
+/** Reviewers override the Feishu owner. Equal subjects need no manager override. */
 function contentOverrides(
   content: ContentStackConfig | undefined,
   feishu: FeishuStackConfig | undefined,

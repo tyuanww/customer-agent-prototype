@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import type { PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('../src/product-auth-service.js', () => ({ authenticatedProductSession: (actor: { user_id: string }) => actor.user_id === 'synthetic-user' ? 'a'.repeat(64) : undefined }));
@@ -23,7 +24,8 @@ describe('formal transaction lock and finalizer ownership', () => {
   function fixture(options: { failRollback?: boolean } = {}) {
     const events: string[] = []; let now = 1000;
     const reports: { diagnosticId: string; error: unknown }[] = [];
-    const query = async (sql: string) => {
+    const query = async (statement: Statement) => {
+      const sql = queryText(statement);
       events.push(sql);
       if (sql === 'ROLLBACK' && options.failRollback) throw new Error('synthetic rollback failure');
       if (sql === 'SELECT clock_timestamp() AS time') return { rows: [{ time: new Date(now) }] };

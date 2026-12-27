@@ -41,8 +41,8 @@ export function intakeQueryData() {
     if (url.pathname.endsWith('/snapshot')) {
       const ent = leases.get(url.searchParams.get('entitlementId')!)!;
       const selection = selections.get(ent.entitlementId)!;
-      const filtered = entries.filter(e => (!e.productRefs.length || e.productRefs.some(r => selection.productIds.includes(r.id)))
-        && (!e.scenarioRefs.length || e.scenarioRefs.some(r => selection.scenarioIds.includes(r.id))));
+      const filtered = entries.filter(e => (!selection.productIds.length || e.productRefs.some(r => selection.productIds.includes(r.id)))
+        && (!selection.scenarioIds.length || e.scenarioRefs.some(r => selection.scenarioIds.includes(r.id))));
       return { releaseId: ent.releaseId, entitlementId: ent.entitlementId, contextGeneration: ent.contextGeneration,
         faq: filtered.map(entry => ({ sourceId: source(ent.shopId).scope.sourceId, entry: { ...entry, answerText: `${ent.shopId} ${entry.answerText}` } })),
         sopNodes: [], sopEdges: [], media: [], vocabulary, nextCursor: null };

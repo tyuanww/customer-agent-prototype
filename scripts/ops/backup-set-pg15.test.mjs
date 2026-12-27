@@ -10,6 +10,7 @@ import {
   readdirSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -50,6 +51,7 @@ const keepDiagnosticClusters = process.env.CUSTOMER_AGENT_BACKUP_KEEP_DIAGNOSTIC
 const backupScript = path.join(testDirectory, 'customer-agent-backup.sh');
 const restoreScript = path.join(testDirectory, 'customer-agent-restore-drill.sh');
 const credentialMarker = 'credential-must-not-appear-in-output';
+const loginFixturePrefix = 'synthetic-mac-restore-';
 
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -77,6 +79,18 @@ function runCli(script, arguments_, environment, expectedStatuses, timeout = 10 
   return result;
 }
 
+function runRestore(args, environment, evidenceFile, expectedStatuses) {
+  return runCli(restoreScript, args, {
+    ...environment, CUSTOMER_AGENT_RESTORE_EVIDENCE_FILE: evidenceFile,
+  }, expectedStatuses);
+}
+
+function assertCleanRestoreFailure(evidence, errorCode) {
+  assert.equal(evidence.status, 'FAIL');
+  assert.equal(evidence.errorCode, errorCode);
+  assert.equal(evidence.scratchCleaned, true);
+}
+
 function backupSets(backupRoot) {
   const root = path.join(backupRoot, 'backup-sets');
   return readdirSync(root, { withFileTypes: true })
@@ -92,13 +106,32 @@ function backupSetDigests(directory) {
   }));
 }
 
+function stageBackupSet(source, backupRoot) {
+  const setsRoot = path.join(backupRoot, 'backup-sets');
+  mkdirSync(setsRoot, { recursive: true });
+  const destination = path.join(setsRoot, path.basename(source));
+  cpSync(source, destination, { recursive: true });
+  return destination;
+}
+
+function writePgProxies(directory, { failStop = false } = {}) {
+  mkdirSync(directory);
+  for (const name of ['postgres', 'initdb', 'pg_ctl', 'createdb', 'psql', 'pg_dump', 'pg_dumpall', 'pg_restore']) {
+    const executable = JSON.stringify(path.join(pg15Bin(), name));
+    // Stop the real test cluster first, then simulate a lost stop acknowledgement.
+    const loseAck = failStop && name === 'pg_ctl';
+    writeFileSync(path.join(directory, name), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const r = require('node:child_process').spawnSync(${executable}, args, { stdio: 'inherit' });
+if (r.error) throw r.error;
+process.exitCode = ${loseAck} && args.at(-1) === 'stop' ? 1 : (r.status ?? 1);
+`, { mode: 0o755 });
+  }
+}
+
 function createCopyMutationTools(root, copyRoot) {
   const directory = path.join(root, 'mutating-pg-bin');
-  mkdirSync(directory);
-  for (const name of ['postgres', 'initdb', 'pg_ctl', 'createdb', 'psql', 'pg_dump', 'pg_dumpall']) {
-    const executable = JSON.stringify(path.join(pg15Bin(), name));
-    writeFileSync(path.join(directory, name), `#!/usr/bin/env node\nconst r = require('node:child_process').spawnSync(${executable}, process.argv.slice(2), { stdio: 'inherit' });\nif (r.error) throw r.error;\nprocess.exitCode = r.status === null ? 1 : r.status;\n`, { mode: 0o755 });
-  }
+  writePgProxies(directory);
   const wrapper = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -335,6 +368,165 @@ async function seedSyntheticDatabase(client, migrationCount) {
   };
 }
 
+async function seedRestoreLogins(client) {
+  const verifier = 'V'.repeat(43);
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  await client.query(`
+    INSERT INTO backend_identity.login_requests(
+      login_id,state_hash,client_challenge,status,issued_at,expires_at,exchange_started_at,binding_id
+    )
+    SELECT $1 || label, encode(sha256(convert_to($1 || label, 'UTF8')), 'hex'), $2,
+      status, statement_timestamp(), statement_timestamp() + interval '5 minutes',
+      CASE WHEN status = 'exchanging' THEN statement_timestamp() END,
+      CASE WHEN status = 'ready' THEN 'binding-backup-test' END
+    FROM (VALUES ('pending','pending'), ('exchanging','exchanging'), ('ready','ready'),
+      ('failed','failed'), ('expired','expired'), ('session-active','ready'),
+      ('session-expired','ready'), ('session-revoked','ready')) AS fixtures(label,status)
+  `, [loginFixturePrefix, challenge]);
+  for (const [state, token] of [['active', 'A'], ['expired', 'E'], ['revoked', 'R']]) {
+    await client.query('SELECT backend_identity.exchange($1, $2, $3)', [
+      `${loginFixturePrefix}session-${state}`, verifier, token.repeat(43),
+    ]);
+  }
+  await client.query(`
+    UPDATE backend_identity.sessions SET issued_at = statement_timestamp() - interval '30 minutes',
+      expires_at = statement_timestamp() - interval '15 minutes' WHERE login_id = $1
+  `, [`${loginFixturePrefix}session-expired`]);
+  await client.query('SELECT backend_identity.logout($1)', ['R'.repeat(43)]);
+}
+
+async function readRestoreLogins(client) {
+  const { rows: requests } = await client.query(`
+    SELECT login_id, status, binding_id, state_hash, client_challenge,
+      extract(epoch FROM issued_at)::text AS issued_at, extract(epoch FROM expires_at)::text AS expires_at,
+      extract(epoch FROM exchange_started_at)::text AS exchange_started_at,
+      extract(epoch FROM consumed_at)::text AS consumed_at
+    FROM backend_identity.login_requests WHERE login_id LIKE $1 ORDER BY login_id
+  `, [`${loginFixturePrefix}%`]);
+  const { rows: sessions } = await client.query(`
+    SELECT login_id, binding_id, token_hash,
+      extract(epoch FROM issued_at)::text AS issued_at, extract(epoch FROM expires_at)::text AS expires_at,
+      extract(epoch FROM revoked_at)::text AS revoked_at
+    FROM backend_identity.sessions WHERE login_id LIKE $1 ORDER BY login_id
+  `, [`${loginFixturePrefix}%`]);
+  return { requests, sessions };
+}
+
+async function inspectLoginRestore(harness, backupSet, environment, evidenceFile, args) {
+  const result = runRestore([backupSet, ...args], environment, evidenceFile, [0]);
+  const rawEvidence = readFileSync(evidenceFile, 'utf8');
+  const evidence = JSON.parse(rawEvidence);
+  const review = evidence.reviewDiagnostics;
+  assert.ok(review);
+  let client;
+  try {
+    assert.equal(evidence.status, 'PASS');
+    assert.equal(path.dirname(review.scratchRoot), environment.TMPDIR);
+    assert.equal(review.socketDirectory, path.join(review.scratchRoot, 'socket'));
+    for (const secret of [loginFixturePrefix, 'binding-backup-test', sha256('A'.repeat(43))]) {
+      assert.equal(`${rawEvidence}${result.stdout}${result.stderr}`.includes(secret), false);
+    }
+    client = await harness.connect({
+      host: review.socketDirectory, port: review.port, user: review.databaseOwner, database: review.restoredDatabase,
+    });
+    return { evidence, ...await readRestoreLogins(client) };
+  } finally {
+    await client?.end();
+    runCli(path.join(pg15Bin(), 'pg_ctl'), [
+      '--pgdata', path.join(review.scratchRoot, 'pgdata'), '--mode', 'immediate', '--wait', 'stop',
+    ], environment, [0]);
+    rmSync(review.scratchRoot, { recursive: true });
+  }
+}
+
+async function exerciseMacLoginIsolation(harness, client, backupSet, baseEnvironment, evidenceRoot, tmpdir) {
+  assert.equal(Buffer.byteLength(tmpdir), 48);
+  const environment = { ...baseEnvironment, TMPDIR: tmpdir, CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW: '1' };
+  delete environment.LANG;
+  delete environment.LC_ALL;
+  const before = await readRestoreLogins(client);
+  const backupBefore = backupSetDigests(backupSet);
+  const faithful = await inspectLoginRestore(harness, backupSet, environment, path.join(evidenceRoot, 'mac-default.json'), []);
+  assert.equal(Object.hasOwn(faithful.evidence, 'loginIsolation'), false);
+  assert.deepEqual(faithful.requests, before.requests);
+  assert.deepEqual(faithful.sessions, before.sessions);
+
+  const isolationArgs = ['--isolate-mac-logins'];
+  const mixed = runRestore([backupSet, ...isolationArgs, '--candidate-release', 'unused'],
+    environment, path.join(evidenceRoot, 'mac-mixed.json'), [1]);
+  assert.match(mixed.stderr, /FATAL INVALID_ARGUMENTS/u);
+  assert.equal(readdirSync(evidenceRoot).includes('mac-mixed.json'), false);
+  const isolated = await inspectLoginRestore(harness, backupSet, environment, path.join(evidenceRoot, 'mac-isolated.json'), isolationArgs);
+  assert.deepEqual(isolated.evidence.loginIsolation, { status: 'PASS', expiredRequests: 3, revokedSessions: 2 });
+  assert.deepEqual(isolated.requests, before.requests.map((request) => (
+    ['pending', 'exchanging', 'ready'].includes(request.status) ? { ...request, status: 'expired', binding_id: null } : request
+  )));
+  assert.equal(isolated.sessions.length, before.sessions.length);
+  for (const [index, session] of isolated.sessions.entries()) {
+    const previous = before.sessions[index];
+    assert.deepEqual(session, { ...previous, revoked_at: session.revoked_at });
+    if (previous.revoked_at === null) {
+      assert.notEqual(session.revoked_at, null);
+      assert.ok(Number(session.revoked_at) >= Number(session.issued_at));
+    } else {
+      assert.equal(session.revoked_at, previous.revoked_at);
+    }
+  }
+  assert.deepEqual(await readRestoreLogins(client), before);
+  assert.deepEqual(backupSetDigests(backupSet), backupBefore);
+
+  assert.deepEqual(readdirSync(tmpdir), []);
+  const occupiedEvidence = path.join(evidenceRoot, 'occupied-mac-evidence.json');
+  writeFileSync(occupiedEvidence, 'existing evidence\n');
+  const collision = runRestore([backupSet, ...isolationArgs], environment, occupiedEvidence, [1]);
+  assert.doesNotMatch(collision.stdout, /restore drill passed/u);
+  assert.equal(readFileSync(occupiedEvidence, 'utf8'), 'existing evidence\n');
+  assert.equal(readdirSync(evidenceRoot).some((name) => name.startsWith(`${path.basename(occupiedEvidence)}.`)), false);
+  assert.deepEqual(readdirSync(tmpdir), []);
+  assert.deepEqual(await readRestoreLogins(client), before);
+
+  const tooLongTmpdir = path.join(tmpdir, '界'.repeat(12));
+  mkdirSync(tooLongTmpdir, { mode: 0o700 });
+  try {
+    const longPathEvidence = path.join(evidenceRoot, 'mac-scratch-path-too-long.json');
+    const longPath = runRestore([backupSet, ...isolationArgs],
+      { ...environment, TMPDIR: tooLongTmpdir }, longPathEvidence, [1]);
+    assert.match(longPath.stderr, /FATAL SCRATCH_INVALID/u);
+    assertCleanRestoreFailure(JSON.parse(readFileSync(longPathEvidence, 'utf8')), 'SCRATCH_INVALID');
+    assert.deepEqual(readdirSync(tooLongTmpdir), []);
+  } finally {
+    rmdirSync(tooLongTmpdir);
+  }
+
+  // A future-issued session makes the real revocation constraint reject the transaction.
+  await client.query(`
+    UPDATE backend_identity.sessions SET issued_at = statement_timestamp() + interval '1 hour',
+      expires_at = statement_timestamp() + interval '65 minutes' WHERE login_id = $1
+  `, [`${loginFixturePrefix}session-active`]);
+  const failureSource = await readRestoreLogins(client);
+  const failureBackupRoot = path.join(path.dirname(evidenceRoot), 'mac-failure-backup');
+  runCli(backupScript, [], {
+    ...environment, CUSTOMER_AGENT_BACKUP_ROOT: failureBackupRoot, CUSTOMER_AGENT_BACKUP_COPY_TO: '',
+  }, [3]);
+  const [failureBackup] = backupSets(failureBackupRoot);
+  assert.ok(failureBackup);
+  const failureEvidence = path.join(evidenceRoot, 'mac-isolation-failure.json');
+  const failure = runRestore([failureBackup, ...isolationArgs], environment, failureEvidence, [1]);
+  assert.doesNotMatch(failure.stdout, /restore drill passed/u);
+  assert.match(failure.stderr, /FATAL RESTORE_LOGIN_ISOLATION_FAILED/u);
+  const rawFailure = readFileSync(failureEvidence, 'utf8');
+  const evidence = JSON.parse(rawFailure);
+  assertCleanRestoreFailure(evidence, 'RESTORE_LOGIN_ISOLATION_FAILED');
+  assert.equal(evidence.metadataAndObjectFidelity, 'PASS');
+  assert.equal(evidence.sourceVerifierStatus, 'PASS');
+  assert.equal(evidence.verifierDetail, null);
+  assert.equal(Object.hasOwn(evidence, 'loginIsolation'), false);
+  assert.equal(Object.hasOwn(evidence, 'reviewDiagnostics'), false);
+  assert.equal(`${rawFailure}${failure.stderr}`.includes(loginFixturePrefix), false);
+  assert.deepEqual(readdirSync(tmpdir), []);
+  assert.deepEqual(await readRestoreLogins(client), failureSource);
+}
+
 async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateRelease = false) {
   const previousTmpdir = process.env.TMPDIR;
   process.env.TMPDIR = realpathSync('/tmp');
@@ -378,6 +570,8 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
       database: databaseName,
     });
     const fixture = await seedSyntheticDatabase(databaseClient, migrationCount);
+    const verifyMacLoginIsolation = process.platform === 'darwin' && migrationCount === generatedMigrationCatalogue.migrations.length;
+    if (verifyMacLoginIsolation) await seedRestoreLogins(databaseClient);
     await databaseClient.query(`GRANT CONNECT ON DATABASE ${databaseName} TO app_owner_read`);
     const sourceVerification = await verifyReadinessSuccessor(databaseClient, {
       ...generatedMigrationCatalogue,
@@ -462,10 +656,8 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
     if (migrationCount === generatedMigrationCatalogue.migrations.length) {
       const earlyLocal = path.join(root, 'early-mismatch-local');
       const earlyCopy = path.join(root, 'early-mismatch-copy');
-      mkdirSync(path.join(earlyLocal, 'backup-sets'), { recursive: true });
-      mkdirSync(path.join(earlyCopy, 'backup-sets'), { recursive: true });
-      cpSync(current, path.join(earlyLocal, 'backup-sets', currentId), { recursive: true });
-      cpSync(copySets[0], path.join(earlyCopy, 'backup-sets', currentId), { recursive: true });
+      const earlyLocalSet = stageBackupSet(current, earlyLocal);
+      const earlyCopySet = stageBackupSet(copySets[0], earlyCopy);
       const earlyLocalBefore = backupSetDigests(current);
       const earlyCopyBefore = backupSetDigests(copySets[0]);
       const injection = createEarlyCopyMutation(root, earlyCopy);
@@ -479,16 +671,14 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
       assert.equal(readFileSync(injection.marker, 'utf8'), 'mutated');
       assert.deepEqual(backupSets(earlyLocal).map((entry) => path.basename(entry)), [currentId]);
       assert.deepEqual(backupSets(earlyCopy).map((entry) => path.basename(entry)), [currentId]);
-      assert.deepEqual(backupSetDigests(path.join(earlyLocal, 'backup-sets', currentId)), earlyLocalBefore);
-      assert.deepEqual(backupSetDigests(path.join(earlyCopy, 'backup-sets', currentId)), earlyCopyBefore);
+      assert.deepEqual(backupSetDigests(earlyLocalSet), earlyLocalBefore);
+      assert.deepEqual(backupSetDigests(earlyCopySet), earlyCopyBefore);
       assert.equal(readdirSync(path.join(earlyLocal, 'backup-sets')).some((name) => name.endsWith('.partial')), false);
       assert.equal(readdirSync(path.join(earlyCopy, 'backup-sets')).some((name) => name.endsWith('.partial')), false);
       const mismatchLocal = path.join(root, 'mismatch-local');
       const mismatchCopy = path.join(root, 'mismatch-copy');
-      mkdirSync(path.join(mismatchLocal, 'backup-sets'), { recursive: true });
-      mkdirSync(path.join(mismatchCopy, 'backup-sets'), { recursive: true });
-      cpSync(current, path.join(mismatchLocal, 'backup-sets', currentId), { recursive: true });
-      cpSync(copySets[0], path.join(mismatchCopy, 'backup-sets', currentId), { recursive: true });
+      const mismatchLocalSet = stageBackupSet(current, mismatchLocal);
+      const mismatchCopySet = stageBackupSet(copySets[0], mismatchCopy);
       const oldLocal = backupSetDigests(current);
       const oldCopy = backupSetDigests(copySets[0]);
       const mismatch = runCli(backupScript, [], {
@@ -502,8 +692,8 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
       const copyAfterMismatch = backupSets(mismatchCopy);
       assert.equal(localAfterMismatch.length, 2);
       assert.equal(copyAfterMismatch.length, 2);
-      assert.deepEqual(backupSetDigests(path.join(mismatchLocal, 'backup-sets', currentId)), oldLocal);
-      assert.deepEqual(backupSetDigests(path.join(mismatchCopy, 'backup-sets', currentId)), oldCopy);
+      assert.deepEqual(backupSetDigests(mismatchLocalSet), oldLocal);
+      assert.deepEqual(backupSetDigests(mismatchCopySet), oldCopy);
       const changedLocal = localAfterMismatch.find((entry) => path.basename(entry) !== currentId);
       assert.ok(changedLocal);
       const changedCopy = copyAfterMismatch.find((entry) => path.basename(entry) === path.basename(changedLocal));
@@ -609,21 +799,13 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
     const missingObjectId = `${databaseName}-20260101T000010Z-001`;
     const missingObject = cloneSet(current, tamperRoot, missingObjectId);
     rmSync(path.join(missingObject, OBJECTS_ARCHIVE_FILE));
-    runCli(restoreScript, [missingObject], {
-      ...baseEnvironment,
-      CUSTOMER_AGENT_RESTORE_EVIDENCE_FILE: path.join(evidenceRoot, 'missing-object.json'),
-    }, [1]);
+    runRestore([missingObject], baseEnvironment, path.join(evidenceRoot, 'missing-object.json'), [1]);
 
     const corruptDumpId = `${databaseName}-20260101T000011Z-001`;
     const corruptDump = cloneSet(current, tamperRoot, corruptDumpId);
     writeFileSync(path.join(corruptDump, DATABASE_DUMP_FILE), 'not a PostgreSQL custom dump');
-    runCli(restoreScript, [corruptDump], {
-      ...baseEnvironment,
-      CUSTOMER_AGENT_RESTORE_EVIDENCE_FILE: path.join(evidenceRoot, 'corrupt-dump.json'),
-    }, [1]);
+    runRestore([corruptDump], baseEnvironment, path.join(evidenceRoot, 'corrupt-dump.json'), [1]);
 
-    const scratchPrefix = 'customer-agent-backup-restore-';
-    const scratchBefore = new Set(readdirSync(os.tmpdir()).filter((name) => name.startsWith(scratchPrefix)));
     const missingPhysicalObjectId = `${databaseName}-20260101T000012Z-001`;
     const missingPhysicalObject = cloneSet(current, tamperRoot, missingPhysicalObjectId);
     const objectStoreFromArchive = path.join(root, 'mutated-object-store');
@@ -646,27 +828,27 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
       manifest.artifacts.objectsArchive = artifactSummary(missingPhysicalObject, OBJECTS_ARCHIVE_FILE);
     });
     const failureEvidence = path.join(evidenceRoot, 'missing-physical-object.json');
-    runCli(restoreScript, [missingPhysicalObject], {
-      ...baseEnvironment,
-      CUSTOMER_AGENT_RESTORE_EVIDENCE_FILE: failureEvidence,
-      CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW: '0',
-    }, [1]);
-    const scratchAfter = new Set(readdirSync(os.tmpdir()).filter((name) => name.startsWith(scratchPrefix)));
-    assert.deepEqual(scratchAfter, scratchBefore);
-    const failure = JSON.parse(readFileSync(failureEvidence, 'utf8'));
-    assert.equal(failure.status, 'FAIL');
-    assert.equal(failure.errorCode, 'RESTORE_OBJECT_METADATA_MISMATCH');
-    assert.equal(failure.scratchCleaned, true);
+    const missingObjectTmpdir = mkdtempSync(path.join(os.tmpdir(), 'ca-'));
+    try {
+      runRestore([missingPhysicalObject], {
+        ...baseEnvironment,
+        TMPDIR: missingObjectTmpdir,
+        CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW: '0',
+      }, failureEvidence, [1]);
+      assert.deepEqual(readdirSync(missingObjectTmpdir), []);
+    } finally {
+      if (readdirSync(missingObjectTmpdir).length === 0) rmdirSync(missingObjectTmpdir);
+    }
+    assertCleanRestoreFailure(JSON.parse(readFileSync(failureEvidence, 'utf8')), 'RESTORE_OBJECT_METADATA_MISMATCH');
 
     const validEvidence = path.join(evidenceRoot, 'valid.json');
-    const restoreResult = runCli(restoreScript, [
+    const restoreResult = runRestore([
       copySets[0],
       ...(candidateRelease ? ['--candidate-release', candidateRelease] : []),
     ], {
       ...copyEnvironment,
-      CUSTOMER_AGENT_RESTORE_EVIDENCE_FILE: validEvidence,
       ...(keepDiagnosticClusters ? { CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW: '1' } : {}),
-    }, [0, 1]);
+    }, validEvidence, [0, 1]);
     const evidence = JSON.parse(readFileSync(validEvidence, 'utf8'));
     assert.ok(verified.manifest.database.importBatches.some((batch) => batch.importBatchId === 'legacy-batch'));
     const expectedVerifierMode = migrationCount === generatedMigrationCatalogue.migrations.length ? 'complete' : `readiness-prefix:${migrationCount}`;
@@ -718,6 +900,34 @@ async function exerciseBackupSetForMigrationCount(migrationCount, withCandidateR
     }
     assert.equal(typeof evidence.rpoSeconds, 'number');
     assert.equal(typeof evidence.rtoMs, 'number');
+    if (migrationCount === generatedMigrationCatalogue.migrations.length) {
+      const bin = path.join(root, 'lost-stop-ack');
+      writePgProxies(bin, { failStop: true });
+      const tmp = mkdtempSync(path.join(os.tmpdir(), 'ca-'));
+      const failed = path.join(evidenceRoot, 'stop-unconfirmed.json');
+      runRestore([copySets[0]], {
+        ...baseEnvironment, TMPDIR: tmp, CUSTOMER_AGENT_PG15_BIN: bin,
+        CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW: '0',
+      }, failed, [1]);
+      const report = JSON.parse(readFileSync(failed, 'utf8'));
+      assert.equal(report.status, 'FAIL');
+      assert.equal(report.errorCode, 'RESTORE_SCRATCH_CLEANUP_FAILED');
+      assert.equal(report.scratchCleaned, false);
+      const retained = readdirSync(tmp);
+      assert.equal(retained.length, 1);
+      const files = readdirSync(path.join(tmp, retained[0], 'pgdata'));
+      assert.ok(files.includes('PG_VERSION') && !files.includes('postmaster.pid'));
+      rmSync(tmp, { recursive: true });
+    }
+    if (verifyMacLoginIsolation) {
+      // mkdtemp appends six ASCII characters to simulate the 48-byte macOS TMPDIR.
+      const macTmpdir = mkdtempSync('/tmp/customer-agent-mac-test-'.padEnd(42, '-'));
+      try {
+        await exerciseMacLoginIsolation(harness, databaseClient, copySets[0], baseEnvironment, evidenceRoot, macTmpdir);
+      } finally {
+        rmdirSync(macTmpdir);
+      }
+    }
   } finally {
     await databaseClient?.end().catch(() => undefined);
     await admin?.end().catch(() => undefined);

@@ -30,7 +30,6 @@ import {
   QueryCoordinator,
   type QueryAccessEvaluator,
   type QueryExecutionContext,
-  type QueryTelemetryEvent,
 } from '../query/query-coordinator.js';
 import { SopPipeline } from '../query/sop-pipeline.js';
 import type { PreparedSearchOperation } from '../search-routes.js';
@@ -89,7 +88,6 @@ type QueryRunContext = {
   requestId: string;
   loaded: ActiveQueryRelease | null;
   stages: CollectedStage[];
-  telemetry: QueryTelemetryEvent[];
 };
 
 const SOP_PROBE_EXPIRY = '2099-01-01T00:00:00.000Z';
@@ -160,6 +158,7 @@ export function createApiQueryRuntime(options: Readonly<{
   const contentPipeline = new ContentPipeline(options.now === undefined ? {} : { now: options.now });
   let active: ActiveQueryRelease | null = null;
   let pending: Promise<boolean> | null = null;
+  let refreshRequested = false;
   let closed = false;
 
   function currentContext(): QueryRunContext | null {
@@ -322,11 +321,6 @@ export function createApiQueryRuntime(options: Readonly<{
     releases,
     content,
     sop,
-    telemetry: {
-      record(event) {
-        currentContext()?.telemetry.push(event);
-      },
-    },
     ...(options.now === undefined ? {} : { now: options.now }),
   });
 
@@ -405,38 +399,44 @@ export function createApiQueryRuntime(options: Readonly<{
     };
   }
 
-  async function activate(): Promise<boolean> {
-    if (closed) return false;
-    if (pending !== null) return pending;
-    pending = (async () => {
+  function install(loaded: LoadedQueryRelease | null): void {
+    const sop = loaded === null || loaded.sopProjection === null ? null : new SopPipeline(loaded.sopProjection);
+    if (loaded?.snapshot.content.state === 'ready') {
+      contentPipeline.activate(loaded.snapshot, loaded.items);
+    } else {
+      contentPipeline.deactivate();
+    }
+    active = loaded && Object.freeze({ ...loaded, sop });
+  }
+
+  async function refresh(): Promise<boolean> {
+    while (!closed) {
+      refreshRequested = false;
       try {
         const loaded = await options.loader();
-        if (loaded === null) {
-          active = null;
-          return false;
-        }
-        if (loaded.snapshot.content.state === 'ready') {
-          contentPipeline.activate(loaded.snapshot, loaded.items);
-        }
-        const sopPipeline = loaded.sopProjection === null
-          ? null
-          : new SopPipeline(loaded.sopProjection);
-        active = Object.freeze({ ...loaded, sop: sopPipeline });
-        return true;
+        if (!closed && !refreshRequested) install(loaded);
       } catch (error) {
-        active = null;
+        install(null);
         try { options.onActivationFailure?.(error); } catch { /* Observational. */ }
-        return false;
-      } finally {
-        pending = null;
       }
-    })();
+      if (!refreshRequested) break;
+    }
+    pending = null;
+    return !closed && active !== null;
+  }
+
+  function activate(): Promise<boolean> {
+    if (closed) return Promise.resolve(false);
+    pending ??= Promise.resolve().then(refresh);
     return pending;
   }
 
   return Object.freeze({
     initialize: activate,
-    afterReleaseMutation: activate,
+    afterReleaseMutation() {
+      refreshRequested = true;
+      return activate();
+    },
     async search(request) {
       if (closed || active === null) return { ok: false, code: 'OVERLOADED' };
       const run: QueryRunContext = {
@@ -444,7 +444,6 @@ export function createApiQueryRuntime(options: Readonly<{
         requestId: request.requestId ?? request.queryId,
         loaded: null,
         stages: [],
-        telemetry: [],
       };
       try {
         return await context.run(run, async () => {
@@ -498,8 +497,8 @@ export function createApiQueryRuntime(options: Readonly<{
     },
     async close() {
       closed = true;
-      await pending?.catch(() => undefined);
-      active = null;
+      await pending;
+      install(null);
     },
   });
 }

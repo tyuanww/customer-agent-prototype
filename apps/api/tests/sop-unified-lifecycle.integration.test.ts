@@ -9,6 +9,7 @@ import { parseContractSchema as parse, type ContractSchemaName, type components 
 import { parseContractSchema as parseLegacy, type components as LegacyComponents } from '@customer-agent/contracts';
 import { SOP_TASK_FORMAT, SOP_TASK_STRUCTURE_SHA256 } from '@customer-agent/content-intake';
 import { syntheticGraphMapping, syntheticTaskGraphWorkbook, graphImageFixtures, readSyntheticQualityReport } from '../../../packages/content-intake/tests/support/sop-task-graph-workbook.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { createIntakeSyntheticHost, type IntakeSyntheticHost, type IntakeSyntheticIdentity } from './support/intake-synthetic-host.js';
 import { SOP_CONTRACT_SET, LEGACY_CONTRACT_SET } from '../src/content-intake/contract-view.js';
 import { canonical, digest } from '../src/content-intake/material.js';
@@ -51,17 +52,13 @@ describe.skipIf(!enabled)('normal unified SOP HTTP lifecycle on PostgreSQL 15', 
     return { connect: async () => {
       const client = await pool.connect();
       let lose: typeof arm = null;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (arm === 'freeze' && sql.startsWith('SELECT content_intake.freeze_sop_graph_candidate')) lose = 'freeze';
-          if (arm && sql.startsWith('INSERT INTO backend_review.receipts') && values?.[1] === `intake:${arm}`) lose = arm;
-          if (sql === 'COMMIT' && lose && arm === lose) { arm = null; throw new Error('SYNTHETIC_COMMIT_RESPONSE_LOST_AFTER_REAL_COMMIT'); }
-          return result;
-        };
-        const value: unknown = Reflect.get(target, key);
-        return typeof value === 'function' ? value.bind(target) : value;
-      } });
+      return interceptQuery(client, async (sql, run, values) => {
+        const result = await run();
+        if (arm === 'freeze' && sql.startsWith('SELECT content_intake.freeze_sop_graph_candidate')) lose = 'freeze';
+        if (arm && sql.startsWith('INSERT INTO backend_review.receipts') && values?.[1] === `intake:${arm}`) lose = arm;
+        if (sql === 'COMMIT' && lose && arm === lose) { arm = null; throw new Error('SYNTHETIC_COMMIT_RESPONSE_LOST_AFTER_REAL_COMMIT'); }
+        return result;
+      });
     } };
   }
   beforeAll(async () => {

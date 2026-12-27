@@ -37,7 +37,13 @@ CUSTOMER_AGENT_STACK_ROOT="${CONTROLLED_COPY_STACK_ROOT:?请指定隔离副本}"
 
 预览在只读事务中完成。取得目标环境的登记授权后，在相同命令末尾加 `--apply`。首次执行建立管理员主体、首条身份事实和固定岗位。在核验窗口内重试相同登记会保留原岗位及登录后已刷新的事实。如果其他主体在同一应用和部门已持有主账号岗位事实，登记会停止。已有其他主账号、账号被占用或已禁用、文件过期或与已审核摘要不符时，先复核原记录。
 
-口令与业务授权按下文分别办理。试点使用测试目录库时，在测试 systemd 单元设置 `Environment=CUSTOMER_AGENT_PILOT_IDENTITY_MODE=password`。使用支持该设置的控制器执行 `start --existing-database`。本机隔离栈可将同一变量传给启动命令。切换前先停止运行中的栈。坐席和独立管理员在登录窗口选择「账号」。[栈启动入口](../scripts/synthetic-stack/stack.ts)
+口令试点停栈后同步升级[启动器](../scripts/synthetic-stack/stack.ts)、口令服务与 API。测试 systemd 单元设置 `Environment=CUSTOMER_AGENT_PILOT_IDENTITY_MODE=password`。Mac v1 每次显式传入该变量，v2 在[配置中固定口令登录](how-to-development-ports.md#mac-合成栈)。两版均用 `start --existing-database`。`api.env` 拒绝此变量，`--no-seed` 仍会初始化和迁移。
+
+试点禁用飞书、审核登录端口和非产品会话。口令文件须为当前用户独占的 `0600` 普通文件。发码、换码、首次改密复核文件与数据库资格，拒绝预置绑定。
+
+Mac 按启动输出运行桌面，保留 `CUSTOMER_AGENT_DESKTOP_LOGIN_MODE=account`。已有库启动不改桌面文件。用 `desktop` 或 `packaged-profile` 在运行中更新 `loginMode` 后重开桌面。只填地址、旧配置及 v1 停栈导出仍显示双入口。v2 停栈拒绝导出。启动新 worker 前验证登录服务、API 就绪和查询模式，交接前联合复查。
+
+Mac 仅接受本机 Host。`--registered-only <库名:库OID:PG启动时间> <端口>` 与 [API 共用数据库标识](reference-api-runtime-config.md#mac-隔离口令试点)，其他平台仍传库名。`/health` 只查存活。启动、复用和在线交接要求口令服务 `GET /ready` 返回 204，代表至少一个非预置绑定通过当前库检查。探针不验密、不发码、不授权。503 时查文件、岗位与数据库连接。重启 PG 或同名换库后核准数据库，停栈再启动全部服务。
 
 ## 初始化前核对
 
@@ -179,14 +185,14 @@ business grant 不允许自签。脚本复用同 tenant/app 已存在的规范 `
 
 口令属于 `CUSTOMER_AGENT_STACK_ROOT/password-accounts.json`，不进入 PostgreSQL、Git、环境变量、日志或终端回放。该文件权限为 `0600`，每个有效行只包含 `username`、`bindingId`、`salt` 和 `hash`。由受控账号初始化流程写入，不在文档或仓库中保存明文口令。
 
-口令生效还要求数据库 `content_intake.password_login_allowed(binding_id)` 返回 `true`。该函数要求：
+主账号口令还要求数据库 `content_intake.password_login_allowed(binding_id)` 返回 `true`。该函数要求：
 
 - binding 是 enabled `synthetic` owner binding。
 - binding 对应唯一 enabled `production-admin` 主体。
 - 该主体的 `seat_posts.job_id` 是 `job-master-account`。
 - 对应 `role_rules.role` 是 `director`。
 
-口令文件命中只证明持有凭据。它不证明管理员角色，也不发出业务授权。口令文件读取失败时，`POST /password` 返回 503；binding、岗位或唯一性检查失败时返回认证失败。
+持有口令不会获得管理员角色或业务授权。文件读取或资格查询故障时，`POST /password` 返回 503。绑定、岗位或唯一性不符返回 401。
 
 若需要轮换口令，替换该账号的 salt 和 hash，保留原用户名和 binding。不要向 Git、工单正文、聊天记录或 shell 历史粘贴明文口令。
 

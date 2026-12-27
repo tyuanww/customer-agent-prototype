@@ -1,9 +1,8 @@
 import {
-  buildBm25Index,
   characterUnigramBigramTerms,
-  countCoveringTerms,
-  rankBm25,
-  type Bm25Index,
+  compactAlphanumeric,
+  prepareBm25,
+  type PreparedBm25,
   type Bm25Parameters,
 } from '@customer-agent/retrieval-core';
 import {
@@ -82,18 +81,21 @@ export type BoundedEnrichment = Readonly<{
 
 export type EnrichmentScheduler = (callback: () => void) => void;
 
-type PreparedDocument = Readonly<{
-  item: ContentIndexItem;
+type PreparedDocument = Pick<ContentIndexItem,
+  'scriptId' | 'title' | 'body' | 'platformScope' | 'productScopeType' | 'productScopeRefs' | 'scope'
+> & Readonly<{
   questionText: string;
+  evidenceText: string;
+  from: number;
+  until: number;
   copyHandle: string;
 }>;
 
 type PreparedContentIndex = Readonly<{
-  snapshot: ReleaseSnapshot;
-  index: Bm25Index;
+  view: PreparedContentIndexView;
+  sequence: number;
+  index: PreparedBm25;
   documents: readonly PreparedDocument[];
-  copyHandles: ReadonlyMap<string, string>;
-  activation: number;
 }>;
 
 export type PreparedContentIndexView = Readonly<{
@@ -126,7 +128,7 @@ const BM25_PARAMETERS: Bm25Parameters = Object.freeze({
   b: B,
   fieldWeights: FIELD_WEIGHTS,
 });
-const STOP_BIGRAMS = Object.freeze([
+const STOP_BIGRAMS = new Set([
   '什么', '怎么', '可以', '一下', '这个', '那个', '有没', '没有', '是不', '不是',
   '还是', '还有', '一个', '我们', '你们', '亲爱', '的话', '是否', '哪种',
 ]);
@@ -138,26 +140,11 @@ const scheduleMacrotask: EnrichmentScheduler = (callback) => {
   timer.unref?.();
 };
 
-function timestamp(value: string): number | null {
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 function isNonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-function copyHandleFor(
-  snapshot: ReleaseSnapshot,
-  item: ContentIndexItem,
-): string {
-  return `copy:${snapshot.content.indexId}:${item.scriptId}:${String(item.scriptVersion)}:${item.contentHash}`;
-}
-
-function validateItem(
-  snapshot: ReleaseSnapshot,
-  item: ContentIndexItem,
-): void {
+function copyHandleFor(snapshot: ReleaseSnapshot, item: ContentIndexItem): string {
   if (item.releaseId !== snapshot.releaseId) {
     throw new Error(`content candidate release does not match the active release: ${item.scriptId}`);
   }
@@ -170,12 +157,20 @@ function validateItem(
   if (!/^[a-f0-9]{64}$/u.test(item.contentHash)) {
     throw new Error(`content candidate hash is invalid: ${item.scriptId}`);
   }
+  return `copy:${snapshot.content.indexId}:${item.scriptId}:${String(item.scriptVersion)}:${item.contentHash}`;
+}
+
+function candidateQuestions(item: ContentIndexItem): string {
   if (!isNonEmpty(item.title) || !isNonEmpty(item.body)) {
     throw new Error(`content candidate title or body is empty: ${item.scriptId}`);
   }
   if (!Array.isArray(item.questionTexts) || item.questionTexts.some((text) => typeof text !== 'string')) {
     throw new Error(`content candidate questions are invalid: ${item.scriptId}`);
   }
+  return item.questionTexts.filter(text => text.length > 0).join(' ');
+}
+
+function validateScope(item: ContentIndexItem): void {
   if (!Array.isArray(item.platformScope)
     || item.platformScope.length === 0
     || item.platformScope.some((platform) => !PLATFORMS.has(platform))) {
@@ -186,21 +181,29 @@ function validateItem(
     || item.productScopeRefs.some((value) => typeof value !== 'string')) {
     throw new Error(`content candidate product scope is invalid: ${item.scriptId}`);
   }
-  const from = timestamp(item.effectiveFrom);
-  const to = item.effectiveTo === null ? null : timestamp(item.effectiveTo);
-  if (from === null || (item.effectiveTo !== null && to === null) || (to !== null && to <= from)) {
-    throw new Error(`content candidate effective window is invalid: ${item.scriptId}`);
-  }
   if (item.scope === null || typeof item.scope !== 'object') {
     throw new Error(`content candidate access scope is invalid: ${item.scriptId}`);
   }
 }
 
-function freezeIndexItem(item: ContentIndexItem): ContentIndexItem {
+function prepareDocument(snapshot: ReleaseSnapshot, item: ContentIndexItem): PreparedDocument {
+  const copyHandle = copyHandleFor(snapshot, item);
+  const questionText = candidateQuestions(item);
+  validateScope(item);
+  const from = Date.parse(item.effectiveFrom);
+  const until = item.effectiveTo === null ? Infinity : Date.parse(item.effectiveTo);
+  if (!(from < until)) throw new Error(`content candidate effective window is invalid: ${item.scriptId}`);
   return Object.freeze({
-    ...item,
-    questionTexts: Object.freeze([...item.questionTexts]),
+    scriptId: item.scriptId,
+    title: item.title,
+    body: item.body,
+    questionText,
+    evidenceText: compactAlphanumeric(`${item.title}\n${questionText}`),
+    from,
+    until,
+    copyHandle,
     platformScope: Object.freeze([...item.platformScope]),
+    productScopeType: item.productScopeType,
     productScopeRefs: Object.freeze([...item.productScopeRefs]),
     scope: Object.freeze({ ...item.scope }),
   });
@@ -209,83 +212,65 @@ function freezeIndexItem(item: ContentIndexItem): ContentIndexItem {
 function buildPreparedIndex(
   snapshot: ReleaseSnapshot,
   items: readonly ContentIndexItem[],
-  activation: number,
 ): PreparedContentIndex {
   const { content } = snapshot;
-  if (content.state !== 'ready') throw new Error('content release index is not ready');
+  const { indexId, indexVersion, indexHash } = content;
+  if (content.state !== 'ready' || indexId === null || indexVersion === null || indexHash === null) {
+    throw new Error('content release index is not ready');
+  }
   if (content.itemCount !== items.length) {
     throw new Error(`content release index item count mismatch: expected ${String(content.itemCount)}, got ${String(items.length)}`);
   }
-  const seen = new Set<string>();
   const copyHandles = new Map<string, string>();
-  const frozen = [...items]
-    .map((item) => {
-      validateItem(snapshot, item);
-      if (seen.has(item.scriptId)) throw new Error(`duplicate content candidate id: ${item.scriptId}`);
-      seen.add(item.scriptId);
-      return freezeIndexItem(item);
-    })
-    .sort((left, right) => left.scriptId.localeCompare(right.scriptId));
-  const documents = frozen.map((item) => {
-    const handle = copyHandleFor(snapshot, item);
-    if (copyHandles.has(handle)) throw new Error('duplicate content copy handle');
-    copyHandles.set(item.scriptId, handle);
-    return Object.freeze({
-      item,
-      questionText: item.questionTexts.filter((text) => text.length > 0).join(' '),
-      copyHandle: handle,
-    });
-  });
-  const index = buildBm25Index(
+  const documents = items.map(item => {
+    const document = prepareDocument(snapshot, item);
+    if (copyHandles.has(item.scriptId)) throw new Error(`duplicate content candidate id: ${item.scriptId}`);
+    copyHandles.set(item.scriptId, document.copyHandle);
+    return document;
+  }).sort((left, right) => left.scriptId.localeCompare(right.scriptId));
+  const index = prepareBm25(
     documents.map((document) => ({
-      id: document.item.scriptId,
+      id: document.scriptId,
       fields: [
-        { name: 'title', text: document.item.title },
+        { name: 'title', text: document.title },
         { name: 'question', text: document.questionText },
-        { name: 'body', text: document.item.body },
+        { name: 'body', text: document.body },
       ],
     })),
     characterUnigramBigramTerms,
+    BM25_PARAMETERS,
   );
-  return Object.freeze({
-    snapshot,
-    index,
-    documents: Object.freeze(documents),
-    copyHandles,
-    activation,
+  const view = Object.freeze({
+    releaseId: snapshot.releaseId,
+    indexId,
+    indexVersion,
+    indexHash,
+    itemCount: documents.length,
+    copyHandleFor(scriptId: string): string {
+      const handle = copyHandles.get(scriptId);
+      if (handle === undefined) throw new Error(`unknown content candidate: ${scriptId}`);
+      return handle;
+    },
   });
+  return Object.freeze({ view, sequence: snapshot.sequence, index, documents: Object.freeze(documents) });
+}
+
+function matchesScopeId(allowed: string | undefined, actual: string | undefined): boolean {
+  return allowed !== undefined && allowed === actual;
 }
 
 function scopeCovers(allowed: Scope, actual: Scope): boolean {
   if (allowed.tenantId !== actual.tenantId || allowed.appId !== actual.appId) return false;
   if (allowed.kind === 'tenant') return true;
-  if (allowed.brandId === undefined || allowed.brandId !== actual.brandId) return false;
+  if (!matchesScopeId(allowed.brandId, actual.brandId)) return false;
   if (allowed.kind === 'brand') return true;
-  if (allowed.shopId === undefined || allowed.shopId !== actual.shopId) return false;
+  if (!matchesScopeId(allowed.shopId, actual.shopId)) return false;
   if (allowed.kind === 'shop') return true;
   return allowed.domain === actual.domain && allowed.sourceId === actual.sourceId;
 }
 
-function accessScopeCovers(
-  access: QueryAccessView,
-  actual: Scope,
-  now: number,
-): boolean {
-  return access.scopes.some(({ scope, validUntil }) => {
-    const until = timestamp(validUntil);
-    return until !== null && now < until && scopeCovers(scope, actual);
-  });
-}
-
-function matchesPlatform(
-  item: ContentIndexItem,
-  platform: 'qianniu' | 'douyin' | undefined,
-): boolean {
-  return platform === undefined || item.platformScope.includes(platform);
-}
-
 function matchesProduct(
-  item: ContentIndexItem,
+  item: PreparedDocument,
   type: 'category' | 'sku' | null | undefined,
   ref: string | null | undefined,
 ): boolean {
@@ -296,21 +281,67 @@ function matchesProduct(
     && item.productScopeRefs.includes(ref);
 }
 
-function isEffective(item: ContentIndexItem, now: number): boolean {
-  const from = timestamp(item.effectiveFrom);
-  const to = item.effectiveTo === null ? null : timestamp(item.effectiveTo);
-  return from !== null && now >= from && (to === null || now < to);
+// A grant can cover a release even when time, platform or product excludes every row.
+// Only an entirely uncovered nonempty release is out of scope.
+function eligibleDocuments(
+  documents: readonly PreparedDocument[],
+  input: ContentPipelineQuery,
+  now: number,
+): Uint8Array | null {
+  const grants = input.access.scopes.filter(grant => now < Date.parse(grant.validUntil));
+  const eligible = new Uint8Array(documents.length);
+  let covered = false;
+  documents.forEach((doc, index) => {
+    if (!grants.some(grant => scopeCovers(grant.scope, doc.scope))) return;
+    covered = true;
+    if (now >= doc.from && now < doc.until
+      && (input.platform === undefined || doc.platformScope.includes(input.platform))
+      && matchesProduct(doc, input.productContextType, input.productContextRef)) {
+      eligible[index] = 1;
+    }
+  });
+  return covered || documents.length === 0 ? eligible : null;
 }
 
-function hasQuestionEvidence(
-  item: ContentIndexItem,
-  queryTerms: readonly string[],
-): boolean {
-  return countCoveringTerms(
-    queryTerms,
-    characterUnigramBigramTerms(`${item.title}\n${item.questionTexts.join('\n')}`),
-    { minimumLength: 2, ignoredTerms: STOP_BIGRAMS },
-  ) >= 1;
+function recall(
+  prepared: PreparedContentIndex,
+  input: ContentPipelineQuery,
+  queryText: string,
+  now: number,
+): ContentPipelineResult {
+  const eligible = eligibleDocuments(prepared.documents, input, now);
+  if (eligible === null) return Object.freeze({ ok: false, reason: 'out_of_scope' });
+  const queryTerms = characterUnigramBigramTerms(queryText);
+  const ranked = prepared.index.rank(queryTerms, index => eligible[index] === 1);
+
+  const evidence = queryTerms.filter(term => term.length >= 2 && !STOP_BIGRAMS.has(term));
+  const seenBodies = new Set<string>();
+  const selected: ContentCandidate[] = [];
+  for (const hit of ranked) {
+    const document = prepared.documents[hit.documentIndex]!;
+    if (!evidence.some(term => document.evidenceText.includes(term))) continue;
+    if (seenBodies.has(document.body)) continue;
+    seenBodies.add(document.body);
+    selected.push({
+      candidateId: document.scriptId,
+      title: document.title,
+      body: document.body,
+      copyHandle: document.copyHandle,
+      rank: selected.length + 1,
+    });
+    if (selected.length === 3) break;
+  }
+  if (selected.length === 0) {
+    return Object.freeze({ ok: false, reason: ranked.length ? 'weak_hit' : 'no_match' });
+  }
+  const content = parseQueryOutcome({
+    kind: 'content',
+    queryId: input.queryId,
+    releaseId: prepared.view.releaseId,
+    candidates: selected,
+  });
+  if (content.kind !== 'content') throw new Error('content pipeline produced a non-content outcome');
+  return Object.freeze({ ok: true, content });
 }
 
 function scheduleEnrichment(
@@ -367,12 +398,12 @@ function preparedMatchesSnapshot(
   prepared: PreparedContentIndex,
   snapshot: ReleaseSnapshot,
 ): boolean {
-  return prepared.snapshot.releaseId === snapshot.releaseId
-    && prepared.snapshot.sequence === snapshot.sequence
-    && prepared.snapshot.content.indexId === snapshot.content.indexId
-    && prepared.snapshot.content.indexVersion === snapshot.content.indexVersion
-    && prepared.snapshot.content.indexHash === snapshot.content.indexHash
-    && prepared.snapshot.content.itemCount === snapshot.content.itemCount;
+  return prepared.view.releaseId === snapshot.releaseId
+    && prepared.sequence === snapshot.sequence
+    && prepared.view.indexId === snapshot.content.indexId
+    && prepared.view.indexVersion === snapshot.content.indexVersion
+    && prepared.view.indexHash === snapshot.content.indexHash
+    && prepared.view.itemCount === snapshot.content.itemCount;
 }
 
 /**
@@ -383,9 +414,12 @@ export class ContentPipeline {
   private prepared: PreparedContentIndex | null = null;
   private activationCount = 0;
   private queryCount = 0;
+  private readonly now: () => Date;
+  private readonly schedule: EnrichmentScheduler;
+  private readonly enrichment: BoundedEnrichment | undefined;
 
   constructor(
-    private readonly options: Readonly<{
+    options: Readonly<{
       now?: () => Date;
       enrichment?: BoundedEnrichment;
       schedule?: EnrichmentScheduler;
@@ -397,28 +431,22 @@ export class ContentPipeline {
         || options.enrichment.deadlineMs > MAX_ENRICHMENT_DEADLINE_MS)) {
       throw new Error('content enrichment deadline must be between 1 and 5000ms');
     }
+    this.now = options.now ?? (() => new Date());
+    this.schedule = options.schedule ?? scheduleMacrotask;
+    this.enrichment = options.enrichment;
   }
 
   activate(
     snapshot: ReleaseSnapshot,
     items: readonly ContentIndexItem[],
   ): PreparedContentIndexView {
-    const activation = this.activationCount + 1;
-    const prepared = buildPreparedIndex(snapshot, items, activation);
-    this.prepared = prepared;
-    this.activationCount = activation;
-    return Object.freeze({
-      releaseId: snapshot.releaseId,
-      indexId: snapshot.content.indexId as string,
-      indexVersion: snapshot.content.indexVersion as number,
-      indexHash: snapshot.content.indexHash as string,
-      itemCount: prepared.documents.length,
-      copyHandleFor: (scriptId: string): string => {
-        const handle = prepared.copyHandles.get(scriptId);
-        if (handle === undefined) throw new Error(`unknown content candidate: ${scriptId}`);
-        return handle;
-      },
-    });
+    this.prepared = buildPreparedIndex(snapshot, items);
+    this.activationCount += 1;
+    return this.prepared.view;
+  }
+
+  deactivate(): void {
+    this.prepared = null;
   }
 
   inspect(): ContentPipelineInspection {
@@ -426,9 +454,9 @@ export class ContentPipeline {
     return Object.freeze({
       activationCount: this.activationCount,
       queryCount: this.queryCount,
-      releaseId: prepared?.snapshot.releaseId ?? null,
-      indexId: prepared?.snapshot.content.indexId ?? null,
-      itemCount: prepared?.documents.length ?? 0,
+      releaseId: prepared?.view.releaseId ?? null,
+      indexId: prepared?.view.indexId ?? null,
+      itemCount: prepared?.view.itemCount ?? 0,
     });
   }
 
@@ -442,70 +470,10 @@ export class ContentPipeline {
     if (input.snapshot.content.state !== 'ready') {
       return Object.freeze({ ok: false, reason: 'content_empty' });
     }
-    const queryText = input.text.trim();
-    if (queryText.length === 0) return Object.freeze({ ok: false, reason: 'no_match' });
-    const now = (this.options.now?.() ?? new Date()).valueOf();
-    const scoped = prepared.documents.filter(({ item }) => (
-      accessScopeCovers(input.access, item.scope, now)
-    ));
-    if (prepared.documents.length > 0 && scoped.length === 0) {
-      return Object.freeze({ ok: false, reason: 'out_of_scope' });
-    }
-    const eligible = scoped.filter(({ item }) => (
-      isEffective(item, now)
-      && matchesPlatform(item, input.platform)
-      && matchesProduct(item, input.productContextType, input.productContextRef)
-    ));
-    const eligibleIds = new Set(eligible.map(({ item }) => item.scriptId));
-    const scopedIndex: Bm25Index = Object.freeze({
-      ...prepared.index,
-      documents: Object.freeze(
-        prepared.index.documents.filter((document) => eligibleIds.has(document.id)),
-      ),
-    });
-    const queryTerms = [...characterUnigramBigramTerms(queryText)];
-    const ranked = rankBm25(queryTerms, scopedIndex, BM25_PARAMETERS);
-    if (ranked.length === 0) return Object.freeze({ ok: false, reason: 'no_match' });
-    const byId = new Map(eligible.map((document) => [document.item.scriptId, document]));
-    const seenBodies = new Set<string>();
-    const selected: ContentCandidate[] = [];
-    let sawWeak = false;
-    for (const hit of ranked) {
-      const document = byId.get(hit.id);
-      if (document === undefined) continue;
-      if (!hasQuestionEvidence(document.item, queryTerms)) {
-        sawWeak = true;
-        continue;
-      }
-      if (seenBodies.has(document.item.body)) continue;
-      seenBodies.add(document.item.body);
-      selected.push({
-        candidateId: document.item.scriptId,
-        title: document.item.title,
-        body: document.item.body,
-        copyHandle: document.copyHandle,
-        rank: selected.length + 1,
-      });
-      if (selected.length === 3) break;
-    }
-    if (selected.length === 0) {
-      return Object.freeze({ ok: false, reason: sawWeak ? 'weak_hit' : 'no_match' });
-    }
-    const content = parseQueryOutcome({
-      kind: 'content',
-      queryId: input.queryId,
-      releaseId: input.snapshot.releaseId,
-      candidates: selected,
-    });
-    if (content.kind !== 'content') {
-      throw new Error('content pipeline produced a non-content outcome');
-    }
-    scheduleEnrichment(
-      this.options.enrichment,
-      input,
-      content,
-      this.options.schedule ?? scheduleMacrotask,
-    );
-    return Object.freeze({ ok: true, content });
+    const text = input.text.trim();
+    if (!text) return Object.freeze({ ok: false, reason: 'no_match' });
+    const result = recall(prepared, input, text, this.now().valueOf());
+    if (result.ok) scheduleEnrichment(this.enrichment, input, result.content, this.schedule);
+    return result;
   }
 }

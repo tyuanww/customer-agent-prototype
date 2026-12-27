@@ -112,19 +112,18 @@ it('keeps 权限 and 资料 reachable for an engineer and a 客服坐席', async
 });
 
 it('shows only 话术库 and SOP until a non-seat job resolves', async () => {
-  let resolveSession: (job: SessionJobView) => void = () => undefined;
+  let resolveSession!: (job: SessionJobView) => void;
+  const pendingJob = new Promise<SessionJobView>(resolve => { resolveSession = resolve; });
   const owner = install(observeSessionJob(null));
   window.dashboardContent = {
     ...window.dashboardContent!,
-    session: () => new Promise((resolve) => {
-      resolveSession = (job) => resolve({
-        ok: true,
-        enabled: true,
-        signedIn: true,
-        role: 'owner',
-        displayName: '合成管理员',
-        job,
-      });
+    session: async () => ({
+      ok: true,
+      enabled: true,
+      signedIn: true,
+      role: 'owner',
+      displayName: '合成管理员',
+      job: await pendingJob,
     }),
   };
   try {
@@ -160,10 +159,9 @@ it('shows only 话术库 and SOP until a non-seat job resolves', async () => {
   const again = install(supervisor, true);
   try {
     render(<DashboardApp />);
-    expect(await screen.findByTestId('nav-wording')).toHaveAccessibleName('内容库');
-    expect(screen.getByTestId('nav-materials')).toBeInTheDocument();
+    expect(await screen.findByTestId('nav-materials')).toBeInTheDocument();
+    expect(screen.getByTestId('nav-wording')).toHaveAccessibleName('内容库');
     expect(screen.getByTestId('nav-settings')).toBeInTheDocument();
-    expect(screen.getByTestId('nav-wording')).toBeInTheDocument();
     expect(screen.getByTestId('nav-sop')).toBeInTheDocument();
     expect(screen.queryByText('你现在可以查话术。需要看数据或管内容，请联系客服主管。')).not.toBeInTheDocument();
   } finally {

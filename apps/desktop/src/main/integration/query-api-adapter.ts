@@ -1,5 +1,4 @@
 import { parseContractSchema, type components } from '@customer-agent/contracts';
-import type { ProductHttpResult } from '../product-http';
 import { ProductHttpError } from '../product-http';
 import type { ProductSession } from '../product-session';
 
@@ -108,11 +107,4 @@ export function createQuerySessionAdapter(session: ProductSession): ProductSessi
     },
   };
   return adapter as ProductSession;
-}
-
-export function parseProductHttpSearchResult(
-  result: ProductHttpResult,
-  retryAfter?: string | null,
-): DesktopQueryTransportResult {
-  return parseSearchTransport({ status: result.status, body: result.value, retryAfter });
 }

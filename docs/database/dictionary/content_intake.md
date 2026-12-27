@@ -2700,7 +2700,7 @@ END` | STORED GENERATED |
 
 | 函数 | 参数 | 返回 | 语言 | SECURITY DEFINER | 配置 | 来源 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `access_snapshot` | `p_user_id text, p_at timestamp with time zone, p_actions text[]` | jsonb | sql | 是 | `search_path=pg_catalog, public, pg_temp` | 本仓 |
+| `access_snapshot` | `p_user_id text, p_at timestamp with time zone, p_actions text[]` | jsonb | plpgsql | 是 | `plan_cache_mode=force_generic_plan, search_path=pg_catalog, public, pg_temp` | 本仓 |
 | `adopt_sop_payloads` | `p_actor text, p_job text, p_media jsonb` | jsonb | plpgsql | 是 | `search_path=pg_catalog` | 本仓 |
 | `approval_current_guard` | `` | trigger | plpgsql | 否 | `search_path=pg_catalog` | 本仓 |
 | `approval_package_guard` | `` | trigger | plpgsql | 否 | `search_path=pg_catalog` | 本仓 |
@@ -2711,7 +2711,7 @@ END` | STORED GENERATED |
 | `assert_sop_opening_query` | `p_hash text` | void | plpgsql | 是 | `search_path=pg_catalog` | 本仓 |
 | `assert_sop_resource_material` | `p_actor text, p_source text, p_base text, p_material jsonb, p_action text` | void | plpgsql | 是 | `search_path=pg_catalog` | 本仓 |
 | `authorization_deadline` | `p_principal text, p_action text, p_scope text, p_source text, p_at timestamp with time zone` | timestamp with time zone | sql | 否 | `search_path=pg_catalog` | 本仓 |
-| `authorization_sources` | `p_principal text, p_action text, p_at timestamp with time zone` | TABLE(scope_id content_intake.identifier, source_id content_intake.identifier, policy_version content_intake.version, store_set_version content_intake.version, valid_until timestamp with time zone) | sql | 否 | `search_path=pg_catalog` | 本仓 |
+| `authorization_sources` | `p_principal text, p_action text, p_at timestamp with time zone` | TABLE(scope_id content_intake.identifier, source_id content_intake.identifier, policy_version content_intake.version, store_set_version content_intake.version, valid_until timestamp with time zone) | plpgsql | 否 | `search_path=pg_catalog` | 本仓 |
 | `authorize_sop_continuation_resource` | `p_actor text, p_session text, p_address jsonb` | void | plpgsql | 是 | `search_path=pg_catalog` | 本仓 |
 | `authorize_sop_continuation_resource` | `p_actor text, p_session text, p_address jsonb, p_view text` | void | plpgsql | 是 | `search_path=pg_catalog` | 本仓 |
 | `begin_sop_media_release` | `p_actor text, p_job text, p_media text, p_object text` | jsonb | sql | 是 | `search_path=pg_catalog` | 本仓 |

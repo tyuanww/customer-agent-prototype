@@ -2,6 +2,7 @@
 // own PostgreSQL cluster; it never accepts a DSN or reads an application profile.
 // It measures the actual snapshot selection SQL, not the complete HTTP/approval
 // path. The fixture bypasses FK/immutability triggers only while seeding.
+import { contentDeadlineSql, snapshotSql as sql } from '../apps/api/src/content-intake/usage-sql.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -18,24 +19,8 @@ assert.ok(args.length === 0 || (args.length === 2 && args[0] === '--output'),
 const output = args[1] ? resolve(args[1]) : null;
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const sha256 = value => createHash('sha256').update(value).digest('hex');
-const sourcePath = 'apps/api/src/content-intake/usage.ts';
+const sourcePath = 'apps/api/src/content-intake/usage-sql.ts';
 const source = readFileSync(resolve(repo, sourcePath), 'utf8');
-
-// Fail closed if the production query moves or its shape changes. This avoids a
-// test-only SQL implementation drifting away from the query actually shipped.
-function extractOne(pattern, label) {
-  const matches = [...source.matchAll(pattern)];
-  assert.equal(matches.length, 1, `${label} extraction must be unique`);
-  return matches[0][1];
-}
-const entries = extractOne(/const entries = `([\s\S]*?)`;/g, 'entries');
-const applies = extractOne(/const applies = `([\s\S]*?)`;/g, 'applies');
-const template = extractOne(
-  /const result=await client\.query<\{ source_id: string; business_entry_id: string; e: C\['IntakeEntry'\] \}>\(`([\s\S]*?)`,/g,
-  'snapshot query',
-);
-const sql = template.replaceAll('${entries}', entries).replaceAll('${applies}', applies);
-assert.ok(!sql.includes('${'), 'Unresolved SQL interpolation');
 
 const now = new Date('2026-10-08T00:00:00Z');
 const products = Array.from({ length: 100 }, (_, i) => `p${i}`);
@@ -50,17 +35,23 @@ const matches = (refs, id) => !refs?.length || (id !== null && refs.includes(id)
 
 // Independent Cartesian oracle deliberately uses no slots, multiranges or SQL
 // grouping. A root remains whenever one applicable selected pair is uncovered.
-function expectedEntries(rows, selectedProducts, selectedScenarios) {
-  const eligible = rows.filter(entry =>
+function applicableEntries(rows, selectedProducts, selectedScenarios) {
+  return rows.filter(entry =>
     (entry.operation ?? 'upsert') === 'upsert'
-    && new Date(entry.from ?? '2026-01-01T00:00:00Z') <= now
     && (!entry.to || new Date(entry.to) > now)
-    && (!entry.products?.length || entry.products.some(id => selectedProducts.includes(id)))
-    && (!entry.scenarios?.length || entry.scenarios.some(id => selectedScenarios.includes(id))));
+    && (entry.shop || entry.familySourceId || entry.products?.length || entry.scenarios?.length)
+    && (!selectedProducts.length || entry.products?.some(id => selectedProducts.includes(id)))
+    && (!selectedScenarios.length || entry.scenarios?.some(id => selectedScenarios.includes(id))));
+}
+
+const effectiveFrom = entry => new Date(entry.from ?? '2026-01-01T00:00:00Z');
+function expectedEntries(applicable, selectedProducts, selectedScenarios) {
+  const eligible = applicable.filter(entry => effectiveFrom(entry) <= now);
   return eligible.filter(entry => {
     const children = eligible.filter(candidate => candidate.familySourceId === entry.source
       && candidate.familyBusinessEntryId === entry.id);
-    if (!children.length) return true;
+    if (!children.length || (!selectedProducts.length && entry.products?.length)
+      || (!selectedScenarios.length && entry.scenarios?.length)) return true;
     for (const product of selectedProducts.length ? selectedProducts : [null]) {
       for (const scenario of selectedScenarios.length ? selectedScenarios : [null]) {
         if (matches(entry.products, product) && matches(entry.scenarios, scenario)
@@ -74,7 +65,7 @@ function expectedEntries(rows, selectedProducts, selectedScenarios) {
 
 const report = {
   createdAt: new Date().toISOString(), nodeVersion: process.version,
-  source: sourcePath, sourceSha256: sha256(source), sqlSha256: sha256(sql),
+  source: sourcePath, sourceSha256: sha256(source), sqlSha256: sha256(sql), deadlineSha256: sha256(contentDeadlineSql),
   fixtureSha256: sha256(readFileSync(resolve(repo, 'packages/database/tests/support/family-catalog.ts'))),
   migrationManifestSha256: sha256(readFileSync(resolve(repo, 'packages/database/migrations/manifest.generated.json'))),
   boundary: 'Snapshot selection SQL only; synthetic fixture bypasses FK/immutability during seeding. '
@@ -89,6 +80,8 @@ let client;
 async function run(name, rows, selectedProducts, selectedScenarios, { capacity = false, guard = false } = {}) {
   const inputSha256 = sha256(JSON.stringify({ rows, selectedProducts, selectedScenarios, now }));
   await client.query('BEGIN');
+  const scope = ['family-release', ['brand-source', 'shop-source'], now, selectedProducts, selectedScenarios];
+  const limit = capacity ? 101 : 10000;
   let start;
   try {
     await familyCatalog(client, rows);
@@ -96,17 +89,26 @@ async function run(name, rows, selectedProducts, selectedScenarios, { capacity =
     start = performance.now();
     const result = await client.query(guard
       ? 'SELECT content_intake.assert_family_catalog($1::text)' : sql, guard
-      ? ['family-release']
-      : ['family-release', ['brand-source', 'shop-source'], now,
-        selectedProducts, selectedScenarios, '', '', capacity ? 101 : 10000]);
+      ? ['family-release'] : [...scope, '', '', limit]);
     const elapsedMs = +(performance.now() - start).toFixed(1);
     if (!guard) {
-      const actual = result.rows.map(row => `${row.source_id}/${row.business_entry_id}`);
-      const expected = expectedEntries(rows, selectedProducts, selectedScenarios);
-      assert.deepEqual(actual, capacity ? expected.slice(0, 101) : expected, name);
+      const active = applicableEntries(rows, selectedProducts, selectedScenarios);
+      const transitions = active.map(entry => effectiveFrom(entry) > now
+        ? effectiveFrom(entry) : entry.to && new Date(entry.to)).filter(Boolean);
+      const until = transitions.length ? Math.min(...transitions) : null;
+      const deadline = await client.query(contentDeadlineSql, scope);
+      assert.deepEqual(deadline.rows, [{ until: until === null ? null : new Date(until) }], name);
+      const page = expectedEntries(active, selectedProducts, selectedScenarios).slice(0, limit);
+      assert.deepEqual(result.rows.map(row => [row.e === null ? null : `${row.source_id}/${row.business_entry_id}`,
+        row.until?.getTime() ?? null]), (page.length ? page : [null]).map(id => [id, until]), name);
+      if (page.length && !capacity) {
+        const last = result.rows.at(-1);
+        const tail = await client.query(sql, [...scope, last.source_id, last.business_entry_id, limit]);
+        assert.deepEqual(tail.rows, [{ ...deadline.rows[0], source_id: null, business_entry_id: null, e: null }], name);
+      }
     }
     report.cases.push({ name, inputSha256, entries: rows.length, products: selectedProducts.length,
-      scenarios: selectedScenarios.length, elapsedMs, returned: result.rowCount, status: 'PASS' });
+      scenarios: selectedScenarios.length, elapsedMs, returned: guard ? result.rowCount : result.rows.filter(row => row.e).length, status: 'PASS' });
   } catch (error) {
     report.cases.push({ name, inputSha256, status: 'FAIL', code: error.code ?? null,
       elapsedMs: start === undefined ? null : +(performance.now() - start).toFixed(1), message: error.message });
@@ -135,7 +137,17 @@ try {
     [root(`r${i}`), child(`a${i}`, `r${i}`, { scenarios: scenarios.slice(0, 50) }),
       child(`b${i}`, `r${i}`, { scenarios: scenarios.slice(50) })]).flat(), products, scenarios, { capacity: true });
 
+  const matrix = { products: products.slice(0, 8), scenarios: scenarios.slice(0, 8) };
+  await run('usage-explicit-families', Array.from({ length: 2500 }, (_, i) =>
+    [root(`r${i}`, matrix), child(`c${i}`, `r${i}`, matrix)]).flat(), matrix.products, matrix.scenarios, { capacity: true });
+
+  const both = { products: ['p0','p1'], scenarios: ['s0'] };
   const semanticCases = [
+    ['future-empty', [child('a','r',{from:'2026-10-10T00:00:00Z'})], [], []],
+    ['hidden-boundary', [root('r',{...both,to:'2026-10-10T00:00:00Z'}),child('a','r',both)], both.products, both.scenarios],
+    ['explicit-covered', [root('r',both),child('a','r',both)], both.products, both.scenarios],
+    ['explicit-gap', [root('r',both),child('a','r',{...both,products:['p0']})], both.products, both.scenarios],
+    ['ordinary-shop', [{source:'shop-source',shop:'shop-one',id:'item'}], [], []],
     ['partial-root', [root('r'), child('c', 'r', { products: ['p0'] })], ['p0', 'p1'], ['s0']],
     ['union-complete', [root('r'), child('a', 'r', { products: ['p0'] }),
       child('b', 'r', { products: ['p1'] })], ['p0', 'p1'], ['s0', 's1']],
@@ -170,7 +182,7 @@ try {
     await run(`oracle-${i}`, rows, selectedProducts, selectedScenarios);
     report.oracleCases++;
   }
-  assert.equal(report.cases.length, 114);
+  assert.equal(report.cases.length, 120);
   assert.equal(report.oracleCases, 100);
 } catch (error) {
   report.fatalError = error.message;

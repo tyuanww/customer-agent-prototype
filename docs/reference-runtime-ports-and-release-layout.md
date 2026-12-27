@@ -1,6 +1,6 @@
 # 运行环境、端口与发布目录参考
 
-这份参考把本仓目前的开发、测试和生产边界固定下来。端口数字、目录角色和服务状态是运行合同的一部分；需要改动时先更新这里，再更新对应的 systemd 或测试脚本。
+当前试点仅使用 Mac。杭州 WSL 已撤销。本页保留旧端口和发布目录合同，用于核对历史配置。下文的 WSL 命令和服务状态不适用于 Mac。
 
 ## 环境角色
 
@@ -11,15 +11,16 @@
 | WSL 测试 | 同一台 WSL 的临时服务 | 连接 Windows 客户端做验收 | 独立合成 profile、独立端口、独立 stack root |
 | GitHub Actions | 托管 runner | CI、Linux/Windows 可行性和合同检查 | 仓库合成数据与测试 fixture |
 
-同一台 Windows 主机可以同时承担生产和测试，但两个 stack 必须同时满足以下条件：不同端口、不同 stack root、不同数据库 / 对象目录、不同 systemd unit，并且测试完成后停用测试 unit。测试客户端不能指向生产端口。
+历史 WSL 生产和测试栈分别使用独立端口、根目录、数据库、对象目录和 systemd unit。测试客户端不能指向生产端口。
 
 ## 端口合同
 
-固定端口对只由 [`apps/desktop/src/shared/runtime-ports.ts`](../apps/desktop/src/shared/runtime-ports.ts) 定义。栈脚本、Desktop profile 校验和生产一致性探针都读取这一张表。
+固定端口对只由 [`packages/unified-contracts/src/runtime-ports.ts`](../packages/unified-contracts/src/runtime-ports.ts) 定义。栈脚本、API、身份服务、Desktop 和生产一致性探针共用这张表。
 
 | 端口 | 监听地址 | 所属 | 说明 |
 | --- | --- | --- | --- |
 | `3100` | `127.0.0.1` | Mac 直接 `formal-dev` API | `pnpm dev:api` 默认端口；只用于 API 配置 / 路由开发，桌面不会自动接入 |
+| `43210/43211` | `127.0.0.1` | Mac 单机业务预留 API / 身份 | [合成配置隔离规则](how-to-development-ports.md#选择模式)，尚未启用业务服务 |
 | `43100` | `127.0.0.1` | Mac 合成 API | `scripts/synthetic-stack/stack.ts` 默认 API origin；自定义 stack root 可能按 profile 偏移 |
 | `43101` | `127.0.0.1` | Mac 合成口令身份服务 | 只供同一套 Mac 合成 API 使用；自定义 stack root 可能按 profile 偏移 |
 | `43115` | `127.0.0.1` | 生产 API | 通过受控 HTTPS 隧道访问；不直接暴露到局域网 |

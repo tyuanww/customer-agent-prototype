@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { assertOffRepoIndexPath, writeIndexAtomically } from './retrieval-file.ts';
 import { DOC2QUERY_BATCH_SIZE, type Doc2QueryGenerator } from './doc2query-generate.ts';
 import { normalizeQuestions } from '../shared/doc2query.ts';
 import type { RetrievalScript } from '../shared/hybrid-retrieve.ts';
@@ -41,36 +41,6 @@ export type EnrichRetrievalIndexResult = Readonly<{
   failed: number;
   wrote: boolean;
 }>;
-
-function realpathExisting(path: string): string {
-  const missing: string[] = [];
-  let current = resolve(path);
-  while (!existsSync(current)) {
-    missing.push(basename(current));
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  const existing = existsSync(current) ? realpathSync(current) : current;
-  return missing.reverse().reduce((dir, name) => join(dir, name), existing);
-}
-
-export function assertOffRepoIndexPath(indexPath: string, repoRoot: string): string {
-  const resolvedRoot = realpathExisting(repoRoot);
-  const resolvedIndex = realpathExisting(indexPath);
-  const rel = relative(resolvedRoot, resolvedIndex);
-  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
-    throw new Error('retrieval index must stay outside the git worktree');
-  }
-  return resolvedIndex;
-}
-
-function writeAtomic(indexPath: string, body: string): void {
-  mkdirSync(dirname(indexPath), { recursive: true });
-  const tempPath = `${indexPath}.${process.pid}.tmp`;
-  writeFileSync(tempPath, body);
-  renameSync(tempPath, indexPath);
-}
 
 export function readRetrievalIndexFile(indexPath: string): RetrievalIndexDocument {
   const document = parseRetrievalIndex(readFileSync(indexPath, 'utf8'));
@@ -249,7 +219,7 @@ export function syncRetrievalIndexFromSnapshot(options: Readonly<{
       reason: aligned ? 'aligned' : 'dry-run',
     });
   }
-  writeAtomic(indexPath, body);
+  writeIndexAtomically(indexPath, body);
   return Object.freeze({
     path: indexPath,
     releaseId: options.releaseId,
@@ -304,7 +274,7 @@ export async function enrichRetrievalIndex(options: Readonly<{
     }
     if (applied.size > 0) {
       document = options.rebuild ? replaceQuestions(document, applied) : withQuestions(document, applied);
-      writeAtomic(indexPath, serializeRetrievalIndex(document));
+      writeIndexAtomically(indexPath, serializeRetrievalIndex(document));
     }
     options.onBatch?.(Math.min(offset + batch.length, targets.length), targets.length, updated);
   }

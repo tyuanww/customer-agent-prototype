@@ -15,6 +15,7 @@ import { SOP_TASK_FORMAT, SOP_TASK_STRUCTURE_SHA256 } from '@customer-agent/cont
 import { syntheticGraphMapping, syntheticTaskGraphWorkbook } from '../../../packages/content-intake/tests/support/sop-task-graph-workbook.js';
 import type { IntakePool } from '../src/content-intake/transaction.js';
 import { createIntakeSyntheticHost, type IntakeSyntheticHost, type IntakeSyntheticIdentity } from './support/intake-synthetic-host.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { graphFor, type GraphMaterial } from '../src/content-intake/sop-graph.js';
 import { SOP_UNIFIED_QUERY_CONTRACT_SET_ID, type UnifiedSopQueryRequest } from '../src/sop-unified-query-model.js';
 import { parseSopQueryPublicationFacts, parseSyntheticSopQueryFacts } from '../src/sop-unified-query-facts.js';
@@ -41,52 +42,48 @@ describe.skipIf(!enabled && !candidatesEnabled).sequential('normal 86 SOP query 
     return { connect: async () => {
       const client = await pool.connect();
       let lose: typeof arm = null;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          if (refuseNextSessionLock && sql.startsWith('SELECT intake_runtime.lock_product_session(')) {
-            refuseNextSessionLock = false;
-            throw Object.assign(new Error('SESSION_UNAVAILABLE'), { code: 'ZA003' });
+      return interceptQuery(client, async (sql, run, values) => {
+        if (refuseNextSessionLock && sql.startsWith('SELECT intake_runtime.lock_product_session(')) {
+          refuseNextSessionLock = false;
+          throw Object.assign(new Error('SESSION_UNAVAILABLE'), { code: 'ZA003' });
+        }
+        if (refreshAtSourceStamp && sql.startsWith('SELECT clock_timestamp()') && sql.endsWith(' AS at')) {
+          refreshAtSourceStamp = false;
+          const stamp = await client.query<{ at: Date | string; exact: string }>(`SELECT ${sql.includes('::text') ? 'instant::text' : 'instant'} AS at,
+            instant::text AS exact FROM (SELECT date_trunc('milliseconds',clock_timestamp()) - interval '500 microseconds' AS instant) sample`);
+          observedSourceStamp = stamp.rows[0]!.exact;
+          writeFileSync(path.join(evidenceRoot, 'source-stamp-boundary-input.json'), JSON.stringify({ exact: observedSourceStamp,
+            dateRoundTrip: new Date(observedSourceStamp).toISOString(), driverAtKind: stamp.rows[0]!.at instanceof Date ? 'date' : 'text' }));
+          const inserted = await admin.query<{ facts_version: string }>(`INSERT INTO content_intake.principal_facts
+            SELECT (jsonb_populate_record(NULL::content_intake.principal_facts, to_jsonb(f)||jsonb_build_object(
+              'facts_version',f.facts_version+1,'checked_at',$1::timestamptz))).*
+            FROM content_intake.principal_facts f JOIN content_intake.principals p
+              ON p.principal_id=f.principal_id AND p.current_facts_version=f.facts_version
+            WHERE p.principal_id='agent' RETURNING facts_version`, [observedSourceStamp]);
+          await admin.query("UPDATE content_intake.principals SET current_facts_version=$1 WHERE principal_id='agent'", [inserted.rows[0]!.facts_version]);
+          return stamp;
+        }
+        const result = await run();
+        if (corruptRead && sql.startsWith('SELECT content_intake.read_sop_unified_query_bundle')) {
+          const raw = result.rows[0]?.value;
+          if (!record(raw) || !Array.isArray(raw.graphs) || !record(raw.graphs[0])) throw new Error('Missing real PostgreSQL bundle');
+          const first = raw.graphs[0];
+          if (corruptRead === 'digest') first.graphDigest = '0'.repeat(64);
+          else {
+            const parsed = parseSopQueryBundle(raw).graphs[0]!;
+            parsed.graph.definition.nodes[0]!.body.instruction = '过敏后继续';
+            first.payload = parsed.graph; first.graphDigest = sopGraphDigest(parsed.graph);
           }
-          if (refreshAtSourceStamp && sql.startsWith('SELECT clock_timestamp()') && sql.endsWith(' AS at')) {
-            refreshAtSourceStamp = false;
-            const stamp = await target.query<{ at: Date | string; exact: string }>(`SELECT ${sql.includes('::text') ? 'instant::text' : 'instant'} AS at,
-              instant::text AS exact FROM (SELECT date_trunc('milliseconds',clock_timestamp()) - interval '500 microseconds' AS instant) sample`);
-            observedSourceStamp = stamp.rows[0]!.exact;
-            writeFileSync(path.join(evidenceRoot, 'source-stamp-boundary-input.json'), JSON.stringify({ exact: observedSourceStamp,
-              dateRoundTrip: new Date(observedSourceStamp).toISOString(), driverAtKind: stamp.rows[0]!.at instanceof Date ? 'date' : 'text' }));
-            const inserted = await admin.query<{ facts_version: string }>(`INSERT INTO content_intake.principal_facts
-              SELECT (jsonb_populate_record(NULL::content_intake.principal_facts, to_jsonb(f)||jsonb_build_object(
-                'facts_version',f.facts_version+1,'checked_at',$1::timestamptz))).*
-              FROM content_intake.principal_facts f JOIN content_intake.principals p
-                ON p.principal_id=f.principal_id AND p.current_facts_version=f.facts_version
-              WHERE p.principal_id='agent' RETURNING facts_version`, [observedSourceStamp]);
-            await admin.query("UPDATE content_intake.principals SET current_facts_version=$1 WHERE principal_id='agent'", [inserted.rows[0]!.facts_version]);
-            return stamp;
-          }
-          const result = await target.query<{ value: unknown }>(sql, values);
-          if (corruptRead && sql.startsWith('SELECT content_intake.read_sop_unified_query_bundle')) {
-            const raw = result.rows[0]?.value;
-            if (!record(raw) || !Array.isArray(raw.graphs) || !record(raw.graphs[0])) throw new Error('Missing real PostgreSQL bundle');
-            const first = raw.graphs[0];
-            if (corruptRead === 'digest') first.graphDigest = '0'.repeat(64);
-            else {
-              const parsed = parseSopQueryBundle(raw).graphs[0]!;
-              parsed.graph.definition.nodes[0]!.body.instruction = '过敏后继续';
-              first.payload = parsed.graph; first.graphDigest = sopGraphDigest(parsed.graph);
-            }
-            corruptRead = null;
-          }
-          if (arm === 'facts' && sql.startsWith('SELECT to_jsonb(content_intake.write_sop_query_facts')) lose = arm;
-          if ((arm === 'query' || arm === 'query-before') && sql.startsWith('SELECT content_intake.complete_sop_unified_query')) lose = arm;
-          if (arm === 'discovery' && sql.startsWith('SELECT w5_sop_candidates.record_discovery') && values?.[4] !== null) lose = arm;
-          if (arm === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) lose = arm;
-          if (lose === 'query-before') { arm = null; lose = null; throw new Error('SYNTHETIC_FAILURE_BEFORE_COMMIT'); }
-          if (sql === 'COMMIT' && lose && arm === lose) { arm = null; throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_COMMIT'); }
-          return result;
-        };
-        const value: unknown = Reflect.get(target, key);
-        return typeof value === 'function' ? value.bind(target) : value;
-      } });
+          corruptRead = null;
+        }
+        if (arm === 'facts' && sql.startsWith('SELECT to_jsonb(content_intake.write_sop_query_facts')) lose = arm;
+        if ((arm === 'query' || arm === 'query-before') && sql.startsWith('SELECT content_intake.complete_sop_unified_query')) lose = arm;
+        if (arm === 'discovery' && sql.startsWith('SELECT w5_sop_candidates.record_discovery') && values?.[4] !== null) lose = arm;
+        if (arm === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) lose = arm;
+        if (lose === 'query-before') { arm = null; lose = null; throw new Error('SYNTHETIC_FAILURE_BEFORE_COMMIT'); }
+        if (sql === 'COMMIT' && lose && arm === lose) { arm = null; throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_COMMIT'); }
+        return result;
+      });
     } };
   }
   const diagnostics: string[] = [];

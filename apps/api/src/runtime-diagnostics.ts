@@ -59,3 +59,11 @@ export const reportApiRuntimeDiagnostic: ApiRuntimeDiagnosticSink = (diagnostic)
     : '';
   console.error(`[api] diagnostic=${diagnostic.code}${databaseSuffix} at=${new Date().toISOString()}`);
 };
+
+export function reportDatabaseIdleClientFailure(error: unknown): void {
+  try {
+    reportApiRuntimeDiagnostic(createApiRuntimeDiagnostic('DATABASE_IDLE_CLIENT_FAILED', error));
+  } catch {
+    // Diagnostic failures must not escape the pool's error listener.
+  }
+}

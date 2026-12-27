@@ -11,21 +11,27 @@ export const SOP_QUERY_SOURCE = Object.freeze({ position: 86, id: '0086_sop_unif
 export const SOP_CONTINUATION_SOURCE = Object.freeze({ position: 87, id: '0087_sop_unified_continuation',
   file: 'packages/database/overlays/0087_sop_unified_continuation.sql', sha256: 'aa8808e02893abe258d6f8f834b792444a321938fff5c8659f873b5ab338afc8' });
 
-export const SEAT_DISPLAY_SOURCE = Object.freeze({ position: 89, id: '0089_seat_display_projection',
-  file: 'packages/database/overlays/0089_seat_display_projection.sql', sha256: '7b5ef02691545f51e8b80425e5769dda898b1cc248bf158dae50ee9397177cd4',
-  migrationSha256: '911fa2b2e393addd49d9fb6cf1b5b005194f7eee23bf4f22745554effa0edce8', predecessorSha256: 'cba49be5e1894decdb84221bda49c0c1a55656cd4ebbabc5af735d03f8293482' });
-
-export const SOP_OWNER_REVIEW_SOURCE = Object.freeze({ position: 90, id: '0090_owner_reviewed_sop_query_facts',
-  file: 'packages/database/overlays/0090_owner_reviewed_sop_query_facts.sql', sha256: 'd9efc43fe0cb015a10c24fe0843ff849b09d99ac8125882fb6043960ece235d5',
-  migrationSha256: 'b18c20f0801ebd6c6bf76eecd66077ee12cca9438dfdece785bb28ae8fdeb52a', predecessorSha256: '10d17991fc2178286418dd3c09527921b26b7eba35ba836568c69a18916ebd88' });
-
-export const SOP_ENTRY_STOP_BATCH_SOURCE = Object.freeze({ position: 91, id: '0091_sop_entry_stop_batch',
-  file: 'packages/database/overlays/0091_sop_entry_stop_batch.sql', sha256: 'b882d54bd429a7f7c168ba5d2a2842149d843561fcc8ef3e8b4d7293ab7b579d',
-  migrationSha256: '3ecb09121caed12f3b23d2ab8ee055b876638e1f4194d128296e25f250eec187', predecessorSha256: 'e8b6c94ddf3d3c917cf52933ac86b3f5ede80645bf29414930a2c2b871ff5f05' });
-
-export const PRODUCTION_ADMIN_QUERY_POLICY_SOURCE = Object.freeze({ position: 92, id: '0092_production_admin_query_policy',
-  file: 'packages/database/overlays/0092_production_admin_query_policy.sql', sha256: '6a31d294f674e7c6698a7c63b2b6649e2aa90608994275221945e89db8f2a6d5',
-  migrationSha256: '82f419cfa6f3c4ba81da44d15c7546ed7aaf030e0ba543a48d0dcdb949b80ab3', predecessorSha256: '1b44ff767a5bad3257bad99cf44a5d1c73a8ade0fe5b5a21981feed8a1203e11' });
+export const PRODUCT_OVERLAYS = Object.freeze([
+  Object.freeze({ name: 'Seat display projection', position: 89, id: '0089_seat_display_projection',
+    file: 'packages/database/overlays/0089_seat_display_projection.sql', sha256: '7b5ef02691545f51e8b80425e5769dda898b1cc248bf158dae50ee9397177cd4',
+    migrationSha256: '911fa2b2e393addd49d9fb6cf1b5b005194f7eee23bf4f22745554effa0edce8', predecessorSha256: 'cba49be5e1894decdb84221bda49c0c1a55656cd4ebbabc5af735d03f8293482' }),
+  Object.freeze({ name: 'Owner-reviewed SOP facts', position: 90, id: '0090_owner_reviewed_sop_query_facts',
+    file: 'packages/database/overlays/0090_owner_reviewed_sop_query_facts.sql', sha256: 'd9efc43fe0cb015a10c24fe0843ff849b09d99ac8125882fb6043960ece235d5',
+    migrationSha256: 'b18c20f0801ebd6c6bf76eecd66077ee12cca9438dfdece785bb28ae8fdeb52a', predecessorSha256: '10d17991fc2178286418dd3c09527921b26b7eba35ba836568c69a18916ebd88' }),
+  Object.freeze({ name: 'SOP entry stop batching', position: 91, id: '0091_sop_entry_stop_batch',
+    file: 'packages/database/overlays/0091_sop_entry_stop_batch.sql', sha256: 'b882d54bd429a7f7c168ba5d2a2842149d843561fcc8ef3e8b4d7293ab7b579d',
+    migrationSha256: '3ecb09121caed12f3b23d2ab8ee055b876638e1f4194d128296e25f250eec187', predecessorSha256: 'e8b6c94ddf3d3c917cf52933ac86b3f5ede80645bf29414930a2c2b871ff5f05' }),
+  Object.freeze({ name: 'Production admin query policy', position: 92, id: '0092_production_admin_query_policy',
+    file: 'packages/database/overlays/0092_production_admin_query_policy.sql', sha256: '6a31d294f674e7c6698a7c63b2b6649e2aa90608994275221945e89db8f2a6d5',
+    migrationSha256: '82f419cfa6f3c4ba81da44d15c7546ed7aaf030e0ba543a48d0dcdb949b80ab3', predecessorSha256: '1b44ff767a5bad3257bad99cf44a5d1c73a8ade0fe5b5a21981feed8a1203e11' }),
+  Object.freeze({ name: 'Access query plans', position: 93, id: '0093_access_query_plans',
+    file: 'packages/database/overlays/0093_access_query_plans.sql', sha256: '400421a28223e454d88724928ec3ee91439408877f77538979f8607972d94307',
+    migrationSha256: 'b4591e61337212aca1befb7c494e563ab2d658b7582220d533f807d259d1215e', predecessorSha256: 'd136d216b28cf355d5c4f5376199363645bdfe856cf30b160a5209b9a543b8df' }),
+  Object.freeze({ name: 'Access revision JSON', position: 94, id: '0094_access_revision_json',
+    file: 'packages/database/overlays/0094_access_revision_json.sql', sha256: 'f3b81fdebd5a9d4598c30c3567469fb40486b68fe96cef208ebbc7e69c5144c7',
+    migrationSha256: 'a4e2cbb779bef14aeaf15b8b46a671445e32ba79ce2615f570c3f4c0c405cb8f', predecessorSha256: 'bab428ce0dcac57970943eabb26db1f5c95f647cea4b5ee654a11a9e5b1e6284' }),
+]);
+export const PRODUCT_MIGRATION_COUNT = PRODUCT_OVERLAYS.at(-1).position;
 
 export const SOP_RESOURCE_SOURCE = Object.freeze({ position: 88, id: '0088_sop_resource_lifecycle',
   file: 'packages/database/overlays/0088_sop_resource_lifecycle.sql', sha256: '9efa55bb15efcb33214e966a9b6eeac81157523acbe47281610cd5be55027c60' });

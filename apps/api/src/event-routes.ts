@@ -6,6 +6,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import type { AuthService } from './auth-service.js';
 import { requestActor } from './access/context.js';
+import { idempotencyKey } from './request-boundary.js';
 import { sendOverloaded, sendUnauthorized, sendValidationError } from './contract-http-errors.js';
 import type {
   EventRepository,
@@ -23,11 +24,6 @@ export type EventRouteDependencies = Readonly<{
   repository: Pick<EventRepository, 'recordAdoption' | 'recordEscalation'>;
   idempotencyHmac: ApiHmacKeyRing;
 }>;
-
-function idempotencyKey(value: string | readonly string[] | undefined): string | null {
-  if (typeof value !== 'string' || value.length > 255 || value.trim().length === 0) return null;
-  return value;
-}
 
 function adoptionBody(event: AdoptionEventRequest): CanonicalJsonValue {
   return {

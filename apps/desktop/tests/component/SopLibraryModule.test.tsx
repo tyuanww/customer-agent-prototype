@@ -59,10 +59,12 @@ describe('SopLibraryModule', () => {
     expect(screen.getByTestId('sop-delete')).toBeDisabled();
     expect(screen.getByTestId('sop-custom-step')).toBeDisabled();
     await user.click(screen.getByTestId('sop-export'));
-    expect(screen.getByTestId('sop-write-status')).toHaveTextContent('请先登录后再管理 SOP。');
+    expect(screen.getByTestId('sop-export')).toBeDisabled();
+    expect(screen.getByText('请先登录后再管理 SOP。')).toBeVisible();
+    expect(screen.queryByTestId('sop-write-status')).toBeNull();
   });
 
-  it('updates and deletes the selected live SOP node', async () => {
+  it('updates the selected live SOP node without enabling deletion', async () => {
     const sopPatch = vi.fn(async () => ({
       nodeId: 'n2',
       parentNodeId: 'n1',
@@ -277,6 +279,10 @@ describe('SopLibraryModule', () => {
     };
     render(<SopLibraryModule sop={{ state: 'open', nodes: [] }} />);
     expect(screen.getByTestId('sop-library-empty')).toHaveTextContent('还没有 SOP 步骤。');
+    expect(screen.getByText('还没有 SOP 步骤。上传 CSV 后会出现在这里。')).toBeVisible();
+    expect(screen.queryByTestId('sop-write-status')).toBeNull();
+    expect(screen.getByTestId('sop-export')).toBeDisabled();
+    expect(screen.getByTestId('sop-upload')).toBeEnabled();
     expect(screen.getByTestId('sop-library-empty')).not.toHaveTextContent('未接入');
   });
 });

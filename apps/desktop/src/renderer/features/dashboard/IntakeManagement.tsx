@@ -249,8 +249,11 @@ function currentStep(view: IntakeManagementView, dirtyIds: Set<string>): { title
   return { title: '完成质量检查', target: 'quality' };
 }
 type CandidateFilter = 'open' | 'published' | 'all';
+function canReviewState(state: string) {
+  return state === 'awaiting-evidence' || state === 'ready';
+}
 function isOpenCandidate(state: string) {
-  return state === 'awaiting-evidence' || state === 'ready' || state === 'publishing';
+  return canReviewState(state) || state === 'publishing';
 }
 function candidateVisible(state: string, filter: CandidateFilter, selected: boolean) {
   if (selected) return true;
@@ -259,9 +262,9 @@ function candidateVisible(state: string, filter: CandidateFilter, selected: bool
   return isOpenCandidate(state);
 }
 function listNext(candidate: components['schemas']['IntakeCandidate']) {
-  if (candidate.state === 'publishing') return states.publishing;
+  if (candidate.state === 'publishing') return '等待发布结果';
   if (candidate.publicationPolicy === 'approval-v1' && isOpenCandidate(candidate.state)) return '上传修订版或重新导入';
-  if (!isOpenCandidate(candidate.state)) return states[candidate.state] ?? candidate.state;
+  if (!isOpenCandidate(candidate.state)) return '—';
   if (!candidate.sourceEvidenceVersion) return '核对材料';
   if (candidate.state === 'ready') return '确认发布';
   return '质量检查';
@@ -277,11 +280,45 @@ function resourceForReply(reply: IntakeManagementReply): AsyncResource<IntakeMan
 }
 /** The host keeps this instance across both destinations. A second overview
  * reader would duplicate access invalidation and lose the in-progress forms. */
-export function IntakeManagement({ active = true, presentation = 'review', onOpenReview, readProjectionFirst = false }: {
+export function IntakeManagement(props: ManagementProps) {
+  const [mount, setMount] = useState<ManagementMount>({
+    revision: 0, generation: { current: 0 }, projection: { current: null },
+  });
+  const latest = useRef(mount);
+  useEffect(() => {
+    const api = window.dashboardIntake;
+    if (!api) return undefined;
+    return api.onInvalidated(() => {
+      const previous = latest.current;
+      previous.generation.current += 1;
+      const next: ManagementMount = {
+        revision: previous.revision + 1,
+        generation: { current: 0 },
+        projection: { current: Promise.resolve().then(() => api.current()).catch(() => ({
+          ok: false, code: 'UNAVAILABLE', message: '管理服务不可用，请刷新。', view: null,
+        })) },
+      };
+      latest.current = next;
+      setMount(next);
+    });
+  }, []);
+  return <IntakeManagementPanel key={mount.revision} mount={mount} {...props} />;
+}
+
+type ManagementProps = {
   active?: boolean;
   presentation?: 'overview' | 'review';
   onOpenReview?: () => void;
-  readProjectionFirst?: boolean;
+};
+
+type ManagementMount = {
+  revision: number;
+  generation: { current: number };
+  projection: { current: Promise<IntakeManagementReply> | null };
+};
+
+function IntakeManagementPanel({ active = true, presentation = 'review', onOpenReview, mount }: ManagementProps & {
+  mount: ManagementMount;
 }) {
   const sectionId = useId();
   const [detailOpen, setDetailOpen] = useState(true);
@@ -312,10 +349,11 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
   const [error, setError] = useState('');
   const [stopping, setStopping] = useState(false);
   const [rereading, setRereading] = useState(false);
-  const generation = useRef(0), pending = useRef<number | null>(null);
+  const generation = mount.generation;
+  const pending = useRef<number | null>(null);
   const stopPending = useRef(false);
   const batchList = useRef<'initial' | 'loaded' | 'retry-first-page'>('initial');
-  const readProjection = useRef(readProjectionFirst);
+  const initialProjection = mount.projection;
   const readTicket = useRef(0);
   const held = useRef<AsyncResource<IntakeManagementView>>(window.dashboardIntake
     ? { status: 'idle' }
@@ -335,10 +373,13 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
     const api = window.dashboardIntake;
     if (!api) return finish({ status: 'error', message: WORKBENCH_EMPTY.intakeUnmounted });
     try {
-      const projectionOnly = readProjection.current || batchList.current === 'loaded';
-      const reply = projectionOnly ? await api.current() : await api.command({ action: 'list', next: false });
+      await Promise.resolve();
       if (generation.current !== gen) return stale();
-      readProjection.current = false;
+      const reply = await (initialProjection.current ?? (batchList.current === 'loaded'
+        ? api.current()
+        : api.command({ action: 'list', next: false })));
+      if (generation.current !== gen) return stale();
+      initialProjection.current = null;
       if (reply.ok || reply.code === 'UNAUTHORIZED') batchList.current = 'loaded';
       else if (reply.view?.batchListFailure?.retryFirstBatchPage) batchList.current = 'retry-first-page';
       setError(!reply.ok && reply.view ? reply.message : '');
@@ -476,26 +517,8 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
     };
     void read(); const timer = window.setInterval(() => void read(), 250);
     return () => { active = false; window.clearInterval(timer); };
-  }, [uploadPolling]);
-  useEffect(() => {
-    const api = window.dashboardIntake;
-    if (!api) return undefined;
-    const off = api.onInvalidated(() => {
-      const gen = ++generation.current; setDirtyIds(new Set());
-      commitRef.current({ status: 'loading' });
-      setError(''); setRereading(false);
-      void api.current().then(reply => {
-        if (generation.current !== gen) return;
-        if (!reply.ok && reply.view?.batchListFailure?.retryFirstBatchPage) batchList.current = 'retry-first-page';
-        setError(!reply.ok && reply.view ? reply.message : '');
-        commitRef.current(resourceForReply(reply));
-      }).catch(() => {
-        if (generation.current === gen) commitRef.current({ status: 'error', message: '管理服务不可用，请刷新。' });
-      });
-    });
-    const invalidate = () => { generation.current++; };
-    return () => { invalidate(); pending.current = null; off(); };
-  }, []);
+  }, [generation, uploadPolling]);
+  useEffect(() => () => { generation.current += 1; pending.current = null; }, [generation]);
   const uploadPhase = upload?.phase;
   const hasSelected = !!view?.selected;
   useEffect(() => {
@@ -540,7 +563,7 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
   const batchListLoading = !hasLoadedBatches && !failureMessage && checkingStatus;
   const refreshAccess = () => {
     if (batchList.current === 'loaded') batchList.current = 'initial';
-    readProjection.current = false;
+    initialProjection.current = null;
     reread();
   };
   const refreshAccessDisabled = checkingStatus || !!upload?.busy || dirty || !!view?.hasDraft || reviewRecoveryPending;
@@ -555,7 +578,7 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
   const uploadAccessId = `${sectionId}-upload-access`;
   const batchColumns: TableColumnsType<CandidateRow> = [
     { title: '资料批次', key: 'batch', render: (_value, row) => <div className="intake-batch-label">
-      <span title={row.candidate.key.candidateId}>{candidateCategory(row.scopeLabel)} / {shortBatchId(row.candidate.key.candidateId)}</span>
+      <span title={row.candidate.key.candidateId}>{shortBatchId(row.candidate.key.candidateId)}</span>
       <small>修订 {row.candidate.key.version}</small>
     </div> },
     { title: '分类', key: 'category', render: (_value, row) => candidateCategory(row.scopeLabel) },
@@ -575,7 +598,7 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
   const candidateColumns: TableColumnsType<CandidateRow> = [...batchColumns,
     { title: '操作', key: 'action', render: (_value, row) => {
       const current = sameCandidate(row.candidate, view?.selected ?? null);
-      const label = current ? '继续查看' : isOpenCandidate(row.candidate.state) ? '审核' : '查看';
+      const label = current ? '继续查看' : canReviewState(row.candidate.state) ? '审核' : '查看';
       const rollbackTarget = view?.rollback.available && row.candidate.state === 'published'
         ? row.candidate.publishedReleaseId : null;
       return <div>
@@ -606,18 +629,21 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
             <ActionButton disabled={refreshAccessDisabled} onClick={refreshAccess}>刷新资料权限</ActionButton></>)}
     </section>}
     <div hidden={presentation !== 'review'}>
-    <h1>资料审核</h1>
-    {view && <p className="intake-operator">{view.displayName}</p>}
+    <h1 className="desk-sr">资料审核</h1>
+    {view && (!view.signedIn || !upload) && <small>{view.displayName}</small>}
     {!view && !failureMessage && <WorkbenchLoading label="读取资料权限" />}
     {presentation === 'review' && failure}
     {view && !view.signedIn && showAccessStatus && <p>请先在查询窗口登录。</p>}
     {view?.signedIn && upload && <section aria-label="资料上传">
       {!accessKnown && showAccessStatus && <p>刷新资料权限后可查看当前可用操作。</p>}
-      <div className="intake-toolbar">
-        <ActionButton type={upload.authorized && !inDetail ? 'primary' : 'default'} disabled={!canOpenUpload}
-          aria-expanded={showUpload} aria-controls={`${sectionId}-upload`} aria-describedby={explainUploadAccess ? uploadAccessId : undefined}
-          onClick={() => setUploadOpen(!showUpload)}>{showUpload ? '收起上传区' : canOpenUpload && !upload.authorized ? '查看上传进度' : '上传资料'}</ActionButton>
-        {needsAccessRefresh && !(failureMessage && retryList) && <ActionButton disabled={refreshAccessDisabled} onClick={refreshAccess}>刷新资料权限</ActionButton>}
+      <div className="intake-candidate-head">
+        <small>{view.displayName}</small>
+        <div className="intake-toolbar">
+          <ActionButton type={upload.authorized && !inDetail ? 'primary' : 'default'} disabled={!canOpenUpload}
+            aria-expanded={showUpload} aria-controls={`${sectionId}-upload`} aria-describedby={explainUploadAccess ? uploadAccessId : undefined}
+            onClick={() => setUploadOpen(!showUpload)}>{showUpload ? '收起上传区' : canOpenUpload && !upload.authorized ? '查看上传进度' : '上传资料'}</ActionButton>
+          {needsAccessRefresh && !(failureMessage && retryList) && <ActionButton disabled={refreshAccessDisabled} onClick={refreshAccess}>刷新资料权限</ActionButton>}
+        </div>
       </div>
       {explainUploadAccess && <p id={uploadAccessId}>上传资料需要可维护的来源。没有权限，请找人开通。</p>}
       <div id={`${sectionId}-upload`} hidden={!showUpload}>
@@ -643,7 +669,7 @@ export function IntakeManagement({ active = true, presentation = 'review', onOpe
           <h2>资料批次</h2>
           <div className="intake-toolbar">
             <ActionButton disabled={disabled || dirty || view.hasDraft || uploadDraft} onClick={() => void apply({ action: 'list', next: false })}>刷新批次</ActionButton>
-            <ActionButton disabled={disabled || dirty || view.hasDraft || uploadDraft || !view?.moreCandidates} onClick={() => void apply({ action: 'list', next: true })}>下一页批次</ActionButton>
+            {view.moreCandidates && <ActionButton disabled={disabled || dirty || view.hasDraft || uploadDraft} onClick={() => void apply({ action: 'list', next: true })}>下一页批次</ActionButton>}
             {view.selected && <ActionButton onClick={() => setDetailOpen(true)}>继续当前审核</ActionButton>}
             <Segmented
               aria-label="批次筛选"

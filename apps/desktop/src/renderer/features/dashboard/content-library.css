@@ -1,5 +1,12 @@
-.content-library-status { color: var(--wb-text-2); font-size: var(--wb-text-meta); }
-.content-library-status { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 16px; margin-top: 16px; }
+.content-library-status {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 16px;
+  color: var(--wb-text-2);
+  font-size: var(--wb-text-meta);
+}
 .content-filter-group { margin-bottom: 24px; }
 .content-filter-group h3 { font-size: var(--wb-text-body); }
 .content-filter-group .cond-value { margin-left: 12px; color: var(--wb-text-2); font-weight: 400; }

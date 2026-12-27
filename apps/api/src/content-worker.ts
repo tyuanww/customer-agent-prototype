@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { Pool, type PoolClient, type QueryResultRow } from 'pg';
 import type { ContentObjectStore } from './content-object-store.js';
+import { workerTarget } from './content-worker-readiness.js';
 import {
   parkedRowPayload,
   parseImportFile,
@@ -8,8 +9,11 @@ import {
   selectionManifestHash,
 } from './content-normalize.js';
 import type { ApiDatabaseBootstrapConfig } from './runtime-config.js';
+import { apiPoolOptions } from './database-pool.js';
+import { reportDatabaseIdleClientFailure } from './runtime-diagnostics.js';
 
 export type ContentWorker = Readonly<{
+  checkAccess: () => Promise<void>;
   runOnce: () => Promise<'idle' | 'parked' | 'finished' | 'failed'>;
   close: () => Promise<void>;
 }>;
@@ -17,6 +21,7 @@ export type ContentWorker = Readonly<{
 export type ContentWorkerOptions = Readonly<{
   intentTaxonomyVersion: string;
   intentId: string;
+  stackTarget?: string;
   leaseOwner?: string;
   leaseSeconds?: number;
   reviewCommitment?: Readonly<{
@@ -98,15 +103,15 @@ export function createContentWorker(
   options: ContentWorkerOptions,
 ): ContentWorker {
   const pool = new Pool({
-    connectionString: config.connectionString,
-    max: config.poolMax,
-    connectionTimeoutMillis: config.connectionTimeoutMs,
+    ...apiPoolOptions(config),
     statement_timeout: 8_000,
     query_timeout: 10_000,
     idle_in_transaction_session_timeout: 10_000,
     application_name: 'cs-ai-content-worker',
     maxLifetimeSeconds: 300,
   });
+  // Idle disconnects arrive outside runOnce and checkAccess, after pg has evicted the client.
+  pool.on('error', reportDatabaseIdleClientFailure);
   const leaseOwner = options.leaseOwner ?? `worker_${randomBytes(8).toString('hex')}`;
   const leaseSeconds = options.leaseSeconds ?? 60;
   let closed = false;
@@ -124,6 +129,9 @@ export function createContentWorker(
         WHERE login.rolname=current_user AND capability.rolname='app_backend_worker'`);
       if (admission.rows[0]?.allowed !== true) throw new Error('WORKER_ROLE_INVALID');
       await client.query('SET LOCAL ROLE app_backend_worker');
+      if (options.stackTarget !== undefined && await workerTarget(client) !== options.stackTarget) {
+        throw new Error('WORKER_TARGET_MISMATCH');
+      }
       const result = await work(client);
       await client.query('COMMIT');
       return result;
@@ -149,6 +157,7 @@ export function createContentWorker(
   }
 
   return Object.freeze({
+    checkAccess: () => withRole(() => Promise.resolve()),
     async runOnce() {
       if (closed) return 'idle';
       const claimed = await withRole(async (client) => {
@@ -157,7 +166,7 @@ export function createContentWorker(
           [leaseOwner, leaseSeconds],
         );
         return rows.rows[0];
-      }).catch(() => undefined);
+      });
       if (!claimed) return 'idle';
       const payload = claimed.job_payload ?? {};
       const batchId = payloadText(payload, 'import_batch_id');

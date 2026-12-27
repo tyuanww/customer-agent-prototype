@@ -2,10 +2,25 @@ import { describe, expect, it } from 'vitest';
 import {
   HTTP_JSON_BODY_MAX_BYTES,
   REDACTION_POLICY_VERSION,
+  contentIdempotencyKey,
+  idempotencyKey,
   redactQueryText,
   unicodeCodePointLength,
   validateSearchTextBoundary,
 } from '../src/request-boundary.js';
+
+describe('idempotency headers', () => {
+  it('preserves event keys and rejects padded content keys', () => {
+    expect(idempotencyKey(' key ')).toBe(' key ');
+    expect(contentIdempotencyKey(' key ')).toBeNull();
+    for (const parse of [idempotencyKey, contentIdempotencyKey]) {
+      expect(parse('k'.repeat(255))).toBe('k'.repeat(255));
+      for (const value of [undefined, ['k'], ' ', '', 'k'.repeat(256)]) {
+        expect(parse(value)).toBeNull();
+      }
+    }
+  });
+});
 
 describe('DEV-M1 request and redaction boundary', () => {
   it('counts Unicode code points instead of UTF-16 code units at 499/500/501', () => {

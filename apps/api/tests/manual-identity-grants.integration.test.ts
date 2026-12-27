@@ -233,7 +233,9 @@ describe.skipIf(!enabled)('manual identity grant lifecycle on PostgreSQL 15', ()
       [rosterPrincipalId(openId)])).rows[0]?.count).toBe(0);
   });
 
-  it('enforces the master account through database configuration and renews 24h facts on login', async () => {
+  it.each([ADMIN_BINDING, 'ou_LocalMaster01'])('renews master facts only by password for %s', async binding => {
+    await client.query('UPDATE backend_identity.subject_bindings SET binding_id=$1 WHERE binding_id=$2',
+      [binding, ADMIN_BINDING]);
     const configured = await client.query<{ status: string }>(
       "SELECT backend_identity.configure_production_admin_post($1,'dept-admin','root-test') AS status",
       [ADMIN_PRINCIPAL],
@@ -291,7 +293,7 @@ describe.skipIf(!enabled)('manual identity grant lifecycle on PostgreSQL 15', ()
     const directory = mkdtempSync(path.join(os.tmpdir(), 'manual-identity-'));
     const accountsFile = path.join(directory, 'password-accounts.json');
     writeFileSync(accountsFile, `${JSON.stringify([
-      buildAccount(ADMIN_LOGIN, ADMIN_BINDING, ADMIN_PASSWORD),
+      buildAccount(ADMIN_LOGIN, binding, ADMIN_PASSWORD),
     ])}\n`, { mode: 0o600 });
     const port = await freePort();
     const passwordServer = createPasswordIdentityServer({
@@ -309,6 +311,7 @@ describe.skipIf(!enabled)('manual identity grant lifecycle on PostgreSQL 15', ()
       `http://127.0.0.1:${String(port)}`,
       'http://127.0.0.1:43100/v1/auth/callback',
     );
+    const projections: { bindingId: string; status: string | undefined }[] = [];
     const auth = await createProductAuthService(
       { connectionString: connection(authLogin), poolMax: 2, connectionTimeoutMs: 2_000, readinessTimeoutMs: 3_000 },
       provider,
@@ -319,7 +322,7 @@ describe.skipIf(!enabled)('manual identity grant lifecycle on PostgreSQL 15', ()
           'SELECT content_intake.project_seat_login($1) AS status',
           [bindingId],
         );
-        expect(projected.rows[0]?.status).toBe('projected');
+        projections.push({ bindingId, status: projected.rows[0]?.status });
       },
     );
     try {
@@ -335,6 +338,7 @@ describe.skipIf(!enabled)('manual identity grant lifecycle on PostgreSQL 15', ()
       expect(password.status).toBe(200);
       const code = (await password.json() as { code: string }).code;
       await auth.callback(state!, code);
+      expect(projections).toEqual([{ bindingId: binding, status: 'projected' }]);
       const session = await auth.exchange(login.login_id, VERIFIER);
       expect(session).not.toBeNull();
       expect((await auth.authenticate({ authorization: `Bearer ${session!.access_token}` }))?.role).toBe('owner');
@@ -392,7 +396,7 @@ describe.skipIf(!enabled)('manual identity grant lifecycle on PostgreSQL 15', ()
         items: [{ kind: 'delegation', action: 'query', recipientPrincipalId: 'principal-seed-issuer' }],
       });
 
-      await client.query('UPDATE backend_identity.subject_bindings SET enabled=false WHERE binding_id=$1', [ADMIN_BINDING]);
+      await client.query('UPDATE backend_identity.subject_bindings SET enabled=false WHERE binding_id=$1', [binding]);
       expect((await auth.authenticate({ authorization: `Bearer ${session!.access_token}` }))).toBeNull();
       const refused = await fetch(`http://127.0.0.1:${String(port)}/password`, {
         method: 'POST',

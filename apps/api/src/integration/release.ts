@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { QueryResultRow } from 'pg';
+import type { Pool, QueryResultRow } from 'pg';
 import { parseSopReleaseProjection, type SopReleaseProjection } from '@customer-agent/content-intake';
 import type { components } from '@customer-agent/contracts';
 import {
@@ -80,18 +80,19 @@ function stringArray(value: unknown): string[] {
   return [...value] as string[];
 }
 
+const RISK_CATEGORIES = new Set<CandidateMetadata['risk_categories'][number]>([
+  'refund_compensation',
+  'price_discount',
+  'campaign_rules',
+  'efficacy_safety_claim',
+  'account_privacy',
+  'complaint_escalation',
+  'legal_commitment',
+]);
+
 function riskCategories(value: unknown): CandidateMetadata['risk_categories'] {
   const items = stringArray(value);
-  const allowed = new Set<CandidateMetadata['risk_categories'][number]>([
-    'refund_compensation',
-    'price_discount',
-    'campaign_rules',
-    'efficacy_safety_claim',
-    'account_privacy',
-    'complaint_escalation',
-    'legal_commitment',
-  ]);
-  if (items.some((item) => !allowed.has(item as CandidateMetadata['risk_categories'][number]))) {
+  if (items.some((item) => !RISK_CATEGORIES.has(item as CandidateMetadata['risk_categories'][number]))) {
     throw new Error('RELEASE_ITEM_INVALID');
   }
   return items as CandidateMetadata['risk_categories'];
@@ -105,46 +106,38 @@ function placeholderKeys(value: unknown): CandidateMetadata['placeholder_keys'] 
   return items as CandidateMetadata['placeholder_keys'];
 }
 
+function activeQuestion(item: unknown): string | null {
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
+  const row = item as Record<string, unknown>;
+  if (row.active === false) return null;
+  const text = row.question_text ?? row.questionText ?? row.text;
+  return typeof text === 'string' && text.length > 0 ? text : null;
+}
+
 function questionTexts(value: unknown): string[] {
   const parsed = typeof value === 'string' ? JSON.parse(value) as unknown : value;
   if (!Array.isArray(parsed)) throw new Error('RELEASE_ITEM_INVALID');
-  const texts: string[] = [];
+  const texts = new Set<string>();
   for (const item of parsed) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
-    const row = item as Record<string, unknown>;
-    if (row.active === false) continue;
-    const text = row.question_text ?? row.questionText ?? row.text;
-    if (typeof text === 'string' && text.length > 0) texts.push(text);
+    const text = activeQuestion(item);
+    if (text !== null) texts.add(text);
   }
-  return [...new Set(texts)];
+  return [...texts];
 }
 
 function sourceScope(
   row: Pick<ReleaseItemRow, 'tenant_id' | 'app_id' | 'brand_id' | 'shop_id' | 'domain' | 'source_id'>,
 ): ArcSourceScope {
   const scope: ArcSourceScope = {
-    kind: 'source',
-    tenantId: row.tenant_id as never,
-    appId: row.app_id as never,
-    brandId: row.brand_id as never,
-    shopId: (row.shop_id ?? GLOBAL_SHOP_ID) as never,
+    appId: row.app_id as ArcSourceScope['appId'],
+    brandId: row.brand_id as ArcSourceScope['brandId'],
     domain: arcDomain(row.domain),
-    sourceId: row.source_id as never,
+    kind: 'source',
+    shopId: (row.shop_id ?? GLOBAL_SHOP_ID) as ArcSourceScope['shopId'],
+    sourceId: row.source_id as ArcSourceScope['sourceId'],
+    tenantId: row.tenant_id as ArcSourceScope['tenantId'],
   };
   return Object.freeze(scope);
-}
-
-function canonical(value: unknown): string {
-  const normalize = (input: unknown): unknown => {
-    if (Array.isArray(input)) return input.map(normalize);
-    if (input !== null && typeof input === 'object') {
-      return Object.fromEntries(Object.entries(input as Record<string, unknown>)
-        .sort(([left], [right]) => compareText(left, right))
-        .map(([key, item]) => [key, normalize(item)]));
-    }
-    return input;
-  };
-  return JSON.stringify(normalize(value));
 }
 
 function buildLoadedRelease(
@@ -159,13 +152,11 @@ function buildLoadedRelease(
   const candidates = new Map<string, CandidateMetadata>();
   const items: ContentIndexItem[] = [];
   const sourceScopes = new Map<string, Scope>();
-  const seen = new Set<string>();
   for (const row of rows) {
     const indexedId = `${row.source_id}:${row.script_id}`;
-    if (seen.has(indexedId)) throw new Error('RELEASE_ITEM_DUPLICATE');
-    seen.add(indexedId);
-    const scope = sourceScope(row);
-    sourceScopes.set(canonical(scope), scope);
+    if (candidates.has(indexedId)) throw new Error('RELEASE_ITEM_DUPLICATE');
+    const scope = sourceScopes.get(row.source_id) ?? sourceScope(row);
+    sourceScopes.set(row.source_id, scope);
     const effectiveFrom = iso(row.effective_from);
     const effectiveTo = row.effective_to === null ? null : iso(row.effective_to);
     const platforms = stringArray(row.platform_scope).filter(
@@ -223,13 +214,10 @@ function buildLoadedRelease(
       indexId: `content:${release.release_id}`,
       indexVersion: 1,
       itemCount: items.length,
-      indexHash: createHash('sha256').update(canonical(items.map((item) => ({
-        scriptId: item.scriptId,
-        scriptVersion: item.scriptVersion,
-        contentHash: item.contentHash,
-        body: item.body,
-        scope: item.scope,
-      })))).digest('hex'),
+      // Both the projected keys and sourceScope keys follow the original canonical JSON order.
+      indexHash: createHash('sha256').update(JSON.stringify(items.map(
+        ({ body, contentHash, scope, scriptId, scriptVersion }) => ({ body, contentHash, scope, scriptId, scriptVersion }),
+      ))).digest('hex'),
     });
   const sop = sopProjection === null
     ? Object.freeze({
@@ -345,19 +333,22 @@ export function createPostgresQueryReleaseLoader(pool: IntegrationPool): QueryRe
 }
 
 export function createPostgresCurrentReleaseIdentityReader(
-  pool: IntegrationPool,
+  pool: Pick<Pool, 'connect'>,
 ): CurrentReleaseIdentityReader {
   return async () => {
     const client = await pool.connect();
     let failed = false;
     try {
-      const result = await client.query<{ release_id: string }>(`
-        SELECT current_release.current_release_id AS release_id
-        FROM public.content_current current_release
-        JOIN public.v_release_source_gate gate
-          ON gate.release_id=current_release.current_release_id
-        WHERE current_release.id=1 AND gate.source_gate_ready
-      `);
+      const result = await client.query<{ release_id: string }>({
+        name: 'int_api_current_release_v1',
+        text: `
+          SELECT current_release.current_release_id AS release_id
+          FROM public.content_current current_release
+          JOIN public.v_release_source_gate gate
+            ON gate.release_id=current_release.current_release_id
+          WHERE current_release.id=1 AND gate.source_gate_ready
+        `,
+      });
       return result.rows[0]?.release_id ?? null;
     } catch (error) {
       failed = true;

@@ -1,5 +1,5 @@
 /**
- * Retrieval algorithms with serializable inputs and outputs.
+ * Retrieval algorithms with serializable indexes and ranking results.
  * Tokenization, field weights, RRF k, score floors, and document fields are
  * injected by the caller. This module does not read the environment and does
  * not know about a product, a UI, or a store.
@@ -11,6 +11,7 @@ export {
 } from './tokenize.js';
 export {
   buildBm25Index,
+  prepareBm25,
   rankBm25,
   type Bm25DocumentInput,
   type Bm25FieldInput,
@@ -21,6 +22,7 @@ export {
   type FieldWeight,
   type IndexedDocument,
   type IndexedField,
+  type PreparedBm25,
   type RankedHit,
   type TermCount,
 } from './bm25.js';

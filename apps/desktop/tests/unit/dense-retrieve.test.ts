@@ -15,7 +15,7 @@ import { rankScripts, type RetrievalScript } from '../../src/shared/hybrid-retri
 import { analyzeQuery } from '../../src/shared/query-analyze';
 import { parseEmbedVectors } from '../../src/main/minimax-embed';
 import { embedRetrievalIndex } from '../../src/main/retrieval-embeddings-store';
-import { assertOffRepoIndexPath } from '../../src/main/retrieval-index-store';
+import { assertOffRepoIndexPath } from '../../src/main/retrieval-file';
 import { createRetrievalPipeline } from '../../src/main/retrieval-pipeline';
 
 const ship: RetrievalScript = {

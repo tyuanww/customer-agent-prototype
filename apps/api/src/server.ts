@@ -5,7 +5,8 @@ import { createWorkforceIdentityProvider } from './workforce-identity-provider.j
 import { createSyntheticIdentityProvider } from './synthetic-identity-provider.js';
 import { createContentObjectStore } from './content-object-store.js';
 import { createIntakePurposePool } from './content-intake/runtime-pool.js';
-import { createApiRuntimeDiagnostic, reportApiRuntimeDiagnostic } from './runtime-diagnostics.js';
+import { apiPoolOptions, isStackDatabaseSocket, type StackDatabaseGeneration } from './database-pool.js';
+import { createApiRuntimeDiagnostic, reportApiRuntimeDiagnostic, reportDatabaseIdleClientFailure } from './runtime-diagnostics.js';
 import { createContentImportService } from './content-import-service.js';
 import { createContentReviewService } from './content-review-service.js';
 import { createContentReleaseServiceForPool } from './content-release-service.js';
@@ -18,6 +19,7 @@ import type { FastifyInstance } from 'fastify';
 import { createApiApp } from './app.js';
 import { reviewLoginPort, startReviewLoginServer } from './review-login-server.js';
 import {
+  ApiConfigError,
   parseApiPrivateBootstrapConfig,
   parseApiRuntimeConfig,
   type ApiDatabaseBootstrapConfig,
@@ -46,16 +48,13 @@ import {
 import { inspectCurrentIntakeRelease } from './integration/intake-readiness.js';
 import { FaqAiStartupError, verifyManagedFaqAi, type VerifiedFaqAi } from './content-intake/faq-ai/startup.js';
 
-function intakeRoutes(bootstrap: ApiPrivateBootstrapConfig) {
+function intakeRoutes(bootstrap: ApiPrivateBootstrapConfig, generation?: StackDatabaseGeneration) {
   const { query } = bootstrap;
   const intake = query.intake;
   if (intake === undefined) return undefined;
   if (bootstrap.objectStoreDir === undefined) throw new Error('Intake object store is incomplete');
-  const report = (error: unknown): void => {
-    try { reportApiRuntimeDiagnostic(createApiRuntimeDiagnostic('DATABASE_IDLE_CLIENT_FAILED', error)); } catch { /* observational */ }
-  };
   const pool = (database: ApiDatabaseBootstrapConfig, purpose: 'business' | 'usage' | 'worker') => createIntakePurposePool(
-    { connectionString: database.connectionString, max: database.poolMax, connectionTimeoutMillis: database.connectionTimeoutMs }, purpose, report,
+    apiPoolOptions(database, generation), purpose, reportDatabaseIdleClientFailure,
   );
   return {
     business: pool(intake.business, 'business'),
@@ -87,13 +86,24 @@ type PolicyAdminRepositoryFactory = (
 export type StartApiOptions = Readonly<{
   environment?: ApiRuntimeEnvironment;
 }>;
+type ApiProcessOptions = StartApiOptions & Readonly<{ databaseGeneration?: StackDatabaseGeneration }>;
 
 export async function startApi(
   options: StartApiOptions = {},
 ): Promise<StartedApi> {
+  return startApiProcess({ environment: options.environment ?? process.env });
+}
+
+/** The Mac stack CLI is the sole caller; this entry is private to the package. */
+export function startStackApi(databaseGeneration: StackDatabaseGeneration): Promise<StartedApi> {
+  return startApiProcess({ databaseGeneration });
+}
+
+async function startApiProcess(options: ApiProcessOptions): Promise<StartedApi> {
   const environment = Object.freeze({ ...(options.environment ?? process.env) });
+  const { databaseGeneration } = options;
   return startApiWithFactory(
-    { environment },
+    { ...options, environment },
     async (config, repository, policyAdminRepository, bootstrap) => {
       let auth: Awaited<ReturnType<typeof createProductAuthService>> | undefined;
       let intake: ReturnType<typeof intakeRoutes> | undefined;
@@ -108,7 +118,7 @@ export async function startApi(
           }
           const callback = `http://${config.host}:${config.port}/v1/auth/callback`;
           const identity = bootstrap.productIdentity;
-          intake = intakeRoutes(bootstrap);
+          intake = intakeRoutes(bootstrap, databaseGeneration);
           if (bootstrap.faqAi !== undefined) {
             if (intake === undefined) throw new FaqAiStartupError('FAQ_AI_PURPOSE_UNAVAILABLE');
             faqAi = await verifyManagedFaqAi(bootstrap.faqAi, intake);
@@ -152,6 +162,7 @@ export async function startApi(
                 if (status !== 'projected') console.info(`[api] seat projection ${status}`);
               } finally { client.release(); }
             },
+            databaseGeneration,
           );
         }
         const contentImport = bootstrap.objectStoreDir === undefined ? undefined : {
@@ -163,7 +174,7 @@ export async function startApi(
           ),
         };
         const contentReview = bootstrap.contentReview === undefined ? undefined : {
-          service: createContentReviewService(bootstrap.contentReview.database),
+          service: createContentReviewService(bootstrap.contentReview.database, databaseGeneration),
         };
         const adminPool = sharedPolicyAdminPool(policyAdminRepository);
         const contentRelease = adminPool === undefined ? undefined : {
@@ -268,16 +279,26 @@ export async function startApi(
 // Internal test seam. It is deliberately absent from the package entrypoint so
 // product callers cannot replace the route owner or bypass createApiApp.
 export async function startApiWithFactory(
-  options: StartApiOptions,
+  options: ApiProcessOptions,
   buildApp: ApiAppFactory,
-  buildRepository: ServiceRepositoryFactory = createServiceRepository,
-  buildPolicyAdminRepository: PolicyAdminRepositoryFactory = createPolicyAdminRepository,
+  buildRepository: ServiceRepositoryFactory = (database) => createServiceRepository(database, undefined, options.databaseGeneration),
+  buildPolicyAdminRepository: PolicyAdminRepositoryFactory = (database) => createPolicyAdminRepository(database, undefined, options.databaseGeneration),
 ): Promise<StartedApi> {
   // Configuration is resolved before constructing Fastify so rejected profiles
   // cannot register routes, bind a socket, or start background work.
   const environment = options.environment ?? process.env;
   const config = parseApiRuntimeConfig(environment);
   const bootstrap = parseApiPrivateBootstrapConfig(environment);
+  if (options.databaseGeneration !== undefined) {
+    if (environment.CUSTOMER_AGENT_REVIEW_LOGIN_PORT !== undefined) {
+      throw new ApiConfigError([{ field: 'CUSTOMER_AGENT_REVIEW_LOGIN_PORT', reason: 'invalid' }]);
+    }
+    if (!(config.profile === 'formal-dev' || config.profile === 'test') || config.sessionMode !== 'product'
+      || config.authMode !== 'mock' || bootstrap.productIdentity?.kind !== 'synthetic'
+      || !isStackDatabaseSocket(bootstrap.runtimeDatabase, options.databaseGeneration)) {
+      throw new ApiConfigError([{ field: 'stack_database_target', reason: 'invalid' }]);
+    }
+  }
   let repository: ServiceRepository | undefined;
   let policyAdminRepository: PolicyAdminRepository | undefined;
   let app: FastifyInstance | undefined;

@@ -37,6 +37,7 @@ import {
   readCandidateRelease,
   readRunningBackupRelease,
   replicationConfiguration,
+  restoreDrill,
   verifyBackupSet,
 } from './backup-set.mjs';
 
@@ -92,6 +93,51 @@ test('binds a daily backup to the exact API process and its clean release', () =
 
 test('backup rejects a non-boolean preservation option before accessing the stack', async () => {
   await assert.rejects(createBackupSet({ preserveExisting: 'true' }), { code: 'BACKUP_ARGUMENT_INVALID' });
+});
+
+test('restore validates the Mac login isolation option before accessing the backup', async () => {
+  for (const isolateMacLogins of ['true', 1, null, undefined]) {
+    await assert.rejects(restoreDrill({ isolateMacLogins }), { code: 'INVALID_ARGUMENTS' });
+  }
+  for (const option of ['candidateRelease', 'rollbackRelease', 'candidateStackRoot', 'candidateApiEnv', 'controllerRelease', 'unit']) {
+    await assert.rejects(restoreDrill({ isolateMacLogins: true, [option]: 'unused' }), { code: 'INVALID_ARGUMENTS' });
+  }
+  await assert.rejects(restoreDrill({ pgBin: 'unused', isolateMacLogins: false }), { code: 'BACKUP_SET_REQUIRED' });
+});
+
+test('restore rejects invalid CLI combinations with Mac login isolation before discovering PG15', () => {
+  for (const args of [
+    ['--isolate-mac-logins', '--isolate-mac-logins'],
+    ['--isolate-mac-logins=true'],
+    ['--candidate-release', '--isolate-mac-logins'],
+    ...['--candidate-release', '--rollback-release', '--candidate-stack-root', '--candidate-api-env', '--controller-release', '--unit']
+      .map((option) => ['--isolate-mac-logins', option, 'unused']),
+  ]) {
+    const result = spawnSync(process.execPath, [path.join(testDirectory, 'backup-set.mjs'), 'restore-drill', ...args], {
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: { PATH: process.env.PATH, CUSTOMER_AGENT_PG15_BIN: '/missing-pg15' },
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /FATAL INVALID_ARGUMENTS/u);
+  }
+});
+
+test('imported restore can enable Mac login isolation only with its own explicit option', async () => {
+  const originalArgv = process.argv;
+  try {
+    process.argv = ['node', 'caller', 'command', 'unused-backup', '--isolate-mac-logins'];
+    const options = Object.assign(Object.create({ isolateMacLogins: true }), {
+      pgBin: 'unused', candidateRelease: 'unused',
+    });
+    await assert.rejects(restoreDrill(options), { code: 'BACKUP_SET_REQUIRED' });
+  } finally {
+    process.argv = originalArgv;
+  }
+});
+
+test('restore rejects Mac login isolation on other platforms', { skip: process.platform === 'darwin' }, async () => {
+  await assert.rejects(restoreDrill({ isolateMacLogins: true }), { code: 'INVALID_ARGUMENTS' });
 });
 
 test('backup rejects unknown options before accessing the stack', () => {

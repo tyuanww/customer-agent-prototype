@@ -55,6 +55,7 @@ for (const [domain, label] of Object.entries(domains) as [keyof typeof domains, 
       await dashboard.getByTestId('nav-sop').click();
       await expect(dashboard.getByTestId('nav-sop')).toHaveAttribute('aria-selected', 'true');
       await expect(dashboard.getByTestId('module-sop')).toBeVisible();
+      await expect(dashboard.getByTestId('module-sop')).toContainText('工作台尚未开放 SOP 学习与执行。');
       await expect(dashboard.getByTestId('dashboard-content')).not.toContainText('未接入');
       await dashboard.getByTestId('nav-wording').click();
       const library = dashboard.getByRole('region', { name: '可用话术目录', exact: true });
@@ -113,7 +114,9 @@ for (const [domain, label] of Object.entries(domains) as [keyof typeof domains, 
       await dashboard.getByTestId('nav-wording').click();
       await library.getByRole('button', { name: '刷新可用资料', exact: true }).click();
       for (const faq of INTAKE_SYNTHETIC_FAQ) await expect(library.getByText(faq.answer, { exact: true })).toHaveCount(0);
-      await expect(library.getByText('请选择有权查看的店铺；没有可用店铺时请核对身份与范围。')).toBeVisible();
+      await expect(library.getByRole('alert')).toHaveText(/没有权限，请找人开通。/);
+      await expect(library.getByRole('tablist')).toHaveCount(0);
+      await expect(library.getByRole('table')).toHaveCount(0);
       expect(await query.evaluate(() => window.customerAgent!.intakeQuery!.search({ queryText: '洁面', contextId: crypto.randomUUID() }))).toMatchObject({ ok: false });
       expect(await query.evaluate(key => window.customerAgent!.intakeQuery!.copy({ key }), queryRows.rows[0]!.key)).toMatchObject({ ok: false });
       await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('role=dashboard'))!.close());
@@ -121,7 +124,8 @@ for (const [domain, label] of Object.entries(domains) as [keyof typeof domains, 
       const status = await host.status();
       const legacyRequests = status.requests.filter(p => /^\/v1\/(announce|content|iteration|metrics|software)(\/|\?|$)/.test(p));
       expect(legacyRequests, JSON.stringify(status.requests)).toEqual([]);
-      expect(status.requests).toContain('/v1/sop/catalog');
+      expect(status.requests).toContain('/v1/access/settings');
+      expect(status.requests).not.toContain('/v1/sop/catalog');
       expect(status.requests).not.toContain('/v1/events/usage');
       expect(status.approvalFacts).toBe(0); expect(status.directPublications).toBe(1); expect(errors).toEqual([]);
       console.info(JSON.stringify({ status: 'PASS', domain, flow: 'restricted-publication-to-unified-workspace', screenshots: evidence, legacyContentAdapters: false }));

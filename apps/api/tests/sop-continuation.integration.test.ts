@@ -12,6 +12,7 @@ import { parseContractSchema as parse, type ContractSchemaName, type components 
 import { SOP_TASK_FORMAT, SOP_TASK_STRUCTURE_SHA256 } from '@customer-agent/content-intake';
 import { syntheticGraphMapping, syntheticTaskGraphWorkbook } from '../../../packages/content-intake/tests/support/sop-task-graph-workbook.js';
 import { createIntakeSyntheticHost, type IntakeSyntheticHost, type DesktopSyntheticIdentity } from './support/intake-synthetic-host.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { graphFor, type GraphMaterial } from '../src/content-intake/sop-graph.js';
 import { sopGraphDigest } from '../src/sop-unified-query-validation.js';
 import { SOP_UNIFIED_QUERY_CONTRACT_SET_ID, type UnifiedSopQueryRequest } from '../src/sop-unified-query-model.js';
@@ -57,21 +58,17 @@ describe.skipIf(!enabled).sequential('normal 87 continuation through real HTTP, 
   function uncertain(pool: IntakePool): IntakePool {
     return { connect: async () => {
       const client = await pool.connect(); let lose = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          if (/content_intake\.(prepare_sop_action|read_sop_action_bundle|open_sop_active_use|issue_sop_continuation_lease|read_sop_continuation_media)\(/.test(sql)) protectedQueries++;
-          const result = await target.query(sql, values);
-          if (arm === 'facts' && sql.startsWith('SELECT to_jsonb(content_intake.write_sop_query_facts')) lose = true;
-          if (arm === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) lose = true;
-          if (arm === 'close' && sql.startsWith('SELECT content_intake.close_sop_active_use')) lose = true;
-          if (arm === 'renew' && sql.startsWith('SELECT content_intake.issue_sop_continuation_lease')) lose = true;
-          if (arm === 'media' && sql.startsWith('SELECT content_intake.read_sop_continuation_media') && ++mediaCommitReads === 2) lose = true;
-          if (sql === 'COMMIT' && lose) { arm = null; throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_REAL_COMMIT'); }
-          return result;
-        };
-        const value: unknown = Reflect.get(target, key);
-        return typeof value === 'function' ? value.bind(target) : value;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        if (/content_intake\.(prepare_sop_action|read_sop_action_bundle|open_sop_active_use|issue_sop_continuation_lease|read_sop_continuation_media)\(/.test(sql)) protectedQueries++;
+        const result = await run();
+        if (arm === 'facts' && sql.startsWith('SELECT to_jsonb(content_intake.write_sop_query_facts')) lose = true;
+        if (arm === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) lose = true;
+        if (arm === 'close' && sql.startsWith('SELECT content_intake.close_sop_active_use')) lose = true;
+        if (arm === 'renew' && sql.startsWith('SELECT content_intake.issue_sop_continuation_lease')) lose = true;
+        if (arm === 'media' && sql.startsWith('SELECT content_intake.read_sop_continuation_media') && ++mediaCommitReads === 2) lose = true;
+        if (sql === 'COMMIT' && lose) { arm = null; throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_REAL_COMMIT'); }
+        return result;
+      });
     } };
   }
   beforeAll(async () => {

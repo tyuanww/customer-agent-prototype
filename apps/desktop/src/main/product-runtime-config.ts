@@ -1,35 +1,14 @@
+import { httpsOrigin } from './product-https-origin.ts';
 import { SOP_CANDIDATE_CONTRACT_SET_ID } from '@customer-agent/contracts/sop-candidates';
 import { SOP_RESOURCE_CONTRACT, SOP_UNIFIED_CONTRACT } from '../shared/sop-unified';
-import { readFileSync, lstatSync, writeFileSync, type Stats } from 'node:fs';
+import { readFileSync, lstatSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { isAdjacentPortPair, isProductionRuntimePort } from '../shared/runtime-ports';
+import { syntheticDesktopOrigins, syntheticLoopbackService } from '@customer-agent/unified-contracts/runtime-ports';
 
 /**
- * Resolves the product profile for a packaged build.
- *
- * The packaged client must be able to run the synthetic query chain without
- * weakening the original protections, so the origins are *not* taken from the
- * environment. They come from a small file inside the app's own userData
- * directory, written by `scripts/synthetic-stack/stack.ts`:
- *
- *   { "mode": "synthetic-local", "apiOrigin": "http://127.0.0.1:43100",
- *     "identityOrigin": "http://127.0.0.1:43101" }
- *
- * Every field is re-validated here. `synthetic-local` still only accepts
- * `http://127.0.0.1:<port>`. `product-remote` accepts `https://hostname` with
- * no userinfo, path, or non-443 port. The file must be a regular file under
- * userData (no symlink, no traversal). HTTP public hosts and IP literals stay
- * rejected.
- *
- * A missing or invalid file is a startup error: the packaged client must not
- * treat absence as offline S0, and it must not consult the environment as a
- * substitute. Offline S0 is an explicit `{ "mode": "synthetic-offline" }` file.
- * Packaged builds may copy that exact document from extraResources into
- * userData when userData has no profile yet. That copy is the package opting
- * into offline; it is not "missing file means S0". A package without the
- * bundled document still fail-closes on a missing userData file. Existing
- * synthetic-local files are never overwritten. Unpackaged development without
- * both origins still stays S0.
+ * Packaged builds trust only validated files in userData, never environment overrides.
+ * Only an explicit offline profile selects S0. A bundled offline profile may initialize
+ * a missing file, but must never replace an existing or invalid one.
  */
 export const SYNTHETIC_STACK_PROFILE_FILE = 'synthetic-stack.json';
 export const BUNDLED_OFFLINE_PROFILE_FILE = 'synthetic-offline.json';
@@ -50,6 +29,7 @@ export type PackagedProductProfile = Readonly<{
   apiOrigin: string;
   identityOrigin: string;
   contentIntake?: 'faq-v2';
+  loginMode?: 'account';
   sopQuery?: 'menokin-sop-query-v1' | 'menokin-sop-unified-v11' | 'menokin-sop-unified-v12';
   sopContractSet?: typeof SOP_UNIFIED_CONTRACT | typeof SOP_RESOURCE_CONTRACT;
   sopCandidateContractSet?: typeof SOP_CANDIDATE_CONTRACT_SET_ID;
@@ -85,20 +65,10 @@ export function projectIntakeShellLine(
 ): { readonly profileMode: typeof MODE; readonly contentIntake: 'faq-v2' } | null {
   if (!profile || profile.contentIntake !== 'faq-v2') return null;
   if (!('apiOrigin' in profile) || !('identityOrigin' in profile)) return null;
-  const apiOrigin = loopbackOrigin(profile.apiOrigin);
-  const identityOrigin = loopbackOrigin(profile.identityOrigin);
-  if (!apiOrigin || !identityOrigin || loopbackPorts(apiOrigin, identityOrigin) === undefined) return null;
+  if (!syntheticDesktopOrigins(profile.apiOrigin, profile.identityOrigin)) return null;
   return Object.freeze({ profileMode: MODE, contentIntake: 'faq-v2' });
 }
 
-/**
- * Why the packaged profile could not be used. The distinction exists so the
- * startup failure notice can tell an operator to install the stack (file
- * absent) apart from "this file is wrong" (present but rejected) apart from
- * "we could not read it" (present but unreadable — either the directory is not
- * traversable or the file itself is not readable). All three stay the same
- * fail-closed outcome; only the explanation differs.
- */
 export type PackagedProfileErrorKind = 'missing' | 'invalid' | 'unreadable';
 
 /** Fail-closed startup error. Carries only a kind — never the file path. */
@@ -114,129 +84,50 @@ export class PackagedProfileError extends Error {
   }
 }
 
-function loopbackOrigin(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  let url: URL;
-  try { url = new URL(value); } catch { return undefined; }
-  const port = Number(url.port);
-  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port
-    || !Number.isInteger(port) || port < 1024 || port > 65_535
-    || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return undefined;
-  return url.origin;
+function remoteOrigins(api: unknown, identity: unknown) {
+  const apiOrigin = httpsOrigin(api);
+  const identityOrigin = httpsOrigin(identity);
+  if (!apiOrigin || !identityOrigin || apiOrigin === identityOrigin) return undefined;
+  return { apiOrigin, identityOrigin };
 }
 
-function loopbackPorts(apiOrigin: string, identityOrigin: string):
-  | { readonly api: number; readonly identity: number }
-  | undefined {
-  const api = Number(new URL(apiOrigin).port);
-  const identity = Number(new URL(identityOrigin).port);
-  if (!isAdjacentPortPair({ api, identity })
-    || isProductionRuntimePort(api) || isProductionRuntimePort(identity)) return undefined;
-  return { api, identity };
+function profileRecord(contents: string): Record<string, unknown> | null {
+  let value: unknown;
+  try { value = JSON.parse(contents); } catch { return null; }
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-function isPublicHostname(hostname: string): boolean {
-  if (hostname.length < 4 || hostname.length > 253) return false;
-  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return false;
-  if (hostname.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return false;
-  if (!hostname.includes('.')) return false;
-  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(hostname);
+function isOffline(record: Record<string, unknown>): boolean {
+  return record.mode === OFFLINE_MODE && Object.keys(record).length === 1;
 }
 
-function httpsOrigin(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  let url: URL;
-  try { url = new URL(value); } catch { return undefined; }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return undefined;
-  if (url.pathname !== '/' && url.pathname !== '') return undefined;
-  if (url.port && url.port !== '443') return undefined;
-  if (!isPublicHostname(url.hostname)) return undefined;
-  return url.origin;
-}
-
-function productOrigin(value: unknown): string | undefined {
-  return loopbackOrigin(value) ?? httpsOrigin(value);
-}
-
-type PackagedProfileParse =
-  | { readonly ok: true; readonly profile: PackagedProductProfile | undefined }
-  | { readonly ok: false; readonly kind: PackagedProfileErrorKind };
-
-function parsePackagedProductProfile(userDataDirectory: string): PackagedProfileParse {
-  const file = path.join(userDataDirectory, SYNTHETIC_STACK_PROFILE_FILE);
-  let stats: Stats;
+function readProfileFile(file: string): string {
   try {
-    stats = lstatSync(file);
-  } catch (error: unknown) {
-    // Only ENOENT means "there is no file to install". Everything else — most
-    // importantly EACCES/EPERM on a locked-down profile directory — means we
-    // could not look, and telling the operator to install the stack would send
-    // them after the wrong problem. Both stay fail-closed.
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    return { ok: false, kind: code === 'ENOENT' ? 'missing' : 'unreadable' };
+    const stats = lstatSync(file);
+    if (!stats.isFile() || !stats.size || stats.size > MAX_BYTES) throw new PackagedProfileError('invalid');
+    return readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error instanceof PackagedProfileError) throw error;
+    throw new PackagedProfileError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable');
   }
-  // A non-regular file (symlink, directory) or an implausible size is a
-  // rejected file, not a missing one, so it keeps the "invalid" explanation.
-  if (!stats.isFile() || stats.size === 0 || stats.size > MAX_BYTES) return { ok: false, kind: 'invalid' };
-  let contents: string;
-  try {
-    contents = readFileSync(file, 'utf8');
-  } catch (error: unknown) {
-    // The entry was there a moment ago but could not be read. Only ENOENT means
-    // the file is genuinely absent (it disappeared between the two calls);
-    // anything else — EACCES/EPERM/EBUSY — is an access problem the operator
-    // can fix and then retry. Reporting it as a rejected file would send them
-    // after a validation that never ran, and would withhold the retry that the
-    // unreadable explanation offers.
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    return { ok: false, kind: code === 'ENOENT' ? 'missing' : 'unreadable' };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(contents);
-  } catch {
-    // Non-JSON content: present and readable but rejected, same fail-closed path.
-    return { ok: false, kind: 'invalid' };
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, kind: 'invalid' };
-  const record = parsed as Record<string, unknown>;
-  if ('contentIntake' in record && record.contentIntake !== 'faq-v2') {
-    return { ok: false, kind: 'invalid' };
-  }
-  if (record.mode === OFFLINE_MODE) {
-    const keys = Object.keys(record);
-    if (keys.length !== 1 || keys[0] !== 'mode') return { ok: false, kind: 'invalid' };
-    return { ok: true, profile: undefined };
-  }
-  if (record.mode === REMOTE_MODE) {
-    const apiOrigin = httpsOrigin(record.apiOrigin);
-    const identityOrigin = httpsOrigin(record.identityOrigin);
-    if (apiOrigin === undefined || identityOrigin === undefined || apiOrigin === identityOrigin) {
-      return { ok: false, kind: 'invalid' };
-    }
-    const sop = parseSopOptions(record.sopQuery, record.sopContractSet, record.sopCandidateContractSet, 'remote-https');
-    if (!sop) return { ok: false, kind: 'invalid' };
-    return { ok: true, profile: Object.freeze({ mode: REMOTE_MODE, apiOrigin, identityOrigin, ...sop }) };
-  }
-  if (record.mode !== MODE) return { ok: false, kind: 'invalid' };
-  const apiOrigin = loopbackOrigin(record.apiOrigin);
-  const identityOrigin = loopbackOrigin(record.identityOrigin);
-  if (apiOrigin === undefined || identityOrigin === undefined
-    || loopbackPorts(apiOrigin, identityOrigin) === undefined) {
-    return { ok: false, kind: 'invalid' };
-  }
-  const sop = parseSopOptions(record.sopQuery, record.sopContractSet, record.sopCandidateContractSet,
-    record.contentIntake === 'faq-v2' ? 'synthetic-faq' : 'none');
-  if (!sop) return { ok: false, kind: 'invalid' };
-  return { ok: true, profile: Object.freeze({ mode: MODE, apiOrigin, identityOrigin, ...sop,
-    ...(record.contentIntake === 'faq-v2' ? { contentIntake: 'faq-v2' as const } : {}) }) };
 }
 
-/** Read and validate the packaged profile. Missing or invalid files fail closed. Explicit offline mode returns undefined (S0), it is not a missing file. */
+/** Only an explicit offline profile selects S0. Never pass file paths to the startup notice. */
 export function readPackagedProductProfile(userDataDirectory: string): PackagedProductProfile | undefined {
-  const result = parsePackagedProductProfile(userDataDirectory);
-  if (!result.ok) throw new PackagedProfileError(result.kind);
-  return result.profile;
+  const record = profileRecord(readProfileFile(path.join(userDataDirectory, SYNTHETIC_STACK_PROFILE_FILE)));
+  if (!record) throw new PackagedProfileError('invalid');
+  if (isOffline(record)) return undefined;
+  const { mode, loginMode, contentIntake, apiOrigin, identityOrigin } = record;
+  if (mode !== MODE && mode !== REMOTE_MODE) throw new PackagedProfileError('invalid');
+  const local = mode === MODE;
+  const origins = local ? syntheticDesktopOrigins(apiOrigin, identityOrigin) : remoteOrigins(apiOrigin, identityOrigin);
+  if (!origins || (loginMode !== undefined && (loginMode !== 'account' || !local))
+    || (contentIntake !== undefined && contentIntake !== 'faq-v2')) throw new PackagedProfileError('invalid');
+  const sop = parseSopOptions(record.sopQuery, record.sopContractSet, record.sopCandidateContractSet,
+    !local ? 'remote-https' : contentIntake ? 'synthetic-faq' : 'none');
+  if (!sop) throw new PackagedProfileError('invalid');
+  return Object.freeze({ mode, ...origins, ...sop, ...(loginMode && { loginMode }),
+    ...(local && contentIntake && { contentIntake }) });
 }
 
 export function bundledOfflineProfilePath(resourcesPath: string): string {
@@ -244,15 +135,8 @@ export function bundledOfflineProfilePath(resourcesPath: string): string {
 }
 
 export function isExactOfflineProfileContents(contents: string): boolean {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(contents);
-  } catch {
-    return false;
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-  const record = parsed as Record<string, unknown>;
-  return Object.keys(record).length === 1 && record.mode === OFFLINE_MODE;
+  const record = profileRecord(contents);
+  return record !== null && isOffline(record);
 }
 
 export type OfflineSeedResult = 'seeded' | 'present' | 'skipped';
@@ -290,10 +174,6 @@ export function seedPackagedOfflineProfile(options: {
   }
 }
 
-/**
- * Choose the product origin source. Packaged builds read only the userData
- * file and ignore `environment`; unpackaged builds validate origin env vars.
- */
 export function resolveProductProfile(
   packaged: boolean,
   userDataDirectory: string,
@@ -307,41 +187,34 @@ export function resolveProductProfile(
   return developmentProductProfile(environment);
 }
 
-/**
- * Environment-provided origins are a development affordance only. In a packaged
- * build they are ignored rather than trusted, so an operator cannot repoint an
- * installed client by setting variables.
- *
- * A half-configured pair is a mistake, not a request to run offline: setting
- * only one of the two variables used to abort startup and must keep doing so,
- * otherwise a typo would silently drop the client back to the S0 fixture path.
- */
+/** Origin overrides are development-only. Even one configured origin rules out offline fallback. */
 export function developmentProductProfile(environment: NodeJS.ProcessEnv): PackagedProductProfile | undefined {
   const apiOrigin = environment.CUSTOMER_AGENT_DESKTOP_API_ORIGIN;
   const identityOrigin = environment.CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN;
   const contentIntake = environment.CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE;
-  const loopbackApi = loopbackOrigin(apiOrigin);
-  const loopbackIdentity = loopbackOrigin(identityOrigin);
-  if (contentIntake !== undefined && (contentIntake !== 'faq-v2'
-    || loopbackApi === undefined || loopbackIdentity === undefined
-    || loopbackPorts(loopbackApi, loopbackIdentity) === undefined)) {
+  const local = syntheticDesktopOrigins(apiOrigin, identityOrigin);
+  const remote = local ? undefined : remoteOrigins(apiOrigin, identityOrigin);
+  const loginMode = environment.CUSTOMER_AGENT_DESKTOP_LOGIN_MODE;
+  if (loginMode !== undefined && (loginMode !== 'account' || !local)) throw new Error('Invalid local login mode');
+  if (contentIntake !== undefined && (contentIntake !== 'faq-v2' || !local)) {
     throw new Error('FAQ intake requires explicit loopback synthetic origins');
   }
   const sop = parseSopOptions(environment.CUSTOMER_AGENT_DESKTOP_SOP_QUERY,
     environment.CUSTOMER_AGENT_DESKTOP_SOP_CONTRACT_SET, environment.CUSTOMER_AGENT_DESKTOP_SOP_CANDIDATE_CONTRACT_SET,
-    contentIntake === 'faq-v2' ? 'synthetic-faq'
-      : httpsOrigin(apiOrigin) && httpsOrigin(identityOrigin) ? 'remote-https' : 'none');
+    contentIntake === 'faq-v2' ? 'synthetic-faq' : remote ? 'remote-https' : 'none');
   if (!sop) throw new Error('Invalid SOP query or contract set for the desktop profile');
   if (apiOrigin === undefined && identityOrigin === undefined) return undefined;
-  const api = productOrigin(apiOrigin);
-  const identity = productOrigin(identityOrigin);
-  if (api === undefined || identity === undefined || api === identity) {
-    throw new Error('Synthetic desktop requires both exact loopback or https origins in development');
+  if (remote) return Object.freeze({ mode: REMOTE_MODE, ...remote, ...sop });
+  if (!local) {
+    const api = httpsOrigin(apiOrigin);
+    const identity = httpsOrigin(identityOrigin);
+    const localApi = syntheticLoopbackService(apiOrigin);
+    const localIdentity = syntheticLoopbackService(identityOrigin);
+    if (api && localIdentity) return Object.freeze({ mode: REMOTE_MODE, apiOrigin: api, identityOrigin: localIdentity.origin });
+    if (localApi && identity) return Object.freeze({ mode: MODE, apiOrigin: localApi.origin, identityOrigin: identity });
+    throw new Error('Desktop requires non-production loopback or distinct HTTPS origins');
   }
-  if (loopbackApi !== undefined && loopbackIdentity !== undefined
-    && loopbackPorts(loopbackApi, loopbackIdentity) === undefined) {
-    throw new Error('Synthetic loopback development origins must use a non-production adjacent port pair');
-  }
-  return Object.freeze({ mode: httpsOrigin(api) ? REMOTE_MODE : MODE, apiOrigin: api, identityOrigin: identity, ...sop,
+  return Object.freeze({ mode: MODE, ...local, ...sop,
+    ...(loginMode && { loginMode }),
     ...(contentIntake === 'faq-v2' ? { contentIntake } : {}) });
 }

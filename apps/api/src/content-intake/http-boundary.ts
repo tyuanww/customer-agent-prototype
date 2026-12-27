@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { parseContractSchema, type ContractSchemaName, type components } from './contract-view.js';
 import type { AuthService, AuthenticatedUser } from '../auth-service.js';
 import { requestActor } from '../access/context.js';
+import { IdentityFailure } from '../product-auth-service.js';
 import type { IntakeResult } from './transaction.js';
 import { selectIntakeView, withIntakeView } from './contract-view.js';
 
@@ -118,7 +119,11 @@ export function intakeHttpBoundary(app: FastifyInstance, auth: AuthService,
     try { report?.(diagnosticId, error); }
     catch { /* Diagnostics cannot replace the fixed public error or disclose a sink exception. */ }
     if (request.routeOptions.url === '/v1/intake/shop-directory') return intakeFailure(reply, 'OVERLOADED', 'SHOP_DIRECTORY_UNAVAILABLE', diagnosticId);
-    return intakeFailure(reply, request.routeOptions.config.intakeGraphOnly ? 'OVERLOADED' : 'INTERNAL_ERROR', 'ORG_FACTS_UNAVAILABLE', diagnosticId);
+    if (request.routeOptions.config.intakeGraphOnly
+      || (error instanceof IdentityFailure && error.reason === 'DEPENDENCY_UNAVAILABLE')) {
+      return intakeFailure(reply, 'OVERLOADED', 'ORG_FACTS_UNAVAILABLE', diagnosticId);
+    }
+    return intakeFailure(reply, 'INTERNAL_ERROR', 'ORG_FACTS_UNAVAILABLE', diagnosticId);
   });
   return (request: FastifyRequest): AuthenticatedUser => actors.get(request)!;
 }

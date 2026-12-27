@@ -208,6 +208,16 @@ describe.skipIf(!enabled)('synthetic persistent product identity', () => {
     expect(response.body).not.toContain(token);
   });
 
+  it('rechecks admission on a warm connection even when the required role is still granted', async () => {
+    const { token } = await session();
+    const me = () => app.inject({ url: '/v1/auth/me', headers: { authorization: `Bearer ${token}` } });
+    for (let i = 0; i < 6; i++) expect((await me()).statusCode).toBe(200);
+    await admin.query('CREATE ROLE extra_capability NOLOGIN; GRANT extra_capability TO synthetic_auth_login');
+    expect((await me()).statusCode).toBe(503);
+    await admin.query('REVOKE extra_capability FROM synthetic_auth_login');
+    expect((await me()).statusCode).toBe(200);
+  });
+
   it('checks current roles and session expiry on every request', async () => {
     const { token } = await session();
     const headers = { authorization: `Bearer ${token}` };
@@ -259,9 +269,10 @@ describe.skipIf(!enabled)('synthetic persistent product identity', () => {
     app = await build({
       authorizeUrl: provider().authorizeUrl,
       exchange: async code => {
-        if (code === 'feishu-new') return openId;
-        if (code === 'feishu-owner') return ownerId;
-        if (code === 'feishu-disabled') return disabledId;
+        if (code === 'password-unknown') return openId;
+        if (code === 'feishu-new') return { openId };
+        if (code === 'feishu-owner') return { openId: ownerId };
+        if (code === 'feishu-disabled') return { openId: disabledId };
         if (code === 'feishu-stranger') return 'synthetic_stranger';
         throw new Error('rejected');
       },
@@ -272,6 +283,7 @@ describe.skipIf(!enabled)('synthetic persistent product identity', () => {
       const callback = await app.inject({ url: `/v1/auth/callback?state=${login.state}&code=${code}` });
       return { login, callback };
     }
+    expect((await finish('password-unknown')).callback.statusCode).toBe(403);
     const created = await finish('feishu-new');
     expect(created.callback.statusCode).toBe(200);
     const session = await exchange(created.login.id);

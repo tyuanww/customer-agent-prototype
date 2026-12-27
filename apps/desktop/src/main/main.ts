@@ -10,6 +10,7 @@ import { registerSeatSelfPasswordIpc } from './seat-self-password-ipc';
 import { registerSeatAccountIpc } from './seat-account-ipc';
 import { registerContentIntakeManagementIpc } from './content-intake-management-ipc';
 import { registerWorkbenchModeIpc } from './workbench-mode-ipc';
+import { workbenchKind } from '../shared/workbench-mode';
 import { registerContentIntakeQueryIpc } from './content-intake-query-ipc';
 import { decodeSopImage } from './sop-image-decoder';
 import { registerProductSearchIpc } from './product-search-ipc';
@@ -38,7 +39,7 @@ import { persistHydrateFromEnv } from './hydrate-catalog.ts';
 import { applyPackagedRetrievalDefaults } from './packaged-retrieval-paths';
 import { scheduleRetrievalEmbeddingsFromEnv } from './retrieval-embeddings-store.ts';
 import { join } from 'node:path';
-import { clipboard, app, dialog, Menu, screen, session, shell } from 'electron';
+import { clipboard, app, dialog, Menu, screen, session, shell, type WebContents } from 'electron';
 import {
   applyChromiumLoopbackProxyBypass,
   applySessionLoopbackProxyBypass,
@@ -292,6 +293,8 @@ if (!gotLock) {
         productProfile.apiOrigin,
         () => controller?.rendererDevServerUrl,
         {
+          loginMode: productProfile.loginMode,
+          beforeShow: previous => controller?.prepareLoginFocus(previous),
           openExternal: isTestHarnessEnabled()
             ? followAllowedLoginRedirects(productProfile.identityOrigin, productProfile.apiOrigin)
             : (url) => shell.openExternal(url),
@@ -381,7 +384,7 @@ if (!gotLock) {
     registerProductIpc(productSession, () => controller?.trustedContents() ?? [],
       contents => controller?.overlayRoleOf(contents) ?? null, () => controller?.rendererDevServerUrl,
       () => [controller?.dashboardWebContents() ?? null]);
-    const intakeWorkbench = productProfile?.contentIntake === 'faq-v2' || productProfile?.mode === 'product-remote';
+    const intakeWorkbench = workbenchKind(productProfile) !== 'legacy';
     const workbenchSession = intakeWorkbench ? productSession : null;
     const pagePermissions = workbenchSession ? new ContentIntakePermissions(workbenchSession) : null;
     pageUseReader = workbenchSession && pagePermissions ? new PageUseReader(workbenchSession, pagePermissions) : null;
@@ -412,10 +415,12 @@ if (!gotLock) {
         sopQuery?.invalidate();
       }, instanceProfile, candidateProfile ? async candidate =>
         await sopInstances?.openCandidate(candidate) ?? 'retry' : undefined);
-    // The shared Fox still reads unread in FAQ mode. A null service supplies the
-    // existing unavailable projection without creating legacy I/O or missing IPC.
+    const legacyOverlayRole = (contents: WebContents) => {
+      const role = controller?.overlayRoleOf(contents) ?? null;
+      return intakeWorkbench && role === 'query' ? null : role;
+    };
     registerProductAnnounceIpc(productAnnounce, () => controller?.trustedContents() ?? [],
-      contents => controller?.overlayRoleOf(contents) ?? null, () => controller?.rendererDevServerUrl);
+      legacyOverlayRole, () => controller?.rendererDevServerUrl);
     const usageJournal = createUsageJournal(join(userDataDirectory, 'usage-journal.json'));
     bindUsageFeed((actorId) => usageJournal.read(actorId));
     if (productSession) {
@@ -443,12 +448,13 @@ if (!gotLock) {
       () => controller?.dashboardWebContents() ?? null,
       () => controller?.rendererDevServerUrl,
     );
-    registerProductSearchIpc(desktopComposition?.querySession ?? productSession, productAnnounce, () => controller?.trustedContents() ?? [],
-      contents => controller?.overlayRoleOf(contents) ?? null, () => controller?.rendererDevServerUrl,
+    const legacyQuerySession = intakeWorkbench ? null : desktopComposition?.querySession ?? productSession;
+    registerProductSearchIpc(legacyQuerySession, productAnnounce, () => controller?.trustedContents() ?? [],
+      legacyOverlayRole, () => controller?.rendererDevServerUrl,
       identityOrigin ? { openEntry: () => openSyntheticHelp(identityOrigin) } : undefined,
       usageJournal);
     registerProductCatalogIpc(() => controller?.trustedContents() ?? [],
-      contents => controller?.overlayRoleOf(contents) ?? null, () => controller?.rendererDevServerUrl);
+      legacyOverlayRole, () => controller?.rendererDevServerUrl);
     registerDashboardWordingIpc(
       () => controller?.dashboardWebContents() ?? null,
       () => controller?.rendererDevServerUrl,

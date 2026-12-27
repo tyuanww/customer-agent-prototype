@@ -24,6 +24,7 @@ import { createTrustedSopStage } from '../experiments/sop-row-deletion/trusted-s
 import { createSopRowDeletionCandidate } from '../experiments/sop-row-deletion/consumer.js';
 import { createSopPreviewReader } from '../experiments/sop-row-deletion/persistent-media.js';
 import { parseImportFile, parkedRowPayload, qualityTargets, selectionManifestHash } from '../src/content-normalize.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { seedIntakeSyntheticHost } from './support/intake-synthetic-seed.js';
 import { seedContentWriteAuthority } from './support/write-authority.js';
 
@@ -111,19 +112,16 @@ describe.skipIf(!enabled)('Versioned SOP durable media: real publication and col
     // real freeze SQL; they do not claim XLSX column-to-condition import support.
     const fixturePool: IntakePool = { async connect() {
       const client = await business.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, args?: unknown[]) => {
-          if (decorateMaterial && sql.startsWith('SELECT content_intake.freeze_sop_parsed_candidate')) {
-            const parameters = [...args!], material = JSON.parse(parameters[2] as string) as C['IntakeMaterial'];
-            decorateMaterial(material);
-            parameters[2] = JSON.stringify(material);
-            const media = JSON.parse(parameters[4] as string); media.materialDigest = digest(canonical(material)); parameters[4] = JSON.stringify(media);
-            return target.query(sql, parameters);
-          }
-          return target.query(sql, args);
-        };
-        const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run, args) => {
+        if (decorateMaterial && sql.startsWith('SELECT content_intake.freeze_sop_parsed_candidate')) {
+          const parameters = [...args!], material = JSON.parse(parameters[2] as string) as C['IntakeMaterial'];
+          decorateMaterial(material);
+          parameters[2] = JSON.stringify(material);
+          const media = JSON.parse(parameters[4] as string); media.materialDigest = digest(canonical(material)); parameters[4] = JSON.stringify(media);
+          return run(parameters);
+        }
+        return run();
+      });
     } };
     const freezeStage = decorateMaterial ? createTrustedSopStage(fixturePool, store, false) : stage;
     return { candidate: value(await freezeStage(actor(), job.jobId)), workbook, job };

@@ -10,7 +10,7 @@ import {
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { RUNTIME_PORT_PAIRS } from '../../apps/desktop/src/shared/runtime-ports.ts';
+import { RUNTIME_PORT_PAIRS } from '../../packages/unified-contracts/src/runtime-ports.ts';
 import { PRODUCTION_STACK_ROOT } from '../synthetic-stack/profile.ts';
 
 const GIT_SHA = /^[0-9a-f]{40}$/u;

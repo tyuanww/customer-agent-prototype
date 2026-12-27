@@ -85,7 +85,7 @@ function fixture(t) {
     symlinkSync(path.relative(scope, path.join(seed, directory)), path.join(scope, path.basename(directory)), 'dir');
   }
   write(seed, 'packages/database/src/verifier.ts', 'export const verifier = true;\n');
-  for (const file of ['scripts/synthetic-stack/profile.ts', 'apps/desktop/src/shared/runtime-ports.ts']) {
+  for (const file of ['scripts/synthetic-stack/profile.ts', 'packages/unified-contracts/src/runtime-ports.ts']) {
     write(seed, file, readFileSync(path.join(repositoryRoot, file)));
   }
   write(seed, 'scripts/synthetic-stack/stack.ts', 'import "./profile.ts";\n');
@@ -324,7 +324,7 @@ test('controller artifacts, source integrity and controller-only proof work thro
     writeFileSync(f.evidenceFile, JSON.stringify(evidence));
   });
   await t.test('normal recovery controller admission rejects assume-unchanged and skip-worktree source tampering', async () => {
-    for (const relative of ['scripts/synthetic-stack/stack.ts', 'scripts/synthetic-stack/profile.ts', 'apps/desktop/src/shared/runtime-ports.ts']) {
+    for (const relative of ['scripts/synthetic-stack/stack.ts', 'scripts/synthetic-stack/profile.ts', 'packages/unified-contracts/src/runtime-ports.ts']) {
       const file = path.join(f.controllerRoot, relative);
       const bytes = readFileSync(file);
       for (const flag of ['assume-unchanged', 'skip-worktree']) {

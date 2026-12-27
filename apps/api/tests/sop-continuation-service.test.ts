@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import type { PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('../src/product-auth-service.js', () => ({
@@ -13,7 +14,8 @@ const handle = `sct_${'d'.repeat(64)}`;
 function fixture() {
   const queries: { sql: string; values: readonly unknown[] }[] = [];
   let denied = false, lostCommit = false;
-  const query = async (sql: string, values: readonly unknown[] = []) => {
+  const query = async (statement: Statement, values: readonly unknown[] = []) => {
+    const sql = queryText(statement);
     queries.push({ sql, values });
     if (sql === 'SELECT clock_timestamp() AS time') return { rows: [{ time: new Date(1000) }] };
     if (sql.includes('intake_runtime.lock_product_session')) return { rows: [{ expires_at: new Date(20000) }] };

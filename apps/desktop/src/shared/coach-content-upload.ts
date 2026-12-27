@@ -1,11 +1,9 @@
 import {
-  CONTENT_IMPORT_MAX_BYTES,
   CONTENT_IMPORT_MAX_ROWS,
   type DashboardContentDomain,
   type DashboardContentRow,
 } from './dashboard-content';
 
-export const COACH_UPLOAD_MAX_BYTES = CONTENT_IMPORT_MAX_BYTES;
 export const COACH_UPLOAD_MAX_ROWS = CONTENT_IMPORT_MAX_ROWS;
 
 export type CoachUploadRow = DashboardContentRow;

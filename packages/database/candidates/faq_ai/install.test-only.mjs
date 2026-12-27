@@ -20,7 +20,7 @@ export async function installFaqAiContractForSyntheticPg15(client, harness) {
   await client.query('BEGIN');
   try {
     const { migrationCount } = await verifyDatabaseMigrations(client);
-    if (migrationCount !== 92) throw new Error('FAQ AI requires the approved 92-migration product baseline');
+    if (migrationCount !== 94) throw new Error('FAQ AI requires the verified 94-migration product baseline');
     for (const sql of orderedSql) await client.query(sql);
     await client.query('COMMIT');
   } catch (error) {

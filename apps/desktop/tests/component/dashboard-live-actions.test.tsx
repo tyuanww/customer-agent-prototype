@@ -24,7 +24,8 @@ describe('dashboard live actions', () => {
     expect(screen.getByTestId('sop-update')).toBeDisabled();
     expect(screen.getByTestId('sop-delete')).toBeDisabled();
     await user.click(screen.getByTestId('sop-export'));
-    expect(screen.getByTestId('sop-write-status')).toHaveTextContent('请先登录后再管理 SOP。');
+    expect(screen.getByTestId('sop-export')).toBeDisabled();
+    expect(screen.queryByTestId('sop-write-status')).toBeNull();
     expect(screen.getByTestId('sop-library-empty')).toHaveTextContent('请先登录后再管理 SOP。');
   });
 

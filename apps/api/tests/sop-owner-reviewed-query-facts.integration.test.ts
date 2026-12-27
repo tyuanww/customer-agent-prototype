@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseContractSchema as parse, type ContractSchemaName, type components } from '@customer-agent/contracts/sop-unified';
 import { SOP_TASK_FORMAT, SOP_TASK_STRUCTURE_SHA256 } from '@customer-agent/content-intake';
 import { syntheticGraphMapping, syntheticTaskGraphWorkbook } from '../../../packages/content-intake/tests/support/sop-task-graph-workbook.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { createIntakeSyntheticHost, type IntakeSyntheticHost, type IntakeSyntheticIdentity } from './support/intake-synthetic-host.js';
 import { graphFor, type GraphMaterial } from '../src/content-intake/sop-graph.js';
 import { digest, canonical } from '../src/content-intake/material.js';
@@ -46,19 +47,15 @@ describe.skipIf(!enabled).sequential('owner-reviewed file facts through the exis
   function uncertain(pool: IntakePool): IntakePool {
     return { connect: async () => {
       const client = await pool.connect(); let committed = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (loseCommit && sql.startsWith('SELECT to_jsonb(content_intake.write_owner_reviewed_sop_query_facts')) committed = true;
-          if (delayAfterFacts && sql.startsWith('SELECT to_jsonb(content_intake.write_owner_reviewed_sop_query_facts')) {
-            const delay = delayAfterFacts; delayAfterFacts = 0; await new Promise(resolve => setTimeout(resolve, delay));
-          }
-          if (committed && sql === 'COMMIT') { loseCommit = false; throw new Error('SYNTHETIC_COMMIT_ACKNOWLEDGEMENT_LOST'); }
-          return result;
-        };
-        const value: unknown = Reflect.get(target, key);
-        return typeof value === 'function' ? value.bind(target) : value;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (loseCommit && sql.startsWith('SELECT to_jsonb(content_intake.write_owner_reviewed_sop_query_facts')) committed = true;
+        if (delayAfterFacts && sql.startsWith('SELECT to_jsonb(content_intake.write_owner_reviewed_sop_query_facts')) {
+          const delay = delayAfterFacts; delayAfterFacts = 0; await new Promise(resolve => setTimeout(resolve, delay));
+        }
+        if (committed && sql === 'COMMIT') { loseCommit = false; throw new Error('SYNTHETIC_COMMIT_ACKNOWLEDGEMENT_LOST'); }
+        return result;
+      });
     } };
   }
   beforeAll(async () => {

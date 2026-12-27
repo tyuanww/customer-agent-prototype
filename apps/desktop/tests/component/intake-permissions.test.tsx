@@ -706,6 +706,44 @@ it('uses the supplied server gate and clears details when that view is replaced'
   expect(screen.queryByRole('button', { name: '新增授权' })).not.toBeInTheDocument();
 });
 
+it('reads the account list on the first visible visit and retains it until access is revoked', async () => {
+  const user = userEvent.setup();
+  const view = permissionView();
+  window.dashboardPermissions = {
+    current: async () => ({ ok: true, view }),
+    command: async () => ({ ok: true, view }),
+    onInvalidated: () => () => undefined,
+  };
+  const command = vi.fn<SeatAccountApi['command']>().mockResolvedValue({
+    ok: true, action: 'list',
+    seats: [{ displayName: '合成坐席', username: 'synthetic-seat', post: '客服', enabled: true, credentialStatus: 'configured' }],
+  });
+  window.dashboardSeats = { command };
+  const settings = (active: boolean, canManageAccounts = true) => (
+    <IntakePermissions active={active} canViewGrantSettings canManageAccounts={canManageAccounts} />
+  );
+  const page = render(settings(false));
+  expect(command).not.toHaveBeenCalled();
+  page.rerender(settings(true));
+  await screen.findByRole('table', { name: '成员权限' });
+  expect(command).not.toHaveBeenCalled();
+
+  await user.click(screen.getByRole('tab', { name: '账号' }));
+  expect(await screen.findByRole('row', { name: /合成坐席/ })).toBeVisible();
+  expect(command).toHaveBeenCalledExactlyOnceWith({ action: 'list' });
+  page.rerender(settings(false));
+  page.rerender(settings(true));
+  await user.click(screen.getByRole('tab', { name: '权限' }));
+  await user.click(screen.getByRole('tab', { name: '账号' }));
+  expect(screen.getByRole('row', { name: /合成坐席/ })).toBeVisible();
+  expect(command).toHaveBeenCalledTimes(1);
+
+  page.rerender(settings(false, false));
+  expect(screen.queryByText('合成坐席')).not.toBeInTheDocument();
+  page.rerender(settings(false));
+  expect(command).toHaveBeenCalledTimes(1);
+});
+
 it('shows a text-only empty accounts table only after a successful read', async () => {
   let rejectRead: (error: Error) => void = () => undefined;
   const command = vi.fn<SeatAccountApi['command']>()

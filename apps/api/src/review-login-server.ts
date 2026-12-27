@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http';
+import { isServicePort } from '@customer-agent/unified-contracts/runtime-ports';
 
 /** Not the public API port. The tunnel reaches 127.0.0.1:43110, so this listener stays on its own port. */
 export const REVIEW_LOGIN_PORT = 43112;
@@ -8,7 +9,7 @@ export function reviewLoginPort(environment: NodeJS.ProcessEnv, apiPort: number)
   const raw = environment.CUSTOMER_AGENT_REVIEW_LOGIN_PORT ?? '';
   if (raw.trim() === '') return undefined;
   const port = Number(raw);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === apiPort) return undefined;
+  if (!isServicePort(port) || port === apiPort) return undefined;
   return port;
 }
 const REVIEW_BINDINGS = new Set(['synthetic_coach', 'synthetic_owner', 'synthetic_quality']);
@@ -24,6 +25,7 @@ function loopbackPeer(address: string | undefined): boolean {
 
 /** Issues review-actor sessions for the desktop. It never serves the Feishu authorize URL. */
 export function startReviewLoginServer(issue: ReviewSessionIssuer, port = REVIEW_LOGIN_PORT): Promise<Server> {
+  if (port !== 0 && !isServicePort(port)) return Promise.reject(new Error('Invalid review login port'));
   const server = createServer((request, response) => {
     if (!loopbackPeer(request.socket.remoteAddress)) {
       response.writeHead(403);

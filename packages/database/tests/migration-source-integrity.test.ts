@@ -32,20 +32,17 @@ function sha256(content: string): string {
 }
 
 describe('verified product migration sources', () => {
-  it('preserves all 84 historical descriptors and migration bytes', () => {
-    expect(sha256(JSON.stringify(manifest.migrations.slice(0, 84))))
-      .toBe('94ade2a97a3446d461d4055e3bd340b0f80e94ff8fd0ac8855c7e85c45f6a28c');
-    for (const entry of manifest.migrations.slice(0, 84)) {
+  it.each([
+    [84, '94ade2a97a3446d461d4055e3bd340b0f80e94ff8fd0ac8855c7e85c45f6a28c'],
+    [87, '3d48f9989552918848421d2e2650d8da0bea80515cc728cdb790afcae4a1e8ae'],
+    [92, 'd136d216b28cf355d5c4f5376199363645bdfe856cf30b160a5209b9a543b8df'],
+    [93, 'bab428ce0dcac57970943eabb26db1f5c95f647cea4b5ee654a11a9e5b1e6284'],
+  ] as const)('preserves the first %i descriptors and migration bytes', (count, digest) => {
+    const prefix = manifest.migrations.slice(0, count);
+    expect(sha256(JSON.stringify(prefix))).toBe(digest);
+    for (const entry of prefix) {
       expect(sha256(readFileSync(path.join(projectRoot, 'packages/database/migrations', entry.file), 'utf8')))
         .toBe(entry.sha256);
-    }
-  });
-
-  it('preserves every pre-resource SQL byte and descriptor', () => {
-    expect(sha256(JSON.stringify(manifest.migrations.slice(0, 87))))
-      .toBe('3d48f9989552918848421d2e2650d8da0bea80515cc728cdb790afcae4a1e8ae');
-    for (const entry of manifest.migrations.slice(0, 87)) {
-      expect(sha256(readFileSync(path.join(projectRoot, 'packages/database/migrations', entry.file), 'utf8'))).toBe(entry.sha256);
     }
   });
 
@@ -76,6 +73,8 @@ describe('verified product migration sources', () => {
       { position: 90, id: '0090_owner_reviewed_sop_query_facts' },
       { position: 91, id: '0091_sop_entry_stop_batch' },
       { position: 92, id: '0092_production_admin_query_policy' },
+      { position: 93, id: '0093_access_query_plans' },
+      { position: 94, id: '0094_access_revision_json' },
     ]);
   });
 });

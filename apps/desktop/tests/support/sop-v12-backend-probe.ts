@@ -123,16 +123,18 @@ async function directRemoteTransportToFixture(app: ElectronApplication, input: S
 
 /** Uses a caller-owned normal backend. This probe supplies no HTTP responses or database rows. */
 export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
+  const { productRemote: remote, evidenceDirectory: dir } = input;
+  const output = (name: string) => path.join(dir, name);
   const env = { ...process.env, DEMO_E2E: '1',
-    CUSTOMER_AGENT_DESKTOP_API_ORIGIN: input.productRemote ? REMOTE_PROFILE.api : input.apiOrigin,
-    CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: input.productRemote ? REMOTE_PROFILE.identity : input.identityOrigin,
+    CUSTOMER_AGENT_DESKTOP_API_ORIGIN: remote ? REMOTE_PROFILE.api : input.apiOrigin,
+    CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN: remote ? REMOTE_PROFILE.identity : input.identityOrigin,
     CUSTOMER_AGENT_DESKTOP_SOP_QUERY: 'menokin-sop-unified-v12', CUSTOMER_AGENT_DESKTOP_SOP_CONTRACT_SET: SOP_RESOURCE_CONTRACT,
-    ...(input.productRemote ? {} : { CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE: 'faq-v2' }) };
-  if (input.productRemote) delete env.CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE;
+    ...(remote ? {} : { CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE: 'faq-v2' }) };
+  if (remote) delete env.CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE;
   const profile = developmentProductProfile(env);
-  expect(profile).toMatchObject({ mode: input.productRemote ? 'product-remote' : 'synthetic-local', sopContractSet: SOP_RESOURCE_CONTRACT });
-  mkdirSync(input.evidenceDirectory, { recursive: true });
-  const directory = mkdtempSync(path.join(input.evidenceDirectory, 'v12-user-data-'));
+  expect(profile).toMatchObject({ mode: remote ? 'product-remote' : 'synthetic-local', sopContractSet: SOP_RESOURCE_CONTRACT });
+  mkdirSync(dir, { recursive: true });
+  const directory = mkdtempSync(output('v12-user-data-'));
   writeFileSync(path.join(directory, 'synthetic-stack.json'), JSON.stringify(profile));
   let app: ElectronApplication | undefined;
   try {
@@ -150,20 +152,27 @@ export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
       packaged: nativeApp.isPackaged, userData: nativeApp.getPath('userData'), appPath: nativeApp.getAppPath(),
     }));
     expect(runtime.packaged).toBe(packaged);
-    if (input.productRemote) await directRemoteTransportToFixture(app, input);
+    if (remote) await directRemoteTransportToFixture(app, input);
     expect(realpathSync(runtime.userData)).toBe(realpathSync(directory));
-    writeFileSync(path.join(input.evidenceDirectory, 'launch.json'), JSON.stringify({ executablePath, ...runtime,
+    writeFileSync(output('launch.json'), JSON.stringify({ executablePath, ...runtime,
       environmentOriginsDifferFromProfile: packaged, profile }, null, 2));
-    await expect.poll(() => app!.windows().some(page => page.url().includes('role=query'))).toBe(true);
-    const query = app.windows().find(page => page.url().includes('role=query'))!;
-    await app.evaluate(({ app: nativeApp }) => nativeApp.focus({ steal: true }));
-    await query.evaluate(() => window.customerAgent!.openSearch());
-    await expect(query.getByTestId('query-shell')).toHaveAttribute('data-opening', 'false');
-    const opened = app.waitForEvent('window');
-    await query.getByRole('button', { name: '登录', exact: true }).click();
-    const login = await opened;
-    await expect.poll(() => login.url()).toContain('role=login');
-    await login.getByRole('button', { name: '飞书登录' }).click();
+    async function windowFor(role: 'login' | 'query' | 'sop') {
+      let found: Page | undefined;
+      await expect.poll(() => {
+        found = app?.windows().find(page => page.url().includes(`role=${role}`));
+        return found;
+      }).toBeDefined();
+      if (!found) throw new Error(`Missing ${role} window`);
+      return found;
+    }
+    const login = async () => (await windowFor('login')).getByRole('button', { name: '飞书登录' }).click();
+    if (remote) await login();
+    const query = await windowFor('query');
+    if (!remote) {
+      await returnToQueryWindow(app, query);
+      await query.getByRole('button', { name: '登录', exact: true }).click();
+      await login();
+    }
     await expect.poll(() => query.evaluate(async () => {
       const status = await window.customerAgent!.product!.sessionStatus();
       return status.ok && status.signedIn;
@@ -221,15 +230,14 @@ export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
         }
       }
     } catch (error) {
-      writeFileSync(path.join(input.evidenceDirectory, 'selection-failure.json'), JSON.stringify({
+      writeFileSync(output('selection-failure.json'), JSON.stringify({
         error: error instanceof Error ? error.message : String(error),
         alerts: await query.locator('[role=alert]').allTextContents(), observed: await readSopV12Probe(app),
       }, null, 2));
       throw error;
     }
     await query.getByRole('button', { name: '手动找流程' }).click();
-    await expect.poll(() => app!.windows().some(page => page.url().includes('role=sop'))).toBe(true);
-    const sop = app.windows().find(page => page.url().includes('role=sop'))!;
+    const sop = await windowFor('sop');
     if (input.mediaDelayMs) await setSopV12MediaDelay(app, input.mediaDelayMs);
     if (input.queryDelayMs) await setSopV12QueryDelay(app, input.queryDelayMs);
     await sop.getByRole('combobox', { name: '店铺', exact: true }).click();
@@ -265,8 +273,8 @@ export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
       request.request_id, request.context_generation, evidence.queryLease.id]) {
       expect(serializedProjection).not.toContain(secret);
     }
-    await sop.screenshot({ path: path.join(input.evidenceDirectory, 'normal-sop-window.png') });
-    writeFileSync(path.join(input.evidenceDirectory, 'renderer-projection.json'), JSON.stringify(projection, null, 2));
+    await sop.screenshot({ path: output('normal-sop-window.png') });
+    writeFileSync(output('renderer-projection.json'), JSON.stringify(projection, null, 2));
     const shown = await sop.locator('figure.sop-unified-media').evaluateAll(figures => figures.flatMap(figure => {
       const image = figure.querySelector('img');
       return image ? [{ src: image.getAttribute('src'), alt: image.alt, caption: figure.querySelector('figcaption')?.textContent }] : [];
@@ -299,15 +307,15 @@ export async function runSopV12BackendProbe(input: SopV12BackendProbe) {
     if (app) {
       try {
         const sop = app.windows().find(page => page.url().includes('role=sop'));
-        writeFileSync(path.join(input.evidenceDirectory, 'failure.json'), JSON.stringify({
+        writeFileSync(output('failure.json'), JSON.stringify({
           message: error instanceof Error ? error.message : String(error),
           probe: await readSopV12Probe(app),
           projection: sop ? await readSopV12Projection(sop) : null,
           body: sop ? await sop.locator('body').innerText() : null,
         }, null, 2));
-        if (sop) await sop.screenshot({ path: path.join(input.evidenceDirectory, 'failure.png') });
+        if (sop) await sop.screenshot({ path: output('failure.png') });
       } catch (captureError) {
-        writeFileSync(path.join(input.evidenceDirectory, 'capture-failure.txt'), String(captureError));
+        writeFileSync(output('capture-failure.txt'), String(captureError));
       }
     }
     throw error;

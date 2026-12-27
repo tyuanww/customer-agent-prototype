@@ -11,6 +11,7 @@ import { parseContractSchema as parse, type components, type ContractSchemaName,
 import { SOP_RESOURCE_FORMAT, SOP_TASK_FORMAT, SOP_TASK_STRUCTURE_SHA256 } from '@customer-agent/content-intake';
 import { syntheticGraphMapping, syntheticTaskGraphWorkbook, syntheticResourceDisableWorkbook, readSyntheticQualityReport } from '../../../packages/content-intake/tests/support/sop-task-graph-workbook.js';
 import { createIntakeSyntheticHost, type IntakeSyntheticHost, type DesktopSyntheticIdentity } from './support/intake-synthetic-host.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { LEGACY_CONTRACT_SET, SOP_CONTRACT_SET, parseContractSchema, withIntakeView } from '../src/content-intake/contract-view.js';
 import { canonical, digest } from '../src/content-intake/material.js';
 import { graphFor } from '../src/content-intake/sop-graph.js';
@@ -56,18 +57,14 @@ describe.skipIf(!enabled).sequential('normal 88 resource lifecycle with full sel
   function uncertain(pool: IntakePool): IntakePool {
     return { connect: async () => {
       const client = await pool.connect(); let lost = false;
-      return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (arm === 'query' && sql.startsWith('SELECT content_intake.complete_sop_unified_query')) lost = true;
-          if (arm === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) lost = true;
-          if (arm && sql.startsWith('INSERT INTO backend_review.receipts') && values?.[1] === `intake:${arm}`) lost = true;
-          if (sql === 'COMMIT' && lost) { arm = null; throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_REAL_COMMIT'); }
-          return result;
-        };
-        const value: unknown = Reflect.get(target, key);
-        return typeof value === 'function' ? value.bind(target) : value;
-      } });
+      return interceptQuery(client, async (sql, run, values) => {
+        const result = await run();
+        if (arm === 'query' && sql.startsWith('SELECT content_intake.complete_sop_unified_query')) lost = true;
+        if (arm === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) lost = true;
+        if (arm && sql.startsWith('INSERT INTO backend_review.receipts') && values?.[1] === `intake:${arm}`) lost = true;
+        if (sql === 'COMMIT' && lost) { arm = null; throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_REAL_COMMIT'); }
+        return result;
+      });
     } };
   }
   beforeAll(async () => {

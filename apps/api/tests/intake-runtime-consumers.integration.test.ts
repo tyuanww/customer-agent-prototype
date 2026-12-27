@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -42,10 +43,11 @@ describe.skipIf(!enabled)('actual service on formal purpose roles (synthetic PG1
     return { connect: async () => {
       const client = await pool.connect();
       return new Proxy(client, { get(target, key) {
-        if (key === 'query') return async (sql: string, args?: unknown[]) => {
+        if (key === 'query') return async (statement: Statement, args?: unknown[]) => {
+          const sql = queryText(statement);
           trace?.push(sql);
-          const result = await target.query(sql, args);
-          await hook(sql, target, args);
+          const result = await target.query(statement, args);
+          await hook(sql, target, args ?? (typeof statement === 'string' ? undefined : statement.values));
           return result;
         };
         if (key === 'release') return (broken?: boolean) => { trace?.push(`release:${!!broken}`); target.release(broken); };

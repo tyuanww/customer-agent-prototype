@@ -62,8 +62,11 @@ export class ProductSession {
     private readonly jobSnapshotFor: (userId: string) => JobSnapshot | null = () => null) {}
   subscribe(listener: (state: ProductSessionResult) => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private emit(state: ProductSessionResult) { for (const listener of this.listeners) listener(state); }
-  view(): ProductSessionView {
+  private expireIfNeeded(): void {
     if (this.token && Date.parse(this.token.expires_at) <= Date.now()) this.invalidate();
+  }
+  view(): ProductSessionView {
+    this.expireIfNeeded();
     const userId = this.user?.userId ?? null;
     const displayName = sessionDisplayName({
       role: this.user?.role ?? null,
@@ -172,12 +175,14 @@ export class ProductSession {
     body?: unknown; form?: FormData; signal?: AbortSignal; method?: string; timeoutMs?: number; maxResponseBytes?: number; responseType?: 'xlsx';
     headers?: ProductRequestHeaders;
   } = {}) {
-    if (!this.view().signedIn || !this.token) throw new ProductHttpError('UNAUTHORIZED');
+    this.expireIfNeeded();
+    if (!this.token || !this.user) throw new ProductHttpError('UNAUTHORIZED');
     if (epoch !== this.epoch) throw new ProductHttpError('STALE');
     const token = this.token;
     try {
       const result = await this.http.request(path, { ...options, token: token.access_token });
-      if (epoch !== this.view().sessionEpoch || token !== this.token) throw new ProductHttpError('STALE');
+      this.expireIfNeeded();
+      if (epoch !== this.epoch || token !== this.token) throw new ProductHttpError('STALE');
       return result;
     } catch (error) {
       if (epoch === this.epoch && error instanceof ProductHttpError && error.code === 'UNAUTHORIZED') this.invalidate();

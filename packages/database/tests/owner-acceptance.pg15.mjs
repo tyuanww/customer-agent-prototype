@@ -87,7 +87,7 @@ test('owner views preserve migration verification and limit results to published
     await owner.query('CREATE ROLE owner_read LOGIN INHERIT; GRANT app_owner_read TO owner_read');
     const result = await applyDatabaseMigrations(owner);
     assert.deepEqual(result.applied.map(step => step.id), [
-      '0091_sop_entry_stop_batch', '0092_production_admin_query_policy',
+      '0091_sop_entry_stop_batch', '0092_production_admin_query_policy', '0093_access_query_plans', '0094_access_revision_json',
     ]);
     assert.equal((await owner.query("SELECT to_regclass('analytics.owner_published_wording') AS view")).rows[0].view, null);
 
@@ -136,7 +136,7 @@ test('owner views preserve migration verification and limit results to published
   }
 });
 
-test('known test samples remain writable when the exact catalogue advances from 90 to 92', { timeout: 60_000 }, async () => {
+test('known test samples remain writable when the exact catalogue advances from 90 to 94', { timeout: 60_000 }, async () => {
   const pg = new Pg15Harness();
   let owner;
   try {

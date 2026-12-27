@@ -67,10 +67,6 @@ export function canOpenSettings(snapshot: PageUseSnapshot): boolean {
   return canViewGrantSettings(snapshot) || canManageAccounts(snapshot);
 }
 
-export function canUploadSop(snapshot: PageUseSnapshot): boolean {
-  return snapshot.phase === 'ready' && snapshot.sop.state === 'open';
-}
-
 export function grantUse(
   capabilities: readonly { readonly mayAllocate: readonly string[] }[],
   recovery: string | null,

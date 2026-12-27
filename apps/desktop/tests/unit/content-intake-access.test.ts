@@ -1,9 +1,9 @@
 // @vitest-environment node
 import { expect, it, vi } from 'vitest';
 import type { components } from '@customer-agent/contracts';
-import { intakeAccessDenial, loadIntakeAccess } from '../../src/main/content-intake-access';
+import { loadIntakeAccess } from '../../src/main/content-intake-access';
 import { ProductHttpError } from '../../src/main/product-http';
-import type { IntakeUsageSession } from '../../src/main/content-intake-usage';
+import { intakeAccessDenial, type IntakeUsageSession } from '../../src/main/content-intake-usage';
 
 type C = components['schemas'];
 function fixture(count = 1) {

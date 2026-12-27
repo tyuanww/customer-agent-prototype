@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,7 +48,8 @@ async function fixture(noFaq = false) {
     risk: { policyVersion: 'risk-p1.1', level: 'critical', reasons: ['SYNTHETIC_EXPLICIT_CHANGE'], explicitDisableCount: 0,
       sameSourceDisabledLast24Hours: 0, evaluatedAt: new Date(at).toISOString() },
     confirmation: { evidenceVersion: 1, versionKind: 'opaque', versionValue: 'synthetic-explicit-source', acquisition: 'controlled-synthetic-export', objectSha256: 'b'.repeat(64) } };
-  const query = async (sql: string, values: readonly unknown[] = []) => {
+  const query = async (statement: Statement, values: readonly unknown[] = []) => {
+    const sql = queryText(statement);
     events.push({ sql, values });
     if (sql === 'SELECT clock_timestamp() AS time') return { rows: [{ time: new Date(at) }] };
     if (sql === 'SELECT clock_timestamp()::text AS at') return { rows: [{ at: new Date(at).toISOString() }] };

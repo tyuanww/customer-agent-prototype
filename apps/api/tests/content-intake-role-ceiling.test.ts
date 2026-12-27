@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import { describe, expect, it } from 'vitest';
 import { allocationKinds, previewGrants, recipientRoleAllows } from '../src/content-intake/authority.js';
 import { IntakeRejection, type IntakeTransaction, type Principal } from '../src/content-intake/transaction.js';
@@ -57,7 +58,8 @@ describe('content intake role ceiling', () => {
     const client = (issuerRole: Principal['role'], recipientRole: Principal['role'], recipientId: string): IntakeTransaction => ({
       validUntil() {},
       beforeCommit() {},
-      query: (async (sql: string, params?: unknown[]) => {
+      query: (async (statement: Statement, params?: unknown[]) => {
+        const sql = queryText(statement);
         if (sql.includes('policy_versions')) return { rows: [{ version: '1' }] };
         if (['SELECT clock_timestamp() AS at', 'SELECT clock_timestamp() AS time'].includes(sql.trim())) return { rows: [{ at: new Date(now), time: new Date(now) }] };
         if (sql.includes('content_intake.authorization_sources')) return { rows: [{ source_id: 'source-a' }] };
