@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
-import type { Pool, PoolClient, QueryResultRow } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { AuthenticatedUser } from './auth-service.js';
-import { mapDatabaseContractError } from './database-contract-errors.js';
+import { mapDatabaseContractError, sourceRefusalNotice } from './database-contract-errors.js';
 import type { PreparedIdempotencyHashes } from './idempotency.js';
+import { claimIdempotency } from './repository/idempotency.js';
 import type { OperationFailureReason, OperationResult } from './operation-result.js';
 import {
   createApiRuntimeDiagnostic,
@@ -56,39 +57,11 @@ export type EventRepository = Readonly<{
 
 type EventPool = Pick<Pool, 'connect'>;
 
-interface IdempotencyRow extends QueryResultRow {
-  action: 'miss' | 'proceed' | 'replay' | 'conflict';
-  status_code: number | null;
-  response_body: unknown;
-  detail: string;
-  lease_version?: string | number;
-}
-
-type ClaimedIdempotency =
-  | Readonly<{ action: 'proceed'; leaseVersion: string | number; requestHash: string; version: string }>
-  | Readonly<{ action: 'replay'; responseBody: unknown }>
-  | Readonly<{ action: 'conflict' }>
-  | Readonly<{ action: 'failure'; code: 'INTERNAL' | 'OVERLOADED' }>;
-
 const SEARCH_SCOPE = '/v1/search';
 const ADOPTION_SCOPE = '/v1/events/adoption';
 const ESCALATION_SCOPE = '/v1/events/escalate';
-const IDEMPOTENCY_LEASE_SECONDS = 60;
 
 type FailureCode = Exclude<OperationResult<never>, { ok: true }>['code'];
-
-const REFUSAL_SENTENCES = new Set([
-  '没有权限，请找人开通。',
-  '资料资格过期了，请稍后重试。',
-]);
-
-/** The two source-set refusals arrive as ZA005 with the sentence in MESSAGE and a DETAIL
- * that does not distinguish them, so they are recognised by their text. */
-function noticeOf(error: unknown): string | undefined {
-  if (error === null || typeof error !== 'object') return undefined;
-  const message = String(Reflect.get(error, 'message') ?? '');
-  return REFUSAL_SENTENCES.has(message) ? message : undefined;
-}
 
 function failure(
   code: FailureCode,
@@ -145,66 +118,6 @@ function replayResponse<T extends 'SearchResponse' | 'AdoptionEventResponse' | '
   } catch {
     return null;
   }
-}
-
-async function claimIdempotency(
-  client: PoolClient,
-  scope: string,
-  key: string,
-  userId: string,
-  hashes: PreparedIdempotencyHashes,
-  leaseOwner: string,
-): Promise<ClaimedIdempotency> {
-  const versionResult = await client.query<{ version: string | null }>(
-    'SELECT public.idempotency_request_hash_version($1, $2, $3) AS version',
-    [scope, key, userId],
-  );
-  const version = versionResult.rows[0]?.version ?? hashes.currentVersion;
-  const requestHash = hashes.hashes[version];
-  if (requestHash === undefined) return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-
-  const lookup = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_lookup($1, $2, $3, $4, $5)',
-    [scope, key, userId, requestHash, version],
-  );
-  const lookupRow = lookup.rows[0];
-  if (lookupRow?.action === 'replay') {
-    return Object.freeze({ action: 'replay', responseBody: lookupRow.response_body });
-  }
-  if (lookupRow?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-
-  const claimed = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_claim($1, $2, $3, $4, $5, $6, $7)',
-    [scope, key, userId, requestHash, version, leaseOwner, IDEMPOTENCY_LEASE_SECONDS],
-  );
-  const row = claimed.rows[0];
-  if (row?.action === 'replay') {
-    return Object.freeze({ action: 'replay', responseBody: row.response_body });
-  }
-  if (row?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-  if (row?.action !== 'proceed' || row.lease_version === undefined) {
-    return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-  }
-  return Object.freeze({
-    action: 'proceed',
-    leaseVersion: row.lease_version,
-    requestHash,
-    version,
-  });
-}
-
-async function completeIdempotency(
-  client: PoolClient,
-  scope: string,
-  key: string,
-  leaseOwner: string,
-  leaseVersion: string | number,
-  response: unknown,
-): Promise<void> {
-  await client.query(
-    'SELECT public.idempotency_complete($1, $2, $3, $4, 200, $5::jsonb, TRUE)',
-    [scope, key, leaseOwner, leaseVersion, JSON.stringify(response)],
-  );
 }
 
 async function readQueryOwnership(
@@ -385,14 +298,7 @@ export function createEventRepository(
             productContextRef: request.search.productContextRef,
             candidates: search.candidates,
           });
-          await completeIdempotency(
-            client,
-            SEARCH_SCOPE,
-            request.queryId,
-            leaseOwner,
-            claim.leaseVersion,
-            searchResponse,
-          );
+          await claim.complete(200, searchResponse);
           // From this point a transport error can mean COMMIT succeeded on the
           // server. Never describe that ambiguous outcome as a zero-write result.
           allowStatelessFallback = false;
@@ -414,7 +320,7 @@ export function createEventRepository(
         } else {
           // A source-set refusal is not a source-gate denial: it says the caller may not read
           // anything, and it carries its own sentence past the generic forbidden copy.
-          const notice = noticeOf(error);
+          const notice = sourceRefusalNotice(error);
           if (notice !== undefined) {
             releaseAsBroken = !(await rollback(client));
             return failure('FORBIDDEN', notice);
@@ -527,14 +433,7 @@ export function createEventRepository(
           ok: true,
           query_id: request.event.query_id,
         });
-        await completeIdempotency(
-          client,
-          ADOPTION_SCOPE,
-          request.idempotencyKey,
-          leaseOwner,
-          claim.leaseVersion,
-          response,
-        );
+        await claim.complete(200, response);
         await client.query('COMMIT');
         return Object.freeze({ ok: true, response });
       } catch (error: unknown) {
@@ -609,14 +508,7 @@ export function createEventRepository(
           query_id: request.event.query_id,
           action: request.event.action,
         });
-        await completeIdempotency(
-          client,
-          ESCALATION_SCOPE,
-          request.idempotencyKey,
-          leaseOwner,
-          claim.leaseVersion,
-          response,
-        );
+        await claim.complete(200, response);
         await client.query('COMMIT');
         return Object.freeze({ ok: true, response });
       } catch (error: unknown) {

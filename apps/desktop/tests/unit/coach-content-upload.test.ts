@@ -1,11 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { DASHBOARD_MANIFEST } from '../fixtures/dashboard-manifest';
 import {
-  COACH_UPLOAD_MAX_BYTES,
   COACH_UPLOAD_MAX_ROWS,
   parseCoachUploadCsv,
-  readCoachUploadFile,
-} from '../../src/renderer/features/dashboard/coach-content-upload';
+} from '../../src/shared/coach-content-upload';
 
 describe('coach content upload parser', () => {
   it('parses the compile-time demo csv into scene/script staged rows', () => {
@@ -135,53 +133,6 @@ describe('coach content upload parser', () => {
     });
   });
 
-  it('reads csv and csv-shaped xlsx files in the renderer without treating zip workbooks as staged', async () => {
-    const csv = await readCoachUploadFile(new File(
-      ['scene,step\n用量确认,先确认版本\n'],
-      'draft.csv',
-      { type: 'text/csv' },
-    ));
-    expect(csv).toMatchObject({
-      ok: true,
-      sourceName: 'draft.csv',
-      rows: [{ scene: '用量确认', script: '先确认版本' }],
-    });
-
-    const xlsxText = await readCoachUploadFile(new File(
-      ['scene,script\n满赠说明,不承诺库存\n'],
-      'draft.xlsx',
-      { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
-    ));
-    expect(xlsxText).toMatchObject({
-      ok: true,
-      sourceName: 'draft.xlsx',
-      rows: [{ scene: '满赠说明', script: '不承诺库存' }],
-    });
-
-    const zip = await readCoachUploadFile(new File(
-      [new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00])],
-      'workbook.xlsx',
-      { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
-    ));
-    expect(zip).toMatchObject({ ok: false, code: 'binary-workbook' });
-    if (zip.ok) return;
-    expect(zip.message).toContain('这个 Excel 现在打不开');
-
-    const huge = await readCoachUploadFile(new File(
-      ['x'.repeat(COACH_UPLOAD_MAX_BYTES + 1)],
-      'huge.csv',
-      { type: 'text/csv' },
-    ));
-    expect(huge).toMatchObject({ ok: false, code: 'too-large' });
-    if (huge.ok) return;
-    expect(huge.message).toContain('10MiB');
-
-    const other = await readCoachUploadFile(new File(['scene,step\nA,B\n'], 'notes.txt'));
-    expect(other).toMatchObject({ ok: false, code: 'unsupported-type' });
-    if (other.ok) return;
-    expect(other.message).toContain('请重新选择表格文件');
-  });
-
   it('maps 活动/产品 filenames, chinese domain cells, 分类 fallback, and product=shortcut', () => {
     const campaign = parseCoachUploadCsv('快捷短语,产品话术\n满赠,不承诺库存\n', '【活动】MENOKIN话术.xlsx');
     expect(campaign).toMatchObject({
@@ -236,72 +187,5 @@ describe('coach content upload parser', () => {
     expect(allBad).toMatchObject({ ok: false, code: 'empty' });
     if (allBad.ok) return;
     expect(allBad.message).toContain('模板里不能出现的符号');
-  });
-
-  describe('readCoachUploadFile parseUpload bridge', () => {
-    afterEach(() => {
-      delete window.dashboardContent;
-    });
-
-    it('forwards zip xlsx to parseUpload and maps IPC failures onto coach codes', async () => {
-      const zipFile = () => new File(
-        [new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00])],
-        'faq.xlsx',
-        { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
-      );
-
-      window.dashboardContent = {
-        session: async () => ({ ok: true, enabled: true, signedIn: true, role: 'coach', displayName: '话术师', job: null }),
-        parseUpload: async () => ({
-          ok: true,
-          sourceName: 'faq.xlsx',
-          rows: [{ scene: '面膜紫适用人群', script: '亲亲这是话术', domain: 'product' as const }],
-          csvText: 'scene,script,domain\n面膜紫适用人群,亲亲这是话术,product',
-        }),
-        publishDraft: async () => ({ ok: false, code: 'UNAVAILABLE' as const, message: '服务暂不可用，请重试' }),
-        rollbackPrevious: async () => ({ ok: false, code: 'UNAVAILABLE' as const, message: '服务暂不可用，请重试' }),
-        cancelInFlight: async () => ({ ok: true as const }),
-      };
-      const ok = await readCoachUploadFile(zipFile());
-      expect(ok).toMatchObject({
-        ok: true,
-        sourceName: 'faq.xlsx',
-        rows: [{ scene: '面膜紫适用人群', script: '亲亲这是话术', domain: 'product' }],
-      });
-
-      window.dashboardContent.parseUpload = async () => ({
-        ok: false,
-        code: 'too-large',
-        message: '文件超过 10MiB。',
-      });
-      expect(await readCoachUploadFile(zipFile())).toMatchObject({ ok: false, code: 'too-large' });
-
-      window.dashboardContent.parseUpload = async () => ({
-        ok: false,
-        code: 'empty',
-        message: '没有可预览的数据行。',
-      });
-      expect(await readCoachUploadFile(zipFile())).toMatchObject({ ok: false, code: 'empty' });
-
-      window.dashboardContent.parseUpload = async () => ({
-        ok: false,
-        code: 'FORBIDDEN',
-        message: '当前身份不能执行此操作',
-      });
-      const forbidden = await readCoachUploadFile(zipFile());
-      expect(forbidden).toMatchObject({ ok: false, code: 'binary-workbook' });
-      if (forbidden.ok) return;
-      expect(forbidden.message).toBe('当前身份不能执行此操作');
-
-      window.dashboardContent.parseUpload = async () => ({
-        ok: true,
-        sourceName: 'faq.xlsx',
-        csvText: 'x',
-      } as never);
-      const malformed = await readCoachUploadFile(zipFile());
-      expect(malformed).toMatchObject({ ok: false, code: 'binary-workbook' });
-      if (malformed.ok) return;
-      expect(malformed.message).toContain('当前切片只在本页读取 CSV');
-    });
   });
 });

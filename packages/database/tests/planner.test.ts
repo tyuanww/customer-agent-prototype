@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { DatabaseMigrationError } from '../src/errors.js';
+import { expectedMigrationsAfter } from './support/approved-migrations.js';
 import { generatedMigrationCatalogue } from '../src/generated/migrations.generated.js';
 import {
   assertMigrationCatalogue,
@@ -73,7 +74,7 @@ describe('database migration planner', () => {
     const prior = generatedMigrationCatalogue.compatibility.priorReviewedUpgrades.at(-1)!;
     expect(prior.migrationCount).toBe(34);
     const prefix = deriveMigrationStatus(generatedMigrationCatalogue.migrations.slice(0,34).map((_,index)=>ledgerRow(index)),generatedMigrationCatalogue);
-    expect(prefix.pending.map(m=>m.id)).toEqual(['0035_intake_legacy_check_acl_v1_25', '0036_intake_sop_v1_26', '0037_menokin_source_registration', '0038_menokin_sop_domain_v1_27', '0039_menokin_sop_stage_media', '0040_intake_repair_successor_v1_28', '0041_intake_readiness_v1_29', '0042_intake_occupied_domain_publish', '0043_intake_publish_default_tenant', '0044_intake_role_defaults', '0045_feishu_agent_admit', '0046_project_feishu_roster', '0047_roster_query_signer', '0048_roster_store_set', '0049_roster_lifecycle', '0050_authorization_sources', '0051_publish_source_set', '0052_import_source_set', '0053_search_source_set', '0054_legacy_batch_owner_only', '0055_grant_steward_required', '0056_cancel_import_owner_only', '0057_role_ceiling', '0058_grant_steward_no_restore', '0059_query_grant_restamp', '0060_grant_issuer_authority', '0061_sop_entry_code_identity', '0062_store_set_authority_retention', '0063_store_set_keep_members_boundary', '0064_roster_query_requires_reader', '0065_legacy_orphan_fk_not_valid', '0066_policy_version_restamp', '0067_inaccuracy_outcome', '0068_seat_lifecycle', '0069_feishu_login_link', '0070_analytics_question_v1', '0071_analytics_runtime_execute', '0072_seat_post_grants', '0073_feishu_query_grant', '0074_authorization_deadline_engineer', '0075_authorization_deadline_source_null', '0076_authorization_decision', '0077_manual_identity_grants', '0078_seat_manual_grants', '0079_directory_identity_activity', '0080_bind_import_batch_tenant', '0081_require_import_batch_principal', '0082_access_evaluator', '0083_sop_pipeline_projection', '0084_sop_unified_storage', '0085_sop_unified_lifecycle', '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle', '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy']);
+    expect(prefix.pending.map(m=>m.id)).toEqual(expectedMigrationsAfter(34));
     for (const change of [{ sourceSchemaSha256: 'f'.repeat(64) }, { contractSetId: generatedMigrationCatalogue.contractSetId }, { migrationCount: generatedMigrationCatalogue.migrations.length + 1 }]) {
       const invalid = { ...generatedMigrationCatalogue, compatibility: { ...generatedMigrationCatalogue.compatibility,
         priorReviewedUpgrades: [...generatedMigrationCatalogue.compatibility.priorReviewedUpgrades.slice(0, -1), { ...prior, ...change }] } };
@@ -210,6 +211,18 @@ describe('database migration planner', () => {
     expect(() => assertMigrationCatalogue(driftedCatalogue)).toThrow(/Frozen occupied-domain migration 0042 drifted/);
   });
 
+  it('rejects reuse of the old additive contract in place of any successor from 0040 onward', () => {
+    const { migrations, compatibility } = generatedMigrationCatalogue;
+    const additive = compatibility.additiveSuccessor;
+    if (!additive) throw new Error('Missing additive predecessor');
+    for (const migration of migrations.slice(39)) {
+      const replacement = { ...migration, ...additive, id: migration.id + '_replacement' };
+      const prefix = [...migrations.slice(0, migration.position - 1), replacement];
+      expect(() => assertMigrationCatalogue({ ...generatedMigrationCatalogue, migrations: prefix }))
+        .toThrow(DatabaseMigrationError);
+    }
+  });
+
   it('rejects an interrupted successor suffix', () => {
     const migrations = generatedMigrationCatalogue.migrations.map((migration, index) => (
       index === 47 ? { ...migration, id: '0048_roster_store_set_gap' } : migration
@@ -228,18 +241,7 @@ describe('database migration planner', () => {
     const status = deriveMigrationStatus(baselineRows, generatedMigrationCatalogue);
 
     expect(status.state).toBe('PARTIAL');
-    expect(status.pending.map(({ id }) => id)).toEqual([
-      '0010_search_projection_v1_13',
-      '0011_search_no_hit_context_v1_14',
-      '0012_owner_acceptance_v1_15',
-        '0013_backend_identity_content_v1_16',
-      '0014_release_deferred_guard_v1_17',
-      '0015_ops_loop_v1_18',
-      '0016_office_owner_publish',
-      '0017_rollback_previous_target',
-      '0018_owner_read_views',
-      '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', '0036_intake_sop_v1_26', '0037_menokin_source_registration', '0038_menokin_sop_domain_v1_27', '0039_menokin_sop_stage_media', '0040_intake_repair_successor_v1_28', '0041_intake_readiness_v1_29', '0042_intake_occupied_domain_publish', '0043_intake_publish_default_tenant', '0044_intake_role_defaults', '0045_feishu_agent_admit', '0046_project_feishu_roster', '0047_roster_query_signer', '0048_roster_store_set', '0049_roster_lifecycle', '0050_authorization_sources', '0051_publish_source_set', '0052_import_source_set', '0053_search_source_set', '0054_legacy_batch_owner_only', '0055_grant_steward_required', '0056_cancel_import_owner_only', '0057_role_ceiling', '0058_grant_steward_no_restore', '0059_query_grant_restamp', '0060_grant_issuer_authority', '0061_sop_entry_code_identity', '0062_store_set_authority_retention', '0063_store_set_keep_members_boundary', '0064_roster_query_requires_reader', '0065_legacy_orphan_fk_not_valid', '0066_policy_version_restamp', '0067_inaccuracy_outcome', '0068_seat_lifecycle', '0069_feishu_login_link', '0070_analytics_question_v1', '0071_analytics_runtime_execute', '0072_seat_post_grants', '0073_feishu_query_grant', '0074_authorization_deadline_engineer', '0075_authorization_deadline_source_null', '0076_authorization_decision', '0077_manual_identity_grants', '0078_seat_manual_grants', '0079_directory_identity_activity', '0080_bind_import_batch_tenant', '0081_require_import_batch_principal', '0082_access_evaluator', '0083_sop_pipeline_projection', '0084_sop_unified_storage', '0085_sop_unified_lifecycle', '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle', '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy',
-    ]);
+    expect(status.pending.map(({ id }) => id)).toEqual(expectedMigrationsAfter(9));
     expect(status.applied.every(({ contractSetId }) => contractSetId.includes('schema-1.12-'))).toBe(true);
   });
 

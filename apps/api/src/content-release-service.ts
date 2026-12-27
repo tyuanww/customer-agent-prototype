@@ -3,14 +3,17 @@ import { Pool, type PoolClient, type QueryResultRow } from 'pg';
 import { parseContractSchema, type components } from '@customer-agent/contracts';
 import type { AuthenticatedUser } from './auth-service.js';
 import { mayOperateLegacyContentBatch } from './content-batch-admission.js';
-import { mapDatabaseContractError } from './database-contract-errors.js';
+import { mapDatabaseContractError, sourceRefusalNotice } from './database-contract-errors.js';
 import { hmacSafeValue, prepareIdempotencyHashes, type PreparedIdempotencyHashes } from './idempotency.js';
+import { claimIdempotency } from './repository/idempotency.js';
 import type { OperationFailureCode } from './operation-result.js';
 import {
   createApiRuntimeDiagnostic,
+  reportDatabaseIdleClientFailure,
   type ApiRuntimeDiagnosticSink,
 } from './runtime-diagnostics.js';
 import type { ApiDatabaseBootstrapConfig, ApiHmacKeyRing } from './runtime-config.js';
+import { apiPoolOptions } from './database-pool.js';
 
 type PublishRequest = components['schemas']['PublishRequest'];
 type PublishResponse = components['schemas']['PublishResponse'];
@@ -51,12 +54,6 @@ export type ContentReleaseService = Readonly<{
   close: () => Promise<void>;
 }>;
 
-interface IdempotencyRow extends QueryResultRow {
-  action: 'miss' | 'proceed' | 'replay' | 'conflict';
-  response_body: unknown;
-  lease_version?: string | number;
-}
-
 interface PublishRow extends QueryResultRow {
   release_id: string;
   release_seq: string | number;
@@ -84,7 +81,6 @@ class PreviousReleaseMissingError extends Error {
     this.name = 'PreviousReleaseMissingError';
   }
 }
-const IDEMPOTENCY_LEASE_SECONDS = 60;
 const AUDITED = new Set<string>([
   'SOURCE_SET_INCOMPLETE',
   'SOURCE_BINDING_HASH_MISMATCH',
@@ -121,15 +117,9 @@ function sqlState(error: unknown): string {
   return String(Reflect.get(error, 'code') ?? '');
 }
 
-function noticeOf(error: unknown): string {
-  if (error === null || typeof error !== 'object') return '';
-  const message = String(Reflect.get(error, 'message') ?? '');
-  return message === '没有权限，请找人开通。' || message === '资料资格过期了，请稍后重试。' ? message : '';
-}
-
 function releaseFailure(error: unknown, commit: CommitCertainty): ContentReleaseFailure {
   if (error instanceof PreviousReleaseMissingError) return failure('NOT_FOUND', commit);
-  const notice = noticeOf(error);
+  const notice = sourceRefusalNotice(error);
   if (notice) return Object.freeze({ ok: false, code: 'FORBIDDEN', commit, notice });
   const detail = detailOf(error);
   if (FORBIDDEN_REASONS.has(detail) || sqlState(error) === 'ZA004') {
@@ -151,47 +141,6 @@ function releaseFailure(error: unknown, commit: CommitCertainty): ContentRelease
     return failure('VALIDATION', commit, detail as SourceContractReason);
   }
   return failure(mapDatabaseContractError(error), commit);
-}
-
-async function claimIdempotency(
-  client: PoolClient,
-  scope: string,
-  key: string,
-  userId: string,
-  hashes: PreparedIdempotencyHashes,
-  leaseOwner: string,
-): Promise<
-  | Readonly<{ action: 'proceed'; leaseVersion: string | number }>
-  | Readonly<{ action: 'replay'; responseBody: unknown }>
-  | Readonly<{ action: 'conflict' }>
-  | Readonly<{ action: 'failure'; code: 'INTERNAL' | 'OVERLOADED' }>
-> {
-  const versionResult = await client.query<{ version: string | null }>(
-    'SELECT public.idempotency_request_hash_version($1, $2, $3) AS version',
-    [scope, key, userId],
-  );
-  const version = versionResult.rows[0]?.version ?? hashes.currentVersion;
-  const requestHash = hashes.hashes[version];
-  if (requestHash === undefined) return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-  const lookup = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_lookup($1, $2, $3, $4, $5)',
-    [scope, key, userId, requestHash, version],
-  );
-  if (lookup.rows[0]?.action === 'replay') {
-    return Object.freeze({ action: 'replay', responseBody: lookup.rows[0].response_body });
-  }
-  if (lookup.rows[0]?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-  const claimed = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_claim($1, $2, $3, $4, $5, $6, $7)',
-    [scope, key, userId, requestHash, version, leaseOwner, IDEMPOTENCY_LEASE_SECONDS],
-  );
-  const row = claimed.rows[0];
-  if (row?.action === 'replay') return Object.freeze({ action: 'replay', responseBody: row.response_body });
-  if (row?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-  if (row?.action !== 'proceed' || row.lease_version === undefined) {
-    return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-  }
-  return Object.freeze({ action: 'proceed', leaseVersion: row.lease_version });
 }
 
 export function createContentReleaseServiceForPool(
@@ -305,10 +254,7 @@ export function createContentReleaseServiceForPool(
       }
       const row = await execute(client);
       const response = parse(row);
-      await client.query(
-        'SELECT public.idempotency_complete($1,$2,$3,$4,200,$5::jsonb,TRUE)',
-        [scope, idempotencyKey, leaseOwner, claim.leaseVersion, JSON.stringify(response)],
-      );
+      await claim.complete(200, response);
       try {
         await client.query('COMMIT');
       } catch (error) {
@@ -431,14 +377,14 @@ export function createContentReleaseService(
   idempotencyHmac: ApiHmacKeyRing,
   logHash: Readonly<{ version: string; key: string }>,
 ): ContentReleaseService {
-  return createContentReleaseServiceForPool(new Pool({
-    connectionString: config.connectionString,
-    max: config.poolMax,
-    connectionTimeoutMillis: config.connectionTimeoutMs,
+  const pool = new Pool({
+    ...apiPoolOptions(config),
     statement_timeout: 30_000,
     query_timeout: 30_000,
     idle_in_transaction_session_timeout: 10_000,
     application_name: 'cs-ai-synthetic-content-release',
     maxLifetimeSeconds: 300,
-  }), idempotencyHmac, logHash, true);
+  });
+  pool.on('error', reportDatabaseIdleClientFailure);
+  return createContentReleaseServiceForPool(pool, idempotencyHmac, logHash, true);
 }

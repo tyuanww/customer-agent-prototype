@@ -31,6 +31,11 @@ describe('window role routing', () => {
     expect(readRoleFromLocation('?role=nope')).toBe('query');
   });
 
+  it('does not eagerly load the workbench into the overlay renderer', () => {
+    expect(appSource).not.toContain("import { DashboardApp }");
+    expect(appSource).toContain("import('./DashboardApp')");
+  });
+
   it('does not eagerly load the login window into the overlay renderer', () => {
     expect(appSource).not.toContain("import { LoginApp }");
     expect(appSource).toContain("import('./LoginApp')");
@@ -39,7 +44,7 @@ describe('window role routing', () => {
   it('does not eagerly load the SOP window into the overlay renderer', () => {
     expect(appSource).not.toContain('import { SopApp }');
     expect(appSource).toContain("import('./SopApp')");
-    expect(appSource).toContain("resolved === 'sop'");
+    expect(appSource).toContain("role === 'sop'");
   });
 
   it('keeps Query free of the SOP tree fixture', () => {

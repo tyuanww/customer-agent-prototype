@@ -6,10 +6,12 @@ import {
   cosineSimilarity,
   countCoveringTerms,
   fuseReciprocalRanks,
+  prepareBm25,
   rankBm25,
   rankByCosine,
   rowIsAdmitted,
   takeUniqueByKey,
+  type Bm25Index,
 } from '../src/index.js';
 
 describe('character tokenizer', () => {
@@ -17,6 +19,7 @@ describe('character tokenizer', () => {
     expect(compactAlphanumeric('A-b Ｃ')).toBe('abc');
     expect(characterUnigramBigramTerms('Ab')).toEqual(['a', 'ab', 'b']);
     expect(characterUnigramBigramTerms('发-货')).toEqual(['发', '发货', '货']);
+    expect(characterUnigramBigramTerms('Ａ-𠀀!3')).toEqual(['a', 'a𠀀', '𠀀', '𠀀3', '3']);
     expect(characterUnigramBigramTerms('!!!')).toEqual([]);
   });
 });
@@ -61,6 +64,98 @@ describe('BM25', () => {
     expect(empty.size).toBe(1);
     expect(empty.documents).toEqual([]);
     expect(rankBm25(['a'], empty, { k1: 1.2, b: 0.75, fieldWeights: [] })).toEqual([]);
+  });
+});
+
+describe('prepared BM25', () => {
+  it('matches exact legacy scores and ranks with full-corpus statistics across eligibility masks', () => {
+    const documents = [
+      { id: 'title', fields: [{ name: 'title', text: 'alpha alpha beta' }] },
+      { id: 'body', fields: [{ name: 'body', text: 'beta gamma gamma alpha extra' }] },
+      { id: 'mixed', fields: [
+        { name: 'penalty', text: 'gamma alpha' },
+        { name: 'title', text: 'beta gamma alpha alpha' },
+        { name: 'body', text: 'gamma alpha beta' },
+        { name: 'title', text: 'gamma extra alpha delta delta' },
+      ] },
+      { id: 'other', fields: [
+        { name: 'body', text: 'beta' },
+        { name: 'ignored', text: 'alpha' },
+        { name: 'title', text: '' },
+      ] },
+      { id: 'empty', fields: [] },
+    ];
+    const tokenize = (text: string) => text.split(' ').filter(Boolean);
+    const index: Bm25Index = JSON.parse(JSON.stringify(buildBm25Index(documents, tokenize)));
+    expect(index.documentFrequency[0]).toStrictEqual({ field: 'title', terms: [
+      { term: 'alpha', count: 2 }, { term: 'beta', count: 2 }, { term: 'gamma', count: 1 },
+    ] });
+    expect(index.averageLength[0]).toStrictEqual({ field: 'title', length: 8 / 5 });
+    const parameters = {
+      k1: 1.2,
+      b: 0.75,
+      fieldWeights: [
+        { field: 'title', weight: 9 },
+        { field: 'title', weight: 2.5 },
+        { field: 'body', weight: 1.3 },
+        { field: 'penalty', weight: -0.6 },
+      ],
+    };
+    const prepared = prepareBm25(documents, tokenize, parameters);
+
+    for (const terms of [
+      ['gamma', 'beta', 'gamma', 'alpha', 'absent'],
+      ['alpha', 'beta', 'gamma'],
+      ['extra', 'delta'],
+      ['delta'],
+      ['absent'],
+      [],
+    ]) {
+      for (const mask of [
+        [true, true, true, true, true],
+        [false, true, true, false, true],
+        [true, false, false, true, false],
+        [false, false, false, false, false],
+      ]) {
+        const legacy = rankBm25(terms, {
+          ...index,
+          documents: index.documents.filter((_, documentIndex) => mask[documentIndex]),
+        }, parameters);
+        expect(prepared.rank(terms, (documentIndex) => mask[documentIndex] === true))
+          .toStrictEqual(legacy.map((hit) => ({
+            ...hit,
+            documentIndex: index.documents.findIndex((document) => document.id === hit.id),
+          })));
+      }
+    }
+  });
+
+  it('preserves original document positions for duplicate and collation-equivalent ids', () => {
+    const documents = ['é', 'e\u0301', 'é'].map((id) => ({
+      id,
+      fields: [{ name: 'title', text: 'match' }],
+    }));
+    const tokenize = (text: string) => [text];
+    const parameters = { k1: 1.2, b: 0.75, fieldWeights: [{ field: 'title', weight: 1 }] };
+    const prepared = prepareBm25(documents, tokenize, parameters);
+    const legacy = rankBm25(['match'], buildBm25Index(documents, tokenize), parameters);
+
+    expect(prepared.rank(['match'], () => true))
+      .toStrictEqual(legacy.map((hit, i) => ({ ...hit, documentIndex: i })));
+    expect(prepared.rank(['match'], (documentIndex) => documentIndex !== 1)
+      .map(({ documentIndex, rank }) => [documentIndex, rank]))
+      .toStrictEqual([[0, 1], [2, 2]]);
+  });
+
+  it('returns no hits for an empty index or unweighted fields', () => {
+    const parameters = { k1: 1.2, b: 0.75, fieldWeights: [] };
+    const documents = [
+      { id: 'a', fields: [{ name: 'title', text: 'match' }] },
+    ];
+    const tokenize = (text: string) => [text];
+    expect(prepareBm25(documents, tokenize, parameters).rank(['match'], () => true)).toStrictEqual([]);
+    expect(prepareBm25([], tokenize, parameters)
+      .rank(['match'], () => true)).toStrictEqual([]);
   });
 });
 

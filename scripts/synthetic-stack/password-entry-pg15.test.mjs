@@ -197,35 +197,32 @@ test('default lookup rejects unknown, disabled, role-mismatched and missing-post
 
 test('failed SET ROLE and unavailable profile/database fail closed without owner fallback', async () => {
   await owner.query('REVOKE intake_business FROM stack_intake_business');
-  try { assert.equal(await lookup('binding-master'), false); }
+  try { await assert.rejects(lookup('binding-master'), { code: '42501' }); }
   finally { await owner.query('GRANT intake_business TO stack_intake_business'); }
   assert.equal(await lookup('binding-master'), true);
   const saved = readFileSync(profileFile);
   try {
     rmSync(profileFile);
-    assert.equal(await lookup('binding-master'), false);
+    await assert.rejects(lookup('binding-master'), /unavailable/);
     writeFileSync(profileFile, JSON.stringify({ ...profile, databaseName: 'missing_password_test_database' }));
-    assert.equal(await lookup('binding-master'), false);
+    await assert.rejects(lookup('binding-master'), { code: '3D000' });
   } finally { writeFileSync(profileFile, saved); }
 });
 
 test('a late database reply denies password admission and a fresh lookup can succeed', async (t) => {
   const binding = seatBindingIdFor('normal');
   const query = Client.prototype.query;
-  let readError;
   const lateRead = t.mock.method(Client.prototype, 'query', function (sql, ...args) {
-    if (args[0]?.[0] !== binding) return query.call(this, sql, ...args);
+    if (args[0]?.[0]?.[0] !== binding) return query.call(this, sql, ...args);
     return (async () => {
       // Let the private fixture's bounded read outlast the client deadline.
       await query.call(this, 'SET statement_timeout = 6500');
-      try { await query.call(this, 'SELECT pg_sleep(4.6)'); }
-      catch (error) { readError = error.message; throw error; }
+      await query.call(this, 'SELECT pg_sleep(4.6)');
       return query.call(this, sql, ...args);
     })();
   });
   try {
-    assert.equal(await lookup(binding), false);
-    assert.equal(readError, 'Query read timeout');
+    await assert.rejects(lookup(binding), /Query read timeout/);
   } finally { lateRead.mock.restore(); }
   assert.equal(await lookup(binding), true);
 });

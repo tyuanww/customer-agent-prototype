@@ -1,3 +1,4 @@
+import { httpsOrigin } from './product-https-origin.ts';
 import { SOURCE_CONFIRMATION_HEADER } from '@customer-agent/content-intake';
 import { exactKeys, PRODUCT_ERRORS, type ProductErrorCode } from '../shared/product-session.ts';
 import { desktopFetch } from './desktop-fetch.ts';
@@ -17,32 +18,15 @@ export function loopbackOrigin(value: string): string {
   return url.origin;
 }
 
-function isPublicHostname(hostname: string): boolean {
-  if (hostname.length < 4 || hostname.length > 253) return false;
-  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return false;
-  if (hostname.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return false;
-  if (!hostname.includes('.')) return false;
-  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(hostname);
-}
-
 /** Loopback http://127.0.0.1:<port> or https://hostname (no userinfo, path, or non-443 port). */
 export function productOrigin(value: string): string {
-  try { return loopbackOrigin(value); } catch { /* try https */ }
-  let url: URL;
-  try { url = new URL(value); } catch { throw new ProductHttpError('VALIDATION'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
-    throw new ProductHttpError('VALIDATION');
-  }
-  if (url.pathname !== '/' && url.pathname !== '') throw new ProductHttpError('VALIDATION');
-  if (url.port && url.port !== '443') throw new ProductHttpError('VALIDATION');
-  if (!isPublicHostname(url.hostname)) throw new ProductHttpError('VALIDATION');
-  return url.origin;
+  return httpsOrigin(value) ?? loopbackOrigin(value);
 }
 export const SEAT_RESET_OPERATION_HEADER = 'x-seat-reset-operation';
 export const SEAT_SELF_PASSWORD_OPERATION_HEADER = 'x-seat-self-password-operation';
 const EXTRA_HEADERS = ['x-client-id', 'x-snapshot-lease', 'if-none-match', 'x-intake-contract-set', 'x-sop-continuation', 'idempotency-key', SOURCE_CONFIRMATION_HEADER, SEAT_RESET_OPERATION_HEADER, SEAT_SELF_PASSWORD_OPERATION_HEADER] as const;
 export type ProductRequestHeaders = Partial<Record<(typeof EXTRA_HEADERS)[number], string>>;
-export type ProductHttpResult = {
+type ProductHttpResult = {
   status: number; value: unknown;
   etag?: string; leaseToken?: string; leaseExpiresAt?: string; sourceConfirmation?: string;
 };

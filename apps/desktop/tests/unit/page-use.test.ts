@@ -200,6 +200,52 @@ it('keeps page-use channel literals identical in main and the dashboard preload'
   expect(preload).not.toContain('ipc-channels');
 });
 
+it('warms only intake settings at sign-in and still refreshes the catalog after a SOP write', async () => {
+  const { session } = intakePermissionsData(['query']);
+  const original = session.request.bind(session);
+  const requests: string[] = [];
+  vi.spyOn(session, 'request').mockImplementation(async (epoch, path, options) => {
+    requests.push(path);
+    if (path === '/v1/sop/catalog') throw new ProductHttpError('FORBIDDEN');
+    return original(epoch, path, options);
+  });
+  const reader = new PageUseReader(session as unknown as ProductSession, new ContentIntakePermissions(session));
+  try {
+    await vi.waitFor(() => expect(reader.current()).toMatchObject({
+      phase: 'ready', settings: { grants: { state: 'open' } }, sop: { state: 'closed' },
+    }));
+    expect(requests).toEqual(['/v1/access/settings']);
+    await reader.afterSopWrite(session.view().sessionEpoch, { ok: true });
+    expect(requests).toEqual(['/v1/access/settings', '/v1/sop/catalog']);
+    expect(reader.current()).toMatchObject({ sop: { state: 'closed' } });
+  } finally {
+    reader.dispose();
+  }
+});
+
+it('does not restore catalog content after a newer SOP write was denied', async () => {
+  const { session } = intakePermissionsData(['query']);
+  const original = session.request.bind(session);
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  vi.spyOn(session, 'request').mockImplementation(async (epoch, path, options) => {
+    if (path !== '/v1/sop/catalog') return original(epoch, path, options);
+    await pending;
+    return { value: { product_session_id: 'default', items: [] } };
+  });
+  const reader = new PageUseReader(session as unknown as ProductSession, new ContentIntakePermissions(session));
+  try {
+    const epoch = session.view().sessionEpoch;
+    const refresh = reader.afterSopWrite(epoch, { ok: true });
+    await reader.afterSopWrite(epoch, { ok: false, code: 'FORBIDDEN' });
+    finish();
+    await refresh;
+    expect(reader.current()).toMatchObject({ sop: { state: 'closed' } });
+  } finally {
+    reader.dispose();
+  }
+});
+
 it('does not write the previous person lists after the session epoch changes', async () => {
   const fixture = intakePermissionsData(['query']);
   let epoch = 1;

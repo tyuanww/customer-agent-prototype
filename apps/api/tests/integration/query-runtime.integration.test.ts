@@ -19,49 +19,13 @@ import {
   createPostgresQueryReleaseLoader,
 } from '../../src/integration/release.js';
 import { assembleTrace, serializeAssembledTrace } from '../../src/observability/index.js';
-import type { PreparedSearchOperation } from '../../src/search-routes.js';
+import { searchRequest } from './query-release.js';
 import { seedIntakeSyntheticHost } from '../support/intake-synthetic-seed.js';
 
 const enabled = process.env.CUSTOMER_AGENT_INT_API_PG15_INTEGRATION === '1';
 
-function request(queryText = '合成发货时效'): PreparedSearchOperation {
-  return {
-    actor: {
-      user_id: 'user-agent',
-      role: 'agent',
-      auth_mode: 'mock',
-    } as never,
-    requestId: 'pg15-request-001',
-    queryId: '10000000-0000-4000-8000-000000000001',
-    parentQueryId: null,
-    interactionReason: 'original',
-    collectionMode: 'synthetic',
-    detectedPlatform: 'qianniu',
-    platformSource: 'manual',
-    search: {
-      normalizedQuery: queryText,
-      platform: 'qianniu',
-      productContextType: null,
-      productContextRef: null,
-      topK: 3,
-    },
-    queryTextRedacted: queryText,
-    retainQueryText: false,
-    redactionPolicyVersion: 'synthetic-redaction-v1',
-    queryHash: 'a'.repeat(64),
-    queryHashKeyVersion: 'hmac-log-v1',
-    productContextRefHash: null,
-    requestHashes: {
-      currentVersion: 'hmac-idempotency-v1',
-      hashes: { 'hmac-idempotency-v1': 'b'.repeat(64) },
-    },
-    sourceDenial: {
-      denialKey: `sda_${'c'.repeat(64)}`,
-      actorSubjectHash: 'd'.repeat(64),
-      hashKeyVersion: 'hmac-log-v1',
-      diagnosticId: `diag_${'e'.repeat(32)}`,
-    },
-  };
+function request(text = '合成发货时效') {
+  return searchRequest(text, 'user-agent', 'manual');
 }
 
 describe.runIf(enabled).sequential('INT-API query runtime PostgreSQL 15', () => {
@@ -69,7 +33,6 @@ describe.runIf(enabled).sequential('INT-API query runtime PostgreSQL 15', () => 
   let admin: Client;
   let business: IntakePurposePool;
   let usage: IntakePurposePool;
-  const observations: QueryObservation[] = [];
 
   beforeAll(async () => {
     harness = new Pg15Harness();
@@ -157,20 +120,30 @@ describe.runIf(enabled).sequential('INT-API query runtime PostgreSQL 15', () => 
     harness?.stop();
   }, 60_000);
 
-  it('prebuilds once, maps legacy ACL domains, and returns only the authorized source item', async () => {
-    const access = createPostgresAccessEvaluator(business);
-    const activationErrors: unknown[] = [];
+  async function initialize() {
+    const observations: QueryObservation[] = [];
+    const errors: unknown[] = [];
     const runtime = createApiQueryRuntime({
       loader: createPostgresQueryReleaseLoader(usage),
-      access,
+      access: createPostgresAccessEvaluator(business),
       observer: { record: (observation) => observations.push(observation) },
       currentRelease: createPostgresCurrentReleaseIdentityReader(usage),
-      onActivationFailure: (error) => activationErrors.push(error),
+      onActivationFailure: (error) => errors.push(error),
+      onObservationFailure: (error) => errors.push(error),
     });
+    const ready = await runtime.initialize();
+    expect(errors).toEqual([]);
+    expect(ready).toBe(true);
+    return { runtime, observations, errors };
+  }
 
-    const initialized = await runtime.initialize();
-    expect(activationErrors).toEqual([]);
-    expect(initialized).toBe(true);
+  it('preserves the canonical index hash across both source projections', async () => {
+    const data = await createPostgresQueryReleaseLoader(usage)();
+    expect(data?.snapshot.content.indexHash).toBe('b222ba2c095e8f34567b8c54bef46ca8d915adb4a18f6859fc75a2beb69b6247');
+  });
+
+  it('prebuilds once, maps legacy ACL domains, and returns only the authorized source item', async () => {
+    const { runtime, observations } = await initialize();
     const result = await runtime.search(request());
     expect(result).toMatchObject({
       ok: true,
@@ -237,26 +210,13 @@ describe.runIf(enabled).sequential('INT-API query runtime PostgreSQL 15', () => 
       await admin.query('ROLLBACK');
       throw error;
     }
-    const observations: QueryObservation[] = [];
-    const activationErrors: unknown[] = [];
-    const observationErrors: unknown[] = [];
-    const runtime = createApiQueryRuntime({
-      loader: createPostgresQueryReleaseLoader(usage),
-      access: createPostgresAccessEvaluator(business),
-      observer: { record: (observation) => observations.push(observation) },
-      currentRelease: createPostgresCurrentReleaseIdentityReader(usage),
-      onActivationFailure: (error) => activationErrors.push(error),
-      onObservationFailure: (error) => observationErrors.push(error),
-    });
-    const initialized = await runtime.initialize();
-    expect(activationErrors).toEqual([]);
-    expect(initialized).toBe(true);
+    const { runtime, observations, errors } = await initialize();
     await expect(runtime.search(request('过敏流程'))).resolves.toEqual({
       ok: false,
       code: 'OVERLOADED',
       reason: 'SOP_SEVERITY_ORDER_REQUIRED',
     });
-    expect(observationErrors).toEqual([]);
+    expect(errors).toEqual([]);
     expect(runtime.inspect().queryCount).toBe(0);
     expect(observations.at(-1)?.trace.kind).toBe('sop');
     const observation = observations.at(-1)!;
@@ -268,13 +228,8 @@ describe.runIf(enabled).sequential('INT-API query runtime PostgreSQL 15', () => 
   }, 60_000);
 
   it('fails closed instead of serving the cached release when current identity moves out of band', async () => {
-    const runtime = createApiQueryRuntime({
-      loader: createPostgresQueryReleaseLoader(usage),
-      access: createPostgresAccessEvaluator(business),
-      observer: { record: () => undefined },
-      currentRelease: createPostgresCurrentReleaseIdentityReader(usage),
-    });
-    await runtime.initialize();
+    const { runtime } = await initialize();
+    await expect(runtime.search(request())).resolves.toMatchObject({ ok: true, releaseId: 'rel_native_base' });
     await admin.query('BEGIN');
     try {
       await admin.query("SELECT set_config('app.publishing','on',true)");

@@ -6,6 +6,13 @@ it('reads the review port from the passed environment', () => {
   expect(reviewLoginPort({ CUSTOMER_AGENT_REVIEW_LOGIN_PORT: '43112' }, 43110)).toBe(43112);
   expect(reviewLoginPort({ CUSTOMER_AGENT_REVIEW_LOGIN_PORT: '43110' }, 43110)).toBeUndefined();
   expect(reviewLoginPort({ CUSTOMER_AGENT_REVIEW_LOGIN_PORT: '80' }, 43110)).toBeUndefined();
+  for (const port of ['43210', '043211']) {
+    expect(reviewLoginPort({ CUSTOMER_AGENT_REVIEW_LOGIN_PORT: port }, 43110)).toBeUndefined();
+  }
+});
+
+it.each([43210, 43211])('rejects direct review listener on %i', async port => {
+  await expect(startReviewLoginServer(() => Promise.reject(new Error()), port)).rejects.toThrow('Invalid review login port');
 });
 
 async function post(port: number, body: unknown): Promise<Response> {

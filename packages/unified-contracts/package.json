@@ -13,6 +13,11 @@
       "source": "./src/index.ts",
       "types": "./src/index.ts",
       "import": "./dist/index.js"
+    },
+    "./runtime-ports": {
+      "source": "./src/runtime-ports.ts",
+      "types": "./src/runtime-ports.ts",
+      "import": "./dist/runtime-ports.js"
     }
   },
   "scripts": {

@@ -6,6 +6,8 @@ export type IntakeQueryRow = {
   kind: 'intake'; key: string; rank: 1 | 2 | 3; title: string; answerText: string;
   applicabilityNote: string; riskNote: string; releaseId: string; validUntil: string;
 };
+/** Only a complete authorized FAQ snapshot with zero entries has emptyScope. */
+export type IntakeSearchOutcome = { rows: IntakeQueryRow[]; emptyScope?: never } | { rows: []; emptyScope: true };
 export type IntakeQuerySelection = { productIds: string[]; scenarioIds: string[] };
 export type IntakeQueryOption = { id: string; label: string };
 export type IntakeQueryConditions = IntakeQuerySelection & { products: IntakeQueryOption[]; scenarios: IntakeQueryOption[] };
@@ -121,7 +123,10 @@ export function isIntakeContextResult(value: unknown): value is IntakeQueryResul
     && (value.validUntil === null || (typeof value.validUntil === 'string' && Number.isFinite(Date.parse(value.validUntil))))
     && (value.shopId === null || (isIntakeText(value.shopId) && value.shops.includes(value.shopId))));
 }
-export function isIntakeSearchResult(value: unknown): value is IntakeQueryResult<{ rows: IntakeQueryRow[] }> {
+export function isIntakeSearchResult(value: unknown): value is IntakeQueryResult<IntakeSearchOutcome> {
+  if (exactKeys(value, ['ok', 'rows', 'emptyScope'])) {
+    return value.ok === true && value.emptyScope === true && Array.isArray(value.rows) && value.rows.length === 0;
+  }
   return isIntakeFailure(value) || (exactKeys(value, ['ok', 'rows']) && value.ok === true && Array.isArray(value.rows)
     && value.rows.length <= 3 && new Set(value.rows.map(r => r?.key)).size === value.rows.length
     && value.rows.every((r: unknown, i: number) => exactKeys(r,
@@ -136,7 +141,7 @@ export type IntakeQueryApi = {
   access(): Promise<IntakeQueryResult<IntakeQueryView>>;
   selectShop(request: { shopId: string }): Promise<IntakeQueryResult<IntakeQueryView>>;
   selectConditions(request: IntakeQueryConditionRequest): Promise<IntakeQueryResult<IntakeQueryView>>;
-  search(request: { queryText: string; contextId: string }): Promise<IntakeQueryResult<{ rows: IntakeQueryRow[] }>>;
+  search(request: { queryText: string; contextId: string }): Promise<IntakeQueryResult<IntakeSearchOutcome>>;
   copy(request: { key: string }): Promise<IntakeQueryResult<{ copied: true }>>;
   /** A visibility handoff clears FAQ work without changing another SOP window's context. */
   cancel(reason?: 'overlay-handoff'): Promise<IntakeQueryResult<{ cancelled: true }>>;

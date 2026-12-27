@@ -194,7 +194,7 @@ const report = {
     observationMode: 'pipeline and coordinator observations interleaved on one prepared index',
     text: 'synthetic Chinese shipping questions and answers',
   },
-  limiterReason: 'single-process Node.js CPU; no network, database, dense model, or external model work in the measured path; prepared BM25 scoring scans the eligible document view',
+  limiterReason: 'single-process Node.js CPU; no network, database, dense model, or external model work in the measured path; includes scope filtering, BM25 ranking and candidate selection',
   zeroPerQueryRebuild: scales.every((scale) => scale.indexBuilds === 1 && scale.perQueryRebuilds === 0),
   errorCount: scales.reduce((sum, scale) => sum + scale.errors, 0),
   scales,

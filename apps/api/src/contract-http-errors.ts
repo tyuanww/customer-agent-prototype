@@ -63,6 +63,18 @@ export function sendOverloaded(
   }));
 }
 
+export function sendRateLimited(reply: FastifyReply): FastifyReply {
+  reply.header('cache-control', 'no-store');
+  reply.header('retry-after', '1');
+  return reply.code(429).send(parseContractSchema('RateLimitedErrorEnvelope', {
+    error: {
+      code: 'RATE_LIMITED',
+      message: '请求过于频繁，请稍后重试',
+      details: { retry_after_sec: 1 },
+    },
+  }));
+}
+
 export function sendSourceGateNotReady(reply: FastifyReply): FastifyReply {
   reply.header('retry-after', '1');
   return reply.code(503).send(parseContractSchema('OverloadedErrorEnvelope', {

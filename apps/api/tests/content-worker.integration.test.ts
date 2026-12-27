@@ -2,7 +2,7 @@ import { createHash as sha } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { Client } from 'pg';
 import { applyDatabaseMigrations } from '@customer-agent/database';
@@ -12,6 +12,7 @@ import { createApiApp } from '../src/app.js';
 import { createContentImportService } from '../src/content-import-service.js';
 import { createContentObjectStore } from '../src/content-object-store.js';
 import { createContentReviewService } from '../src/content-review-service.js';
+import { workerTarget } from '../src/content-worker-readiness.js';
 import { createContentWorker } from '../src/content-worker.js';
 import { createMockAccessEvaluator } from '../src/access/evaluator.js';
 import { createProductAuthService } from '../src/product-auth-service.js';
@@ -247,9 +248,49 @@ describe.skipIf(!enabled)('content worker and restricted review', () => {
     expect(listed.json().items ?? []).toEqual([]);
   }, 60_000);
 
+  it('refuses the wrong database or a read-only role before touching a pending lease', async () => {
+    await importBatch('idem-t3-target');
+    const queue = async () => (await admin.query("SELECT * FROM public.outbox_jobs WHERE job_type='import_validate'")).rows;
+    const pending = await queue();
+    expect(pending).toMatchObject([{ status: 'pending', attempts: 0, lease_owner: null }]);
+    const owner = { data: harness.data, login: 't3_worker' };
+    const other = await harness.connect(harness.createDatabase('other').config);
+    const guarded = (stackTarget: string) => createContentWorker(
+      { connectionString: workerUrl, poolMax: 1, connectionTimeoutMs: 2000, readinessTimeoutMs: 3000 },
+      createContentObjectStore(storeRoot),
+      { stackTarget, intentTaxonomyVersion: INTENT.version, intentId: INTENT.id, reviewCommitment: REVIEW },
+    );
+    const wrong = guarded(await workerTarget(other, owner).finally(() => other.end()));
+    const target = await workerTarget(admin, owner);
+    try {
+      await expect(wrong.checkAccess()).rejects.toThrow('WORKER_TARGET_MISMATCH');
+      await expect(wrong.runOnce()).rejects.toThrow('WORKER_TARGET_MISMATCH');
+    } finally { await wrong.close(); }
+    await admin.query('ALTER ROLE t3_worker SET default_transaction_read_only=on');
+    const readOnly = guarded(target);
+    try {
+      await expect(readOnly.checkAccess()).rejects.toThrow('WORKER_ACCESS_UNAVAILABLE');
+      await expect(readOnly.runOnce()).rejects.toThrow('WORKER_ACCESS_UNAVAILABLE');
+    } finally {
+      await readOnly.close();
+      await admin.query('ALTER ROLE t3_worker RESET default_transaction_read_only');
+    }
+    const ready = guarded(target);
+    try {
+      await ready.checkAccess();
+      expect(await queue()).toEqual(pending);
+      expect(await ready.runOnce()).toBe('finished');
+    } finally { await ready.close(); }
+  });
+
   it('stages a claimed import without dual-review waits', async () => {
     const owner = await productToken('synthetic_lead');
     const batchId = await importBatch('idem-t3-1');
+    await admin.query('REVOKE app_backend_worker FROM t3_worker');
+    await expect(worker.checkAccess()).rejects.toThrow('WORKER_ROLE_INVALID');
+    await expect(worker.runOnce()).rejects.toThrow('WORKER_ROLE_INVALID');
+    await admin.query('GRANT app_backend_worker TO t3_worker');
+    await worker.checkAccess();
     expect(await worker.runOnce()).toBe('finished');
     const status = await app.inject({ url: `/v1/content/import/${batchId}`, headers: { authorization: `Bearer ${owner}` } });
     expect(status.json().status).toBe('staged');
@@ -270,6 +311,24 @@ describe.skipIf(!enabled)('content worker and restricted review', () => {
     });
     expect(cancelled.statusCode, cancelled.body).toBe(200);
     expect((await admin.query('SELECT status FROM public.import_batches WHERE import_batch_id=$1', [batchId])).rows[0].status).toBe('failed');
+  });
+
+  it('recovers the review queue after an idle database connection is closed', async () => {
+    const lead = await productToken('synthetic_lead');
+    const list = () => app.inject({ url: '/v1/admin/content/reviews', headers: { authorization: `Bearer ${lead}` } });
+    expect((await list()).statusCode).toBe(200);
+    const diagnostic = vi.spyOn(console, 'error');
+    try {
+      const killed = await admin.query(`SELECT pg_terminate_backend(pid, 3000) AS stopped
+        FROM pg_stat_activity WHERE datname=current_database() AND usename='t3_review' AND state='idle'`);
+      expect(killed.rows).toEqual([{ stopped: true }]);
+      await vi.waitFor(() => expect(diagnostic).toHaveBeenCalledWith(
+        expect.stringMatching(/^\[api\] diagnostic=DATABASE_IDLE_CLIENT_FAILED database_code=57P01 at=/u),
+      ));
+    } finally {
+      diagnostic.mockRestore();
+    }
+    expect((await list()).statusCode).toBe(200);
   });
 
   it('leaves the dual-review queue empty after org-reviewed staging', async () => {

@@ -17,7 +17,3 @@ export function readOperatorDisplayName(userId: string): string | null {
     return null;
   }
 }
-
-export function humanizeUserId(userId: string): string {
-  return userId.startsWith('usr_') ? userId.slice(4) : userId;
-}

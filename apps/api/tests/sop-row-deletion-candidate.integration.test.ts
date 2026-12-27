@@ -9,6 +9,7 @@ import { createSyntheticSopWorkbook, tryParseSopAsFaq } from '@customer-agent/co
 import { createContentObjectStore } from '../src/content-object-store.js';
 import { createContentIntakeService } from '../src/content-intake/service.js';
 import { createIntakePurposePool, type IntakePurposePool } from '../src/content-intake/runtime-pool.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { seedIntakeSyntheticHost } from './support/intake-synthetic-seed.js';
 import { createTrustedSopStage } from '../experiments/sop-row-deletion/trusted-stage.js';
 import { createSopRowDeletionCandidate, type DeleteSopRow } from '../experiments/sop-row-deletion/consumer.js';
@@ -121,15 +122,11 @@ describe.skipIf(!enabled)('Versioned SOP row deletion: actual PG15, restricted b
     let lose = true;
     const lossy: IntakePool = { async connect() {
       const c = await business.connect();
-      return new Proxy(c, { get(target, property) {
-        if (property === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (lose && sql === 'COMMIT') { lose = false; throw new Error('synthetic lost commit response'); }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(c, async (sql, run) => {
+        const result = await run();
+        if (lose && sql === 'COMMIT') { lose = false; throw new Error('synthetic lost commit response'); }
+        return result;
+      });
     } };
     const command = createSopRowDeletionCandidate(lossy, false), req = request('sop:过敏流程SOP:2');
     const previewBefore = listPreviews(key.candidateId, new Set(['source-sop']));
@@ -206,14 +203,13 @@ describe.skipIf(!enabled)('Versioned SOP row deletion: actual PG15, restricted b
   });
   it('rolls back text, media, version and receipt together if failure occurs after the function returns', async () => {
     const before = await state(), previews = [...listPreviews(key.candidateId, new Set(['source-sop']))];
-    const broken: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => {
-        const result = await target.query(sql, values);
+    const broken: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
+        const result = await run();
         if (sql.startsWith('SELECT content_intake.revise_unused_sop_row')) throw new Error('synthetic failure after deletion, before receipt');
         return result;
-      };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+      });
+    } };
     expect(await createSopRowDeletionCandidate(broken, false)(actor(), request('sop:过敏流程SOP:2'))).toMatchObject({ ok: false, commit: 'rolled_back' });
     expect(await state()).toEqual(before); expect(listPreviews(key.candidateId, new Set(['source-sop']))).toEqual(previews);
     expect((await admin.query('SELECT state FROM content_intake.sop_media_objects')).rows).toEqual([{ state: 'staged' }]);
@@ -235,20 +231,16 @@ describe.skipIf(!enabled)('Versioned SOP row deletion: actual PG15, restricted b
     const response = new Promise<void>(resolve => { releaseResponse = resolve; });
     const delayed: IntakePool = { async connect() {
       const c = await business.connect(); let staged = false;
-      return new Proxy(c, { get(target, property) {
-        if (property === 'query') return async (sql: string, values?: unknown[]) => {
-          const result = await target.query(sql, values);
-          if (sql.startsWith('SELECT content_intake.freeze_sop_parsed_candidate')) staged = true;
-          if (staged && sql === 'COMMIT') {
-            // The real database has committed and released its locks. Delay only
-            // this connection's response, not the SQL or a SELECT's result rows.
-            staged = false; signalCommitted(); await response;
-          }
-          return result;
-        };
-        const member: unknown = Reflect.get(target, property);
-        return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(c, async (sql, run) => {
+        const result = await run();
+        if (sql.startsWith('SELECT content_intake.freeze_sop_parsed_candidate')) staged = true;
+        if (staged && sql === 'COMMIT') {
+          // The real database has committed and released its locks. Delay only
+          // this connection's response, not the SQL or a SELECT's result rows.
+          staged = false; signalCommitted(); await response;
+        }
+        return result;
+      });
     } };
     const parsing = createTrustedSopStage(delayed, createContentObjectStore(path.join(pg.root, 'objects')), false)(actor(), job.jobId);
     try {

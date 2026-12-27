@@ -1,3 +1,4 @@
+import { feishuUserId, isFeishuOpenId } from './feishu-admit.js';
 import { IdentityFailure, type SyntheticIdentityProvider } from './product-auth-service.js';
 import { persistOperatorDisplayName } from './operator-display-names.js';
 import { forgetJobSnapshot, readFeishuJobSnapshot, rememberJobSnapshot } from './feishu-job-snapshot.js';
@@ -6,7 +7,6 @@ import { forgetJobSnapshot, readFeishuJobSnapshot, rememberJobSnapshot } from '.
 export const FEISHU_AUTHORIZE_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/authorize';
 export const FEISHU_TOKEN_URL = 'https://open.feishu.cn/open-apis/authen/v2/oauth/token';
 export const FEISHU_USER_INFO_URL = 'https://open.feishu.cn/open-apis/authen/v1/user_info';
-const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9]{6,64}$/;
 /** Feishu user_access_token JSON is often 1–2KB and can grow with scope; 4KB truncates a real receipt. */
 const MAX_BODY_BYTES = 32_768;
 const FEISHU_RESPONSE_HOSTS = new Set(['open.feishu.cn', 'accounts.feishu.cn']);
@@ -201,14 +201,14 @@ export function createFeishuIdentityProvider(
         const name = readDisplayName(userBody);
         if (name) {
           try {
-            persistOperatorDisplayName(`usr_${openId}`.slice(0, 128), name);
+            persistOperatorDisplayName(feishuUserId(openId), name);
           } catch (error) {
             // Display name is best-effort; a write failure must not fail login.
             const persistName = error instanceof Error ? error.name : 'unknown';
             console.info(`[api] operator display name persist failed: ${persistName}`);
           }
         }
-        return openId;
+        return { openId };
       } catch (error) {
         if (error instanceof IdentityFailure) throw error;
         console.info(`[api] feishu identity transport failed: ${transportLabel(error)}`);
@@ -242,7 +242,7 @@ function readOpenId(value: unknown): string | undefined {
     ? record.data as Record<string, unknown>
     : record;
   const openId = nested.open_id;
-  return typeof openId === 'string' && OPEN_ID_PATTERN.test(openId) ? openId : undefined;
+  return typeof openId === 'string' && isFeishuOpenId(openId) ? openId : undefined;
 }
 
 function readDisplayName(value: unknown): string | undefined {

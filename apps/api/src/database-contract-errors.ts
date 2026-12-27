@@ -45,3 +45,16 @@ export function mapDatabaseContractError(error: unknown): DatabaseContractFailur
   }
   return 'INTERNAL';
 }
+
+const REFUSAL_SENTENCES = new Set([
+  '没有权限，请找人开通。',
+  '资料资格过期了，请稍后重试。',
+]);
+
+/** The source set and the facts check raise ZA005 with their sentence in MESSAGE, while the
+ * DETAIL does not tell them apart. Recognising the text is the only way to keep it. */
+export function sourceRefusalNotice(error: unknown): string | undefined {
+  if (error === null || typeof error !== 'object') return undefined;
+  const message = String(Reflect.get(error, 'message') ?? '');
+  return REFUSAL_SENTENCES.has(message) ? message : undefined;
+}

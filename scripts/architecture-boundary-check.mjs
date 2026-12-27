@@ -21,7 +21,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
+const RENDERER_DIRECTORY = 'apps/desktop/src/renderer';
+const RENDERER_ENTRY = `${RENDERER_DIRECTORY}/main.tsx`;
+const RENDERER_INDEX = `${RENDERER_DIRECTORY}/index.html`;
+const RENDERER_RESOLVE_EXTENSIONS = ['.mjs', '.js', '.mts', '.ts', '.jsx', '.tsx'];
+const SOURCE_EXTENSIONS = new Set([...RENDERER_RESOLVE_EXTENSIONS, '.cjs', '.cts']);
+const TYPESCRIPT_EXTENSIONS = new Map([
+  ['.js', ['.ts', '.tsx', '.d.ts']],
+  ['.jsx', ['.tsx']],
+  ['.mjs', ['.mts', '.d.mts']],
+  ['.cjs', ['.cts', '.d.cts']],
+]);
 const SKIP_DIRECTORIES = new Set([
   'node_modules',
   'dist',
@@ -69,6 +79,10 @@ const D5_ADAPTER_PATHS = new Set([
 const FIX = Object.freeze({
   'renderer-no-privileged-import':
     '把 Electron、main、preload 和数据库访问留在 main。renderer 只通过已有的窄 preload API 取数。',
+  'renderer-entry-missing':
+    '恢复 index.html 所用的 renderer 入口，或在迁移入口时同步更新架构检查。',
+  'renderer-unreachable-module':
+    '接入实际使用该模块的产品入口，或删除模块。仅供测试使用的辅助代码放到 tests 目录。',
   'preload-no-generic-ipc':
     '不要把 send、on、invoke 或调用方传入的 channel 暴露给 renderer。channel 在 preload 内固定，对外只留具名窄方法。',
   'packages-no-app-dependency':
@@ -860,7 +874,8 @@ function collectSpecifiers(tokens) {
     if (token.value === 'import') {
       const next = tokens[index + 1];
       if (next?.value === '(' && tokens[index + 2]?.kind === 'string') {
-        specs.push({ specifier: tokens[index + 2].value, line: tokens[index + 2].line });
+        const argument = tokens[index + 2];
+        specs.push({ specifier: argument.value, line: argument.line, computed: ![')', ','].includes(tokens[index + 3]?.value) });
       } else if (next?.kind === 'string') {
         specs.push({ specifier: next.value, line: next.line });
       }
@@ -952,8 +967,11 @@ function moduleEdges(source, fromFile, projectRoot, aliases) {
   const edges = [];
   for (const spec of collectSpecifiers(tokens)) {
     const classified = classifySpecifier(fromFile, spec.specifier, projectRoot, aliases);
-    if (classified.kind === 'path') edges.push(edgeFromAbsolute(projectRoot, classified.absolute, spec.line, spec.specifier));
-    else edges.push({ line: spec.line, specifier: spec.specifier, relative: null, bare: classified.name });
+    if (classified.kind === 'path') {
+      edges.push({ ...edgeFromAbsolute(projectRoot, classified.absolute, spec.line, spec.specifier), computed: spec.computed });
+    } else {
+      edges.push({ line: spec.line, specifier: spec.specifier, relative: null, bare: classified.name });
+    }
   }
   for (const urlEdge of collectUrlEdges(tokens, fromFile)) {
     const absolute = fileURLToPath(urlEdge.href);
@@ -1012,7 +1030,7 @@ function sharedImportViolation(relativeFile, edge) {
     return violation(relativeFile, edge.line, 'shared-no-ui-runtime', `imports "${edge.bare}"`);
   }
   if (!edge.relative) return null;
-  if (isInside(edge.relative, 'apps/desktop/src/renderer')
+  if (isInside(edge.relative, RENDERER_DIRECTORY)
     || isInside(edge.relative, 'apps/desktop/src/main')
     || isInside(edge.relative, 'apps/desktop/src/preload')) {
     return violation(relativeFile, edge.line, 'shared-no-ui-runtime', `imports "${edge.specifier}" (${edge.relative})`);
@@ -1126,7 +1144,7 @@ function dependencyFieldViolations(relativeFile, manifest, mode, appNames, deskt
   return violations;
 }
 
-function checkSourceFile(absolute, projectRoot, aliases, appNames, desktopPackageName) {
+function checkSourceFile(absolute, projectRoot, aliases, appNames, desktopPackageName, rendererEdges) {
   const relativeFile = toPosixRelative(projectRoot, absolute);
   if (!relativeFile) return [];
   const source = readFileSync(absolute, 'utf8');
@@ -1147,6 +1165,7 @@ function checkSourceFile(absolute, projectRoot, aliases, appNames, desktopPackag
   const { tokens, edges } = moduleEdges(source, absolute, projectRoot, aliases);
   const violations = [];
   if (layer === 'renderer') {
+    rendererEdges.set(relativeFile, edges);
     for (const edge of edges) {
       const entry = rendererViolation(relativeFile, edge);
       if (entry) violations.push(entry);
@@ -1174,12 +1193,55 @@ function checkSourceFile(absolute, projectRoot, aliases, appNames, desktopPackag
 }
 
 function layerOf(relativeFile) {
-  if (isInside(relativeFile, 'apps/desktop/src/renderer')) return 'renderer';
+  if (isInside(relativeFile, RENDERER_DIRECTORY)) return 'renderer';
   if (isInside(relativeFile, 'apps/desktop/src/preload')) return 'preload';
   if (isInside(relativeFile, 'apps/desktop/src/shared')) return 'shared';
   if (isInside(relativeFile, 'packages')) return 'packages';
   if (isInside(relativeFile, 'apps/api')) return 'api';
   return null;
+}
+
+function resolveRendererModule(relative, rendererEdges) {
+  if (rendererEdges.has(relative)) return relative;
+  const extension = path.posix.extname(relative);
+  const stem = relative.slice(0, relative.length - extension.length);
+  for (const typedExtension of TYPESCRIPT_EXTENSIONS.get(extension) ?? []) {
+    const target = stem + typedExtension;
+    if (rendererEdges.has(target)) return target;
+  }
+  for (const base of [relative, `${relative}/index`]) {
+    for (const sourceExtension of RENDERER_RESOLVE_EXTENSIONS) {
+      const target = base + sourceExtension;
+      if (rendererEdges.has(target)) return target;
+    }
+    if (rendererEdges.has(`${base}.d.ts`)) return `${base}.d.ts`;
+  }
+  return null;
+}
+
+function checkRendererReachability(projectRoot, rendererEdges) {
+  if (!rendererEdges.has(RENDERER_ENTRY)) {
+    if (!existsSync(path.join(projectRoot, RENDERER_INDEX))
+      && !existsSync(path.join(projectRoot, 'apps/desktop/electron.vite.config.ts'))) return [];
+    return [violation(RENDERER_ENTRY, 1, 'renderer-entry-missing', `无法读取 renderer 生产入口 ${RENDERER_ENTRY}`)];
+  }
+
+  const reachable = new Set([RENDERER_ENTRY]);
+  for (const file of reachable) {
+    for (const { computed, relative } of rendererEdges.get(file)) {
+      if (computed || !relative || !isInside(relative, RENDERER_DIRECTORY)) continue;
+      const target = resolveRendererModule(relative, rendererEdges);
+      if (target) reachable.add(target);
+    }
+  }
+
+  const violations = [];
+  for (const file of rendererEdges.keys()) {
+    if (!reachable.has(file) && !/\.d\.[cm]?ts$/u.test(file)) {
+      violations.push(violation(file, 1, 'renderer-unreachable-module', `无法从 renderer 生产入口 ${RENDERER_ENTRY} 到达该模块`));
+    }
+  }
+  return violations;
 }
 
 function checkArchitecture({ projectRoot = repositoryRoot } = {}) {
@@ -1196,13 +1258,14 @@ function checkArchitecture({ projectRoot = repositoryRoot } = {}) {
   const appNames = readAppPackageNames(resolvedRoot, prelude);
   const desktopPackageName = readDesktopPackageName(resolvedRoot);
   const files = [];
-  for (const directory of ['apps/desktop/src/renderer', 'apps/desktop/src/preload', 'apps/desktop/src/shared', 'packages', 'apps/api']) {
+  for (const directory of [RENDERER_DIRECTORY, 'apps/desktop/src/preload', 'apps/desktop/src/shared', 'packages', 'apps/api']) {
     walkFiles(path.join(resolvedRoot, directory), resolvedRoot, files);
   }
   const violations = [...prelude];
+  const rendererEdges = new Map();
   for (const file of files) {
     try {
-      violations.push(...checkSourceFile(file, resolvedRoot, aliases, appNames, desktopPackageName));
+      violations.push(...checkSourceFile(file, resolvedRoot, aliases, appNames, desktopPackageName, rendererEdges));
     } catch (error) {
       const relativeFile = toPosixRelative(resolvedRoot, file) ?? file;
       violations.push(violation(
@@ -1213,6 +1276,7 @@ function checkArchitecture({ projectRoot = repositoryRoot } = {}) {
       ));
     }
   }
+  violations.push(...checkRendererReachability(resolvedRoot, rendererEdges));
   violations.sort((left, right) => left.file.localeCompare(right.file) || left.line - right.line || left.rule.localeCompare(right.rule));
   const unique = [];
   const seen = new Set();

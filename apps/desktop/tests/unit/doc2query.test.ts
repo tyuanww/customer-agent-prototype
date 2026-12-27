@@ -9,7 +9,8 @@ vi.mock('../../src/main/desktop-fetch', async (importOriginal) => ({
   electronNetFetch: () => null,
 }));
 import { createMinimaxQuestionGenerator, parseGeneratedQuestions } from '../../src/main/doc2query-generate';
-import { assertOffRepoIndexPath, enrichRetrievalIndex } from '../../src/main/retrieval-index-store';
+import { assertOffRepoIndexPath } from '../../src/main/retrieval-file';
+import { enrichRetrievalIndex } from '../../src/main/retrieval-index-store';
 import { mergeQuestions, normalizeQuestions } from '../../src/shared/doc2query';
 import { rankScripts, type RetrievalScript } from '../../src/shared/hybrid-retrieve';
 import {
@@ -149,7 +150,9 @@ describe('MiniMax Doc2Query', () => {
 describe('off-repo index enricher', () => {
   it('refuses to write an index inside the git worktree', () => {
     const repo = mkdtempSync(join(tmpdir(), 'doc2query-repo-'));
-    expect(() => assertOffRepoIndexPath(join(repo, 'retrieval-index.json'), repo)).toThrow(/outside the git worktree/);
+    for (const file of ['retrieval-index.json', join('..cache', 'retrieval-index.json')]) {
+      expect(() => assertOffRepoIndexPath(join(repo, file), repo)).toThrow(/outside the git worktree/);
+    }
   });
 
   it('fills questions atomically outside the repo and leaves existing rows intact', async () => {

@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +29,8 @@ async function fixture() {
   let reads = 0, selections = 0, transactionOpen = false;
   const controls = { deniedAfterRead: false, closed: false, expired: false, closeAfterRead: false,
     lateRead: false, loseReadCommit: false, changeBinding: false, wrongBytes: false, wrongMime: false };
-  const query = async (sql: string, params: readonly unknown[] = []) => {
+  const query = async (statement: Statement, params: readonly unknown[] = []) => {
+    const sql = queryText(statement);
     timeline.push(sql); values.push([...params]);
     if (sql.startsWith('BEGIN')) transactionOpen = true;
     if (sql === 'COMMIT' || sql === 'ROLLBACK') transactionOpen = false;

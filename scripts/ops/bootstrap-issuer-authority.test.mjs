@@ -643,7 +643,7 @@ test('the migration 91 database strands roots on policy 32 to 33 and the success
     await deniedUnchanged(client, command, /existing authority/);
 
     const upgraded = await applyDatabaseMigrations(client);
-    assert.deepEqual(upgraded.applied.map(migration => migration.id), ['0092_production_admin_query_policy']);
+    assert.deepEqual(upgraded.applied.map(migration => migration.id), ['0092_production_admin_query_policy', '0093_access_query_plans', '0094_access_revision_json']);
     const { rows: [{ allowed: helperAllowed }] } = await client.query(`SELECT has_function_privilege(
       'intake_business', 'content_intake.production_admin_query_roots(text,text,timestamptz)', 'EXECUTE') AS allowed`);
     assert.equal(helperAllowed, false);

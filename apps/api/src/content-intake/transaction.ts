@@ -86,8 +86,12 @@ function projectedPrincipal(row: PrincipalRow): Principal {
 /** Called under the content lock. */
 export async function principal(client: Queryable, selector: { userId: string } | { id: string }): Promise<Principal> {
   const byUser = 'userId' in selector;
-  const { rows } = await client.query<PrincipalRow>(`${principalProjection('content_intake.principals')}
-    WHERE ${byUser ? 'p.user_id' : 'p.principal_id'}=$1`, [byUser ? selector.userId : selector.id]);
+  const column = byUser ? 'user_id' : 'principal_id';
+  const { rows } = await client.query<PrincipalRow>({
+    name: `intake-principal-${column}`,
+    text: `${principalProjection('content_intake.principals')}
+    WHERE p.${column}=$1`,
+  }, [byUser ? selector.userId : selector.id]);
   if (!rows[0]) throw new IntakeRejection('SCOPE_DENIED', 'NOT_FOUND');
   return projectedPrincipal(rows[0]);
 }

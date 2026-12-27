@@ -1,5 +1,5 @@
 import type { Readable } from 'node:stream';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import {
   parseContractSchema,
   validateContractSchema,
@@ -7,9 +7,11 @@ import {
 } from '@customer-agent/contracts';
 import type { AuthService } from './auth-service.js';
 import { requestActor } from './access/context.js';
+import { idempotencyKey } from './request-boundary.js';
 import {
   sendForbiddenOrPolicyDenied,
   sendOverloaded,
+  sendRateLimited,
   sendUnauthorized,
   sendValidationError,
 } from './contract-http-errors.js';
@@ -36,29 +38,8 @@ function isCoachOrOwner(role: string): boolean {
   return role === 'coach' || role === 'owner';
 }
 
-function headerValue(value: string | readonly string[] | undefined): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function idempotencyKey(value: string | readonly string[] | undefined): string | null {
-  if (typeof value !== 'string' || value.length > 255 || value.trim().length === 0) return null;
-  return value;
-}
-
 function isId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 128;
-}
-
-function sendRateLimited(reply: FastifyReply): FastifyReply {
-  reply.header('cache-control', 'no-store');
-  reply.header('retry-after', '1');
-  return reply.code(429).send(parseContractSchema('RateLimitedErrorEnvelope', {
-    error: {
-      code: 'RATE_LIMITED',
-      message: '请求过于频繁，请稍后重试',
-      details: { retry_after_sec: 1 },
-    },
-  }));
 }
 
 async function readLimited(stream: Readable, maxBytes: number): Promise<Buffer | null> {
@@ -150,7 +131,7 @@ export function registerOpsLoopRoutes(
       return sendForbiddenOrPolicyDenied(reply, 'FORBIDDEN');
     }
     if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
-    const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+    const key = idempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const contract = validateContractSchema('InaccuracyReportRequest', request.body);
     if (!contract.ok) return sendValidationError(reply);
@@ -201,7 +182,7 @@ export function registerOpsLoopRoutes(
       if (actor === null) return sendUnauthorized(reply);
       if (!isCoachOrOwner(actor.role)) return sendForbiddenOrPolicyDenied(reply, 'FORBIDDEN');
       if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
-      const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+      const key = idempotencyKey(request.headers['idempotency-key']);
       if (key === null) return sendValidationError(reply);
       const contentType = request.headers['content-type'];
       if (typeof contentType !== 'string') return sendValidationError(reply);
@@ -235,7 +216,7 @@ export function registerOpsLoopRoutes(
     if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
     const nodeId = (request.params as { node_id?: unknown }).node_id;
     if (!isId(nodeId)) return sendValidationError(reply);
-    const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+    const key = idempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const contract = validateContractSchema('SopNodePatch', request.body);
     if (!contract.ok) return sendValidationError(reply);
@@ -276,7 +257,7 @@ export function registerOpsLoopRoutes(
     if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
     const nodeId = (request.params as { node_id?: unknown }).node_id;
     if (!isId(nodeId)) return sendValidationError(reply);
-    const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+    const key = idempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const contract = validateContractSchema('SopNodeDelete', request.body);
     if (!contract.ok) return sendValidationError(reply);
@@ -304,7 +285,7 @@ export function registerOpsLoopRoutes(
     if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
     const scriptId = (request.params as { script_id?: unknown }).script_id;
     if (!isId(scriptId)) return sendValidationError(reply);
-    const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+    const key = idempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const contract = validateContractSchema('ScriptPatchRequest', request.body);
     if (!contract.ok) return sendValidationError(reply);
@@ -345,7 +326,7 @@ export function registerOpsLoopRoutes(
     if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
     const scriptId = (request.params as { script_id?: unknown }).script_id;
     if (!isId(scriptId)) return sendValidationError(reply);
-    const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+    const key = idempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const contract = validateContractSchema('ScriptDeleteRequest', request.body);
     if (!contract.ok) return sendValidationError(reply);

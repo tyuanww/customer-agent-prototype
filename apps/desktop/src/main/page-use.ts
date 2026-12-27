@@ -189,39 +189,27 @@ export class PageUseReader {
     }
   }
 
-  async openSop(epoch: number): Promise<SopUse> {
+  async afterSopWrite(epoch: number, result: { ok: true } | { ok: false; code: string }): Promise<void> {
+    if (!this.sameEpoch(epoch)) return;
+    if (!result.ok) {
+      if (result.code === 'FORBIDDEN') {
+        this.commitSop(epoch, { state: 'closed' });
+      } else if (result.code === 'UNAVAILABLE' || result.code === 'OVERLOADED' || result.code === 'RATE_LIMITED') {
+        this.commitSop(epoch, { state: 'unavailable' });
+      }
+      return;
+    }
     const id = ++this.sopGeneration;
-    if (!this.sameEpoch(epoch)) return this.dropSop();
     let outcome: CatalogOutcome;
     try {
-      const result = await this.session.request(epoch, '/v1/sop/catalog', { maxResponseBytes: 1_048_576 });
-      outcome = { kind: 'ok', value: result.value };
+      const response = await this.session.request(epoch, '/v1/sop/catalog', { maxResponseBytes: 1_048_576 });
+      outcome = { kind: 'ok', value: response.value };
     } catch (error) {
       outcome = catalogOutcomeFromError(error);
     }
-    if (id !== this.sopGeneration || !this.sameEpoch(epoch)) return this.dropSop();
-    if (outcome.kind === 'unauthorized') {
-      this.becomeSignedOut();
-      return { state: 'closed' };
-    }
-    const next = sopUseFromCatalog(outcome);
-    this.commitSop(epoch, next);
-    return next;
-  }
-
-  async afterSopWrite(epoch: number, result: { ok: true } | { ok: false; code: string }): Promise<void> {
-    if (!this.sameEpoch(epoch)) return;
-    if (result.ok) {
-      await this.openSop(epoch);
-      return;
-    }
-    if (result.code === 'FORBIDDEN') {
-      this.commitSop(epoch, { state: 'closed' });
-      return;
-    }
-    if (result.code === 'UNAVAILABLE' || result.code === 'OVERLOADED' || result.code === 'RATE_LIMITED') {
-      this.commitSop(epoch, { state: 'unavailable' });
-    }
+    if (id !== this.sopGeneration || !this.sameEpoch(epoch)) return;
+    if (outcome.kind === 'unauthorized') this.becomeSignedOut();
+    else this.commitSop(epoch, sopUseFromCatalog(outcome));
   }
 
   async listSeats(epoch: number): Promise<SeatList | { readonly state: 'closed' }> {
@@ -264,11 +252,10 @@ export class PageUseReader {
       phase: 'ready',
       epoch: view.sessionEpoch,
       settings: pendingSettings(),
-      sop: { state: 'pending' },
+      sop: { state: 'closed' },
     };
     this.emit();
     void this.warmSettings(view.sessionEpoch);
-    void this.openSop(view.sessionEpoch);
   }
 
   private onPermissions(): void {
@@ -292,6 +279,7 @@ export class PageUseReader {
   }
 
   private becomeSignedOut(): void {
+    this.sopGeneration += 1;
     if (this.settingsExpiry) clearTimeout(this.settingsExpiry);
     this.settingsExpiry = null;
     this.openGate = null;
@@ -311,7 +299,7 @@ export class PageUseReader {
     this.armSettingsExpiry(epoch, settings);
     const sop = this.snapshot.phase === 'ready' && this.snapshot.epoch === epoch
       ? this.snapshot.sop
-      : { state: 'pending' as const };
+      : { state: 'closed' as const };
     this.snapshot = { phase: 'ready', epoch, settings, sop };
     this.emit();
   }
@@ -341,6 +329,7 @@ export class PageUseReader {
 
   private commitSop(epoch: number, sop: SopUse): void {
     if (!this.sameEpoch(epoch)) return;
+    this.sopGeneration += 1;
     const settings = this.snapshot.phase === 'ready' && this.snapshot.epoch === epoch
       ? this.snapshot.settings
       : pendingSettings();
@@ -356,16 +345,6 @@ export class PageUseReader {
     const snap = this.snapshot;
     if (snap.phase === 'ready' && snap.epoch === this.session.view().sessionEpoch) return snap.settings;
     return pendingSettings();
-  }
-
-  private dropSop(): SopUse {
-    if (!this.session.view().signedIn) {
-      if (this.snapshot.phase !== 'signed-out') this.becomeSignedOut();
-      return { state: 'pending' };
-    }
-    const snap = this.snapshot;
-    if (snap.phase === 'ready' && snap.epoch === this.session.view().sessionEpoch) return snap.sop;
-    return { state: 'pending' };
   }
 
   private abandonStale(id: number): SettingsUse {

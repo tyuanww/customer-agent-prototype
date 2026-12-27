@@ -184,21 +184,11 @@ export async function applyMigrationCatalogue(
       const closesLegacyChecks = migration.id === '0035_intake_legacy_check_acl_v1_25';
       const repairsSuccessor = migration.id === '0040_intake_repair_successor_v1_28';
       const readinessSuccessor = migration.id === '0041_intake_readiness_v1_29';
-      const occupiedDomain = migration.id === '0042_intake_occupied_domain_publish';
-      const defaultTenant = migration.id === '0043_intake_publish_default_tenant';
-      const directoryActivity = migration.id === '0079_directory_identity_activity';
-      const unifiedStorage = migration.id === '0084_sop_unified_storage';
-      const sopLifecycle = migration.id === '0085_sop_unified_lifecycle';
-      const sopQuery = migration.id === '0086_sop_unified_query';
-      const sopContinuation = migration.id === '0087_sop_unified_continuation';
-      const sopResource = migration.id === '0088_sop_resource_lifecycle';
-      const verifyExactPrefix = migration.id === '0091_sop_entry_stop_batch'
-        || migration.id === '0092_production_admin_query_policy';
-      const verifyInTransaction = closesLegacyChecks || repairsSuccessor || readinessSuccessor || occupiedDomain || defaultTenant || directoryActivity || unifiedStorage || sopLifecycle || sopQuery || sopContinuation || sopResource || verifyExactPrefix;
+      const checkReadiness = [42, 43, 79, 84, 85, 86, 87, 88].includes(migration.position);
+      const checkProductPrefix = migration.position >= 91;
+      const verifyInTransaction = closesLegacyChecks || repairsSuccessor || readinessSuccessor
+        || checkReadiness || checkProductPrefix;
       try {
-        // This grant-only successor requires a verified physical predecessor,
-        // not merely a matching ledger. Both audits share its ACL/ledger
-        // transaction so failed verification never commits partial authority.
         if (closesLegacyChecks) await verifyLegacyCheckPredecessor(client);
         if (repairsSuccessor) await verifyRepairPredecessor(client, catalogue);
         if (readinessSuccessor) {
@@ -206,23 +196,10 @@ export async function applyMigrationCatalogue(
             compatibility: { ...catalogue.compatibility, readinessSuccessor: null } };
           await verifyRepairSuccessor(client, repairPrefix);
         }
-        if (occupiedDomain) {
-          await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 41) });
+        if (checkReadiness) {
+          await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, migration.position - 1) });
         }
-        if (defaultTenant) {
-          await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 42) });
-        }
-        if (directoryActivity) {
-          await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 78) });
-        }
-        if (unifiedStorage) {
-          await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 83) });
-        }
-        if (sopLifecycle) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 84) });
-        if (sopQuery) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 85) });
-        if (sopContinuation) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 86) });
-        if (sopResource) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 87) });
-        if (verifyExactPrefix) await verifyMigrationPrefix(client, migration.position - 1);
+        if (checkProductPrefix) await verifyMigrationPrefix(client, migration.position - 1);
         const verifierSearchPath = verifyInTransaction
           ? (await client.query<{ search_path: string }>("SELECT current_setting('search_path') AS search_path")).rows[0]?.search_path
           : undefined;
@@ -250,16 +227,8 @@ export async function applyMigrationCatalogue(
           if (verifierSearchPath === undefined) throw new DatabaseMigrationError('MIGRATION_VERIFY_FAILED', 'Missing predecessor search path');
           await client.query("SELECT set_config('search_path', $1, true)", [verifierSearchPath]);
           if (repairsSuccessor) await verifyRepairSuccessor(client, catalogue);
-          else if (readinessSuccessor) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 41) });
-          else if (occupiedDomain) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 42) });
-          else if (defaultTenant) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 43) });
-          else if (unifiedStorage) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 84) });
-          else if (sopLifecycle) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 85) });
-          else if (sopQuery) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 86) });
-          else if (sopResource) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 88) });
-          else if (sopContinuation) await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 87) });
-          else if (directoryActivity) {
-            await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, 79) });
+          else if (readinessSuccessor || checkReadiness) {
+            await verifyReadinessSuccessor(client, { ...catalogue, migrations: catalogue.migrations.slice(0, migration.position) });
           }
           else await verifyMigrationPrefix(client, migration.position);
         }

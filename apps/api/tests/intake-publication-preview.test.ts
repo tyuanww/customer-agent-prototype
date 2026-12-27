@@ -1,3 +1,4 @@
+import { queryText, type Statement } from './support/intercept-query.js';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '@customer-agent/contracts';
@@ -40,7 +41,8 @@ function harness(mode: 'commit' | 'expire' | 'unknown-committed' | 'unknown-abse
     connectionCount++;
     if (connectionCount === 2 && replayOnSecondConnection) saved = { request_hash: hash, response: published, contract_view: 'legacy' };
     return {
-      async query(sql: string, values: unknown[] = []) {
+      async query(statement: Statement, values: unknown[] = []) {
+        const sql = queryText(statement);
         statements.push(sql);
         if (sql.startsWith('BEGIN')) { publishing = false; expire = false; pending = undefined; }
         if (sql.includes('clock_timestamp() AS time')) return { rows: [{ time: new Date(now) }] };

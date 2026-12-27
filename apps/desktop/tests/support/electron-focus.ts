@@ -2,7 +2,7 @@ import { expect, type ElectronApplication, type Page } from '@playwright/test';
 
 export async function waitForFocusedWindow(
   app: ElectronApplication,
-  role: 'dashboard' | 'query',
+  role: 'dashboard' | 'query' | 'login',
 ): Promise<void> {
   await expect.poll(() => app.evaluate(({ BrowserWindow }, expectedRole) => {
     const target = BrowserWindow.getAllWindows().find((window) => (

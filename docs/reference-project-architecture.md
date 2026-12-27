@@ -1,40 +1,32 @@
 # 项目架构与目录边界
 
-本页说明产品仓当前模块职责、运行时边界和文件归属。它描述当前代码，不等于生产架构已经完成；仓库身份和产品化生命周期见 [`PROJECT_CHARTER.md`](../PROJECT_CHARTER.md)，正式衔接见 [原型基线 → 正式九端口](reference-api-adapter-handoff.md)。本期资料接入保持 `v0.3.26`，P2 合同消费锁已推进到 OpenAPI `1.22.0` / `schema.v1.25`；`packages/database` 当前为八十一段，`0031` 接收冻结发布政策 DDL，`0032` 接入确认直发事务，`0033` 原子安装已批准的组织、会话、目录及用途权限伴随合同，`0034` 追加冻结CSV输入格式守卫，`0035` 补齐旧目录校验的八个函数执行权限，`0079` 增加身份活动投影，`0080` 在导入批次写入时将租户绑定到当前内容主体，`0081` 要求该主体存在且使用显式租户。API 已按服务端固定的 `direct-v1` 创建新候选，保留来源确认和质量检查；发布／回退不再创建人工审批，通过 Main 原生二次确认表达操作意图，最终权限、范围、版本和原子提交由 API / SQL 复核。旧 `approval-v1` 候选必须显式修订后才能首次直发；已发布历史与混合目录继续保留旧审批谱系和失效规则，旧未知操作只查原回执。显式 FAQ 合成 profile 已接线规范 CSV/XLSX 上传、候选修订／取消、质量检查、来源确认、确认发布及坐席查询复制；未装配审批 provider，不开放生产路由或新应用 ACL。实现、验证与剩余接入条件见 [P2 交接](reference-content-intake-p2-contract-handoff.md)。`packages/retrieval-core` 已把 BM25、RRF、余弦相似度、分数门槛和字符分词下沉为纯算法包，产品字段权重、数据读取和 Electron 接线仍留在桌面 adapter。DEV-M0 / DEV-M1、G1A-E0、D1～D5 的历史切片和批准边界继续保留在本页与对应计划中；S0 桌面默认仍走合成 fixture，显式 loopback 接入 profile 已接线合成 adapter。合成登录后的查询主链见 [桌面语义检索](reference-desktop-retrieval.md)。真实业务数据、正式 runtime activation 和生产数据接入仍未放行。
+本页记录实现，批准边界见[章程](../PROJECT_CHARTER.md)和[正式衔接](reference-api-adapter-handoff.md)。DEV-M0/M1、G1A-E0、D1–D5 保留历史口径。S0 默认合成 fixture，真实数据与正式运行未放行。
+
+[P2](reference-content-intake-p2-contract-handoff.md) `v0.3.26` 锁定 OpenAPI `1.22.0` / `schema.v1.25`。`packages/database` 的 0031–0035 依次接收政策、确认直发、组织与会话等权限合同、CSV 守卫和旧目录八函数权限。0079 投影身份活动，0080–0081 要求导入绑定当前主体及显式租户。
+
+FAQ 合成入口支持 CSV/XLSX、候选修订和取消、质检、来源确认、发布及查询复制。API 固定 `direct-v1`。发布和回退由 Main 二次确认，API/SQL 复核授权、范围、版本并原子提交。无审批 provider、新 ACL 或生产路由。`approval-v1` 首次直发须先修订，历史与混合目录保留审批谱系及失效规则，旧未知操作只查回执。
+
+[桌面检索](reference-desktop-retrieval.md)拥有字段权重、读取和窗口接线，`packages/retrieval-core` 仅管分词、BM25、RRF、余弦与门槛。
 
 ## 1. 先看整体
 
 ```text
-┌──────────────────────────────────────────────────────────────┐
-│ Electron main                                                  │
-│  apps/desktop/src/main/main.ts                                  │
-│   ├─ overlay-controller       Fox / Query overlay 生命周期      │
-│   ├─ desktop-shell             Tray / 菜单 / Dock 入口           │
-│   ├─ desktop-lifecycle         activate / shutdown fence        │
-│   └─ window factories           安全偏好与 renderer loader       │
-└───────────────┬───────────────────────────────┬───────────────┘
-                │ 白名单 IPC                     │ 原生能力
-┌───────────────▼───────────────┐   ┌───────────▼────────────────┐
-│ preload                         │   │ Electron / OS               │
-│ apps/desktop/src/preload/index.ts │   │ clipboard, bounds, shortcut │
-│  CustomerAgentApi               │   │ tray, menu, display          │
-└───────────────┬───────────────┘   └─────────────────────────────┘
-                │
-┌───────────────▼───────────────────────────────────────────────┐
-│ renderer                                                       │
-│  App.tsx 按 WindowRole 分发                                     │
-│   ├─ FoxApp       浮窗、拖拽、贴边、睡眠与交接                   │
-│   ├─ QueryApp     查询胶囊、BM25/embedding/hydrate Top 3、复制   │
-│   ├─ DashboardApp 五项工作台（概览 / 话术库 / SOP / 内容 / 同步） │
-│   ├─ LoginApp     飞书 / 账号 chooser（独立原生窗，非 overlay）   │
-│   └─ SopApp       过敏售后流程切片 1（独立 SOP 窗，非 overlay）   │
-└────────────────────────────────────────────────────────────────┘
-                │
-┌───────────────▼───────────────────────────────────────────────┐
-│ shared                                                         │
-│ contracts / overlay-events / query-layout / geometry / security │
-│ 只放跨 main、preload、renderer 必须一致的类型与纯函数              │
-└────────────────────────────────────────────────────────────────┘
+apps/desktop/src/main/main.ts
+├─ overlay-controller   Fox / Query 生命周期
+├─ desktop-shell        Tray、菜单与 Dock
+├─ desktop-lifecycle    activate 与 shutdown fence
+├─ window factories     安全偏好及 renderer loader
+├─ Electron / OS        剪贴板、bounds、快捷键、托盘、菜单、显示器
+└─ 白名单 IPC → preload/index.ts 的 CustomerAgentApi 或独立 preload
+   └─ renderer/App.tsx 按窗口角色分发
+      ├─ FoxApp         浮窗、拖拽、贴边、睡眠、交接
+      ├─ QueryApp       查询胶囊与复制。intake 走 Main 资格快照，旧版用 BM25/embedding/hydrate Top 3
+      ├─ DashboardApp   五模块工作台，旧版为概览、话术库、SOP、内容、同步
+      ├─ LoginApp       独立登录窗，选择飞书或账号
+      └─ SopApp         独立流程窗，含过敏售后切片 1
+
+shared 只放三端须一致的类型与纯函数
+  contracts / overlay-events / query-layout / geometry / security
 
 contracts/upstream（不可变输入；同一受锁 snapshot）
   ├─ packages/contracts（bundle / generated TS / runtime validator）
@@ -57,22 +49,41 @@ apps/api/tests/support/g1a-e0（test-only；不进入 dist）
                                       └─ scrubbed aggregate report + mandatory cleanup
 ```
 
-旧产品检索主链：狐狸浮窗打开查询 → 每次产品检索先 `refreshAnnounce` → main 在仓外索引上 BM25 + 可选 MiniMax → hydrate 当前发布原文 Top 3 → 人工选择 → 白名单 IPC 写入剪贴板。有 hydrate 时不把问句交给 leftover `/v1/search`。Live UUID 查询的「话术不准」走 `product:inaccuracy-report` → `POST /v1/inaccuracy-reports`。细节见 [桌面语义检索](reference-desktop-retrieval.md)。当前工作台是工作台、内容库、SOP、资料审核、设置；设置内含权限和账号。没有产品会话或没有冻结合同的数字写一句何时会有数据，不写「未接入」，也不读 VOC / 工单合成 manifest 冒充生产。一期五项（管理概览、话术库、SOP、内容管理、系统同步）是旧工作台。话术库走独立 `dashboard.ts` preload 的 `dashboard:wording-list`，优先 announce 内存 snapshot（`matchesLease`），没有 snapshot 才回退磁盘 hydrate / 本机检索索引。待办走 `dashboard:iteration-*` → 冻结 iteration-tasks。ops-loop 走 `dashboardOps`：检索账、SOP 树、话术下架 `pending_review`、软件目录。管理员发布在 Main 里 `publishDraft`：内部 `POST /v1/content/import` 等到 staged，再 `POST /v1/content/publish`；不 park `/v1/admin/content/reviews*`。renderer 仍不直连 API。并行 API 只放行 synthetic；真实业务内容仍未接通。正式飞书身份可在本机 `feishu.env` 下接通，不等于生产部署。
+狐狸唤起旧检索，逐次 `refreshAnnounce`，hydrate 取 Top 3 原文。人工选中走白名单 IPC 复制。不准反馈限 Live UUID。
 
 ### 桌面查询与工作台装配
 
-桌面有两条查询路径。开发和打包的 `synthetic-local` 通过不同端口的 loopback API 与身份服务显式启用 `contentIntake: "faq-v2"`。`product-remote` 使用 HTTPS 配置，Main 也会为它装配 intake 工作台和 `ContentIntakeQuery`。是否可用仍由相应服务、会话、授权和发布资料决定。真实运行与上线范围沿用获批计划。
+`renderer/main.tsx` 解析一次窗口角色并交给 `App`。Fox、Query 保留同步入口，工作台、登录和独立 SOP 窗按角色加载各自的代码与样式。工作台预览桥只在 localhost 或 127.0.0.1 且带 `preview=intake` 的工作台页面加载。
 
-Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、旧检索和旧工作台 IPC。各窗口按模式消费自己的入口。intake Query 使用独立授权快照、本机 BM25 和复制句柄，跳过旧公告刷新和旧检索。旧 `productSearch` 在公告入口可用时，每次检索前先刷新。Fox 继续读取公告未读投影。intake 工作台使用自己的权限、目录和资料管理入口，具体命令仍受各自 profile、资格与 IPC 门禁约束。
+`PageUseReader` 只用于新版工作台。登录时预读设置资格，旧 SOP 目录保持关闭。工作台 SOP 页依据 `workbench-mode` 提示可用的查询路径，登录时不请求旧目录。旧版目录读取和 SOP 写入后的刷新保持独立。
+
+`synthetic-local` 以分端口回环 API 和身份服务启用 `contentIntake: "faq-v2"`。`product-remote` 经 HTTPS 装配 intake 工作台及 `ContentIntakeQuery`。须有服务、会话、授权和发布。上线另批。
+
+Main 和工作台按 `workbenchKind` 选择查询入口。`faq-v2` 和 `product-remote` 下，Main 不为 Query 创建旧检索实例，拒绝其旧搜索、复制、事件、偏好、合成商品目录及公告操作。Fox 保留公告未读投影。intake 入口校验 profile、资格和 IPC。[工作台](#3-窗口和安全边界)缺会话或统计无冻结合同，须说明数据出现条件，禁写「未接入」或冒用 VOC、工单合成数据。
+
+[旧工作台](#3-窗口和安全边界)经独立 `dashboard.ts` 读取待办与目录。目录无 announce 快照才读磁盘 hydrate 或本机索引。Main `publishDraft` 先 `POST /v1/content/import`，staged 后 `POST /v1/content/publish`，不挂起 `/v1/admin/content/reviews*`。renderer 不直连 API。并行 API 只接合成内容。本机 `feishu.env` 可接正式飞书身份，不代表生产部署。
+
+intake Query 不走旧公告。每查重取资格、全量快照和复制句柄。仅当 Main 核实本次完整有效的 FAQ 快照无条目时，`intake-query:search` 在成功的 `rows: []` 上加 `emptyScope: true`。问句未匹配不加。读取失败报错。清除话术筛选沿用 `selectConditions`。
+
+发布、选择代次、范围、有序内容均一致才复用索引。字段指标题或单条活跃问句。
+
+- 忽略纯单号。连字符型号优先于同前缀多款简码（1–3 字母、1–5 数字、0–2 尾字母，排除 IPX 等防护等级）。单款须匹配。空格前中文系列若见于标题，有效词须与简码同字段。否认款仅在重提比较时保留。
+- 两个已知连字符型号无共同字段时，依位置、状态、后缀或操作对象定款。地点冲突不猜。「剩下」须清洗同部件并核同稿登记。末问双字词按标题 2 分、问句 1 分取唯一最高分。缺属性、字母数字对象或末段证据留空。旧款、展示款、代问、当前机器看末问主语。前后者取最近唯一枚举。做法核问句动作和部件。可行性核同字段动作和末级部件，上级查词尾。英文操作问句有整句登记时限该稿（可去末标点）。否则对象忽略连接符，核同字段和并列动作，正文可补动作，开关核标题和相邻回指。清洗兼查同句擦净。有原主题命中时限该子集。单字做法、位置、时间、颜色、设置及操作追问查主题。不明仍限双码。
+- 型号声明可带系列，无唯一稿留空。残号须匹配登记主题，排除字段或正文点名型号的稿件，明确举例或正文声明通用除外。单款多稿核动作及对象，兜底查字段主题或正文全词（至少两个）。另验物流、并行、告警、语音控制、驱动及维修收费。
+- 换款只认出旧款时，核对系列、简码及同源同类唯一同题标题。两款稿件须无适用及风险说明，同题稿无结构化范围或跨款提示，问法符合跳过项与目标操作，正文各含对应步骤。
+- 双码比较、共用或未消歧须同字段。磨损型号问夹持厚度，仅两稿各写一款、无适用和风险说明、去型号及上限后标题和规格格式相同、毫米上限冲突才留空。三稿保留辨型线索。分问核属性或主题。数量、属性、间隔题前二标题切题且仅型号不同，可按列举或指定顺序。省略对象须型号后恰为动作加「频率」。强匹配和多维尺寸优先。非错发跨款、分问、弃款过滤错发标题。比较、单款订单或声明消歧核末句有效非型号词，至少中一词，「这单买」「订单买」须全中。尾缀 W 不计瓦数。
+- 整句、单字段全词、服务依次优先，层内用 BM25。无强制型号或运费等其他主诉，唯一服务取前 16 首个同场景字段。破损、换码、分包须有对应动作，忽略否认和办结分句。同单位少收问拍照可匹配少件，单句否认回退须全词命中。缺词且无服务时，前五首个命中唯一主题及全部已收录词（至少一个）的字段提位。
+- 双简码按实物纠正。未定款或多维尺寸分问，依自用、代问、来源交换仅型号不同的前二。图示和实物标签并问附配件，须明确指图或自用，无指定、否认、服务、适配、比较。限款还须两码至少两字母、同源同类、各唯一同主题标题，无产品/场景引用、家族覆盖和问法，正文同前缀直答同配件，适用和风险说明相同且未点名两码。改址按「现在」，已揽收紧接仓库等相反报告须双证据。
+- 服务可替代词项重合。除归一整句外，字段或正文须有属性。退货查使用状态，直接问查「品名除外」。单问库存且标题正文无依据、只答配送时间，登记也不展示。按词项、属性、包装过滤，限三条。
 
 ## 2. 目录归属
 
 | 目录 | 只负责什么 | 不应该放什么 |
 | --- | --- | --- |
-| `apps/desktop/src/main/` | BrowserWindow 生命周期、原生能力、IPC handler、关闭与失败安全；D1 会话、D2 搜索复制、D3 `product-announce.ts` 拥有租约/ACK/快照分页/`content-updated`、D4 无命中求助入口、D5 经 API 消费发布链；仓外 BM25 / hydrate / MiniMax 规划与重排；Query `product:inaccuracy-report`；Dashboard 话术库只读 `dashboard:wording-list`、内容 `dashboard:content-*`、话术优化待办 `dashboard:iteration-*`、ops-loop `dashboard:ops-*`、origin-keyed `product-last-seen` | React 视图、业务 fixture、通用 HTTP 客户端 |
+| `apps/desktop/src/main/` | BrowserWindow 生命周期、原生能力、IPC、安全关闭与失败处理。D1 会话，D2 检索复制，D3 `product-announce.ts` 管租约、ACK、快照分页与 `content-updated`，D4 无命中求助，D5 消费发布 API。仓外 BM25/hydrate/MiniMax 规划与重排、`product:inaccuracy-report`、按源存储的 `product-last-seen`。工作台见第 3 节 | React 视图、业务 fixture、通用 HTTP 客户端 |
 | `apps/desktop/src/preload/` | overlay `index.ts` 把 `CustomerAgentApi` 白名单暴露给 Fox/Query；`login.ts` / `sop.ts` 是独立入口，通道字符串必须内联 | `ipcRenderer` 通用转发、Node 文件系统、token、独立 preload 去 import `ipc-channels.ts` |
 | `apps/desktop/src/renderer/` | 狐狸、查询胶囊、Dashboard、登录 chooser、SOP 投影和其 CSS | Electron 主进程对象、数据库连接、真实客户数据 |
-| `apps/desktop/src/shared/` | 跨边界协议、类型、校验器、几何、状态纯函数，以及把产品字段权重、分词和弃权策略接到 `@customer-agent/retrieval-core` 的检索适配器 | 依赖 DOM、Electron、React 的实现，或把产品策略硬编码进通用检索包 |
+| `apps/desktop/src/shared/` | 跨界协议、类型、校验、几何、纯状态函数。检索适配器将字段权重、分词和弃权策略接入 `@customer-agent/retrieval-core` | DOM、Electron、React，或在通用包硬编码产品策略 |
 | `apps/desktop/` | 当前唯一 Electron workspace package；拥有源码、测试、配置、桌面资产、打包输入和产品版本 | Application API、DB、真实数据，或第二套 Electron 入口 |
 | `apps/desktop/assets/` | 品牌主资产与可确定性派生的 app icon 输入 | 截图、构建包、临时导出 |
 | `apps/desktop/scripts/` | 图标生成、桌面打包与包后验 | 运行时业务逻辑、workspace 合同接收 |
@@ -88,14 +99,14 @@ Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、
 | `packages/retrieval-core/` | 纯 TypeScript 检索算法：BM25、RRF、余弦相似度、分数门槛和字符分词；通过显式输入隐藏算法细节，不拥有产品字段、HTTP、Electron、数据库或 UI 策略 | `apps/*` 依赖、产品字段权重、合成/真实数据读取、运行时 I/O |
 | `packages/content-intake/` | 标准 FAQ 的 XLSX / CSV 解析、预算前检、错误/模板实物及可取消子进程；`faq-rules.ts` 独占格式无关业务校验，`csv.ts` 拥有原字节 CSV 格式边界；同一 runner 按服务端来源上下文选择解析器，P2 API 消费正式编译产物 | 不拥有授权/审批/正式候选、renderer IPC、真实来源或自行发布；experiments/csv 只保存合成原字节夹具 |
 | `packages/job-roster/` | 稳定职务目录、有限别名窗口，以及 `GET /v1/auth/job` 响应解析。登录登记和桌面按钮都读 `JOB_ROSTER` | 不连接数据库，不签发授权。Electron 预加载不能引用这个包，权利表在预加载里手写同一份句子 |
-| `apps/api/src/content-intake/` | 产品会话主体到组织／岗位／业务授权交集；原子授权、接收／解析、服务端 direct-v1 材料冻结、修订／取消与来源确认；候选质量计划及逐条人工检查复用封闭 DB 存储；publication 拥有确认意图、精确原操作恢复与内部 SQL 原子发布；仅在事务确认成功或已提交回执恢复后登记图片预览，回滚和未知提交不提前投影；rollback 拥有上一版完整影响预检、全部影响范围复核及新发布回执；evidence 保留来源确认与只读旧审批历史，四个审批写口拒绝 MODE_CONFLICT；usage 统一拥有会话／店铺／选择绑定、来源材料一致性、混合政策谱系、最早截止、逐页重验和坐席投影；discovery 投影来源资格及绑定会话／完整权限版本的分页 | 仅隔离 PG 合成消费者，无生产 HTTP factory／新 ACL；不安装新审批 provider，不制造审批通过，不创建第二 current，不隐式 bootstrap／认领旧同域内容 |
+| `apps/api/src/content-intake/` | 按主体核验组织、岗位与业务授权。原子授权、接收解析、direct-v1 材料冻结、修订取消、来源确认、封闭质量计划与逐条人工检查。publication 管确认意图、原操作恢复及原子 SQL 发布，提交或成功回执恢复后才登记图片预览。rollback 预检上一版、复核全部范围并出新发布回执。evidence 管来源确认及只读旧审批，四个审批写口拒绝 MODE_CONFLICT。usage 绑定会话、店铺与选择，验来源材料、混合政策谱系、最早截止，逐页重验投影。discovery 按会话与完整权限版本分页 | [注册条件](how-to-develop-content-intake.md#运行接入准备与并行边界)。不增应用 ACL、审批 provider 或第二 current，禁伪造通过、隐式 bootstrap 或认领旧同域内容 |
 | `apps/api/src/access/` | 唯一运行时准入所有者：精确 `METHOD path` 策略注册表、public allowlist、typed `AccessDecision`、Query／Dashboard settings／administrator 三投影、有界去重拒绝审计和 DB snapshot adapter。所有全局 API 路由在注册时必须声明策略；未知路由失败关闭 | 不拥有业务写事务、grant 状态机、角色上限值或 route 处理逻辑；投影不是写入票据，命令仍由 content-intake 事务与 PostgreSQL 最终复核 |
-| `apps/api/src/content-intake/usage-http.ts` | 六条发现/词表/店铺目录/资格/快照 HTTP 路由的认证、查询解码、正式错误与响应校验；保留认证私有引用，复用既有 usage 事务 | 仅隔离合成宿主显式注册；不导入桌面，不注册生产工厂，不授予新应用 ACL |
-| `apps/api/src/content-intake/grants-http.ts` / `authority.ts` / `discovery.ts` grants | 冻结授权合同的列表、只读预览、创建与撤销/接管 HTTP；预览与创建共用批次校验，列表在 SQL 扫描前按当前可管理范围收窄，菜单和签发共用 authority.ts 的有效分配授权 SQL，拒绝失效根资格下的委派；最终仍复核母授权；管理插件借出同一个 requireProductSession service | 仅合成宿主注册；不建立第二权限规则、不创建 root allocation；游标不携带无权范围的扫描行，预览没有持久写或回执 |
-| `apps/api/src/content-intake/management-http.ts` / `files.ts` | 管理端上传、接收与有界串行解析；服务端摘要、永久回执、容量门、会话锁、材料分页与 Excel 错误报告；来源确认、只读旧审批、确认发布／取消／回退及主体+action+operationId 回执查询；共享 http-boundary.ts 拥有认证引用、GET 实际空正文校验、错误封口及分页解码，候选地址与正文键必须一致；`seats-http.ts` / `seats.ts` 提供账号管理资格、坐席命令与只读重置回执 | 仅隔离合成宿主显式注册；新审批请求／刷新返回 MODE_CONFLICT；不接受客户端角色、材料摘要／正文行或审批结论；质量 HTTP 保留摘要／样本／提交／回执；上传消费管理上下文及参与人目录；回退仅支持上一版，越范围须新纠正候选；账号资格独立于业务授权分配资格 |
-| `apps/desktop/src/main/content-intake-usage.ts` | Main 当前店/选择、代际与取消；复用 ProductSession 最小能力，原子组装分页目录和原文复制；每个目录句柄核验会话/上下文/原截止，正常发布不撤销旧句柄，已知撤权/退出/换店使全部失效 | 供 intake Query、工作台目录与封闭探针复用。完整快照、截止与失效由 usage 控制；保持正文只在内存。FAQ 快照不得携带 SOP 节点或边 |
-| `apps/desktop/src/main/content-intake-access.ts` | 同一 ProductSession 的权限/来源完整分页、可见权限一致性复读、取消/会话代际与 query 店铺筛选；返回限时选择提示，真实使用仍重签资格 | 供 intake Query、工作台目录与封闭探针复用。发现结果仅用于选择，查询时重签资格；名称缺失保留店铺编号 |
-| `apps/desktop/src/main/content-intake-query.ts` / `content-intake-query-ipc.ts` | 单个可信 Query 的独立发现/查询任务、登记词项选择及截止、BM25 Top 3、当前展示句柄及窗口销毁；查询取消不取消店铺发现，使用资格仍由 usage 拥有；IPC 验证 main-frame/role/exact payload | 装配见[桌面查询与工作台装配](#桌面查询与工作台装配)。检索使用授权快照，索引超预算整次失败，禁止退回旧检索、旧 hydrate 或管理写口 |
+| `apps/api/src/content-intake/usage-http.ts` | 六条[使用路由](how-to-develop-content-intake.md#p2-桌面-query-合成入口)验认证、查询、错误及响应。保留私有认证引用，复用 usage 事务 | 产品认证与 `intakeDependencies` 齐备由 app 注册。隔离合成宿主复用。无桌面依赖或新 ACL |
+| `apps/api/src/content-intake/grants-http.ts` / `authority.ts` / `discovery.ts` grants | 管理插件共用 requireProductSession service。冻结合同管列表、只读预览、创建及撤销/接管。预览与创建共用批次校验。SQL 扫描前限可管理范围。菜单与签发共用有效分配授权 SQL，拒绝失效根下委派，最终复核母授权 | 无第二套规则，不创建 root allocation。游标不含无权扫描行。预览不写入，无回执 |
+| `apps/api/src/content-intake/management-http.ts` / `files.ts` | 上传按管理上下文和参与人目录接收，有界串行解析。服务端摘要、容量门、会话锁、材料分页、Excel 错误报告、来源确认、只读旧审批、确认发布、取消、上一版回退。永久回执按主体+action+operationId 查。质量 HTTP 管摘要、样本、提交、回执。`http-boundary.ts` 管认证引用、GET 空正文、错误和分页。候选地址与正文键须一致 | 新审批请求或刷新拒绝 MODE_CONFLICT。禁客户端角色、材料摘要、正文行或审批结论。越范围须另做纠正候选。`seats-http.ts` / `seats.ts` 按配置提供独立账号资格、坐席命令和只读重置回执 |
+| `apps/desktop/src/main/content-intake-usage.ts` | Main 管店铺、代际和取消。用 ProductSession 最小能力原子组装分页快照、复制原文。按句柄验会话、上下文和原截止。发布保留，已知撤权、退出或换店全失效 | Query、工作台目录和封闭探针共用。正文仅驻内存，FAQ 不含 SOP 节点或边 |
+| `apps/desktop/src/main/content-intake-access.ts` | 同一 ProductSession 下读齐权限和来源，复读核对可见权限，处理取消、会话代际和店铺筛选 | 调用方同上。限时提示仅供选择，查询重签资格。缺名称保留店铺编号 |
+| `apps/desktop/src/main/content-intake-query.ts` / `content-intake-query-ipc.ts` | 单个可信 Query 的店铺发现、查询、登记词项选择、截止、展示句柄及销毁。取消不影响发现。IPC 验主帧、角色和精确参数 | [检索](#桌面查询与工作台装配)仅用 usage 授权快照，索引超预算整次失败，禁用旧检索、旧 hydrate 和管理写口 |
 | `apps/desktop/src/main/content-intake-upload.ts` / `content-intake-native-files.ts` | FAQ 原生 CSV/XLSX 上传生命周期、精确旧键修订、贡献人声明、原操作恢复、解析任务与完整 XLSX 错误报告；文件模块独占原生选择、有限读取和原子保存 | 仅合成 profile；路径/文件字节/actor/原键留 Main；停止等待不撤销服务端任务；报告复用 ProductSession 的认证、epoch 与有限 XLSX 响应 |
 | `apps/desktop/src/main/content-intake-management.ts` / `content-intake-management-ipc.ts` | Dashboard 候选／材料选择、来源权限提示、限时投影与关闭提醒；Main 保管来源确认、发布、取消的精确原操作正文；direct-v1 发布冻结请求后调用默认取消的原生确认，迟到确认受会话／取消代际及当前权限约束；人工质量检查复用 ContentIntakeQuality；新审批命令拒绝，旧审批只读；未知直发查原回执或重试原请求，旧审批发布仅查原回执，成功后另读当前状态 | 仅 FAQ loopback 合成 profile；窄命令不接受 actor/key/操作 ID/URL；来源失权和会话变化清空材料；确认不等于权限或审批通过，旧未知请求不得改写 confirmed 后重发 |
 | `apps/desktop/src/main/content-intake-rollback.ts` | 独占上一版回退计划、影响摘要和精确未知操作恢复；执行前复用 Main 原生确认展示目标与范围；管理模块拥有会话、取消和有效期，renderer 只传版本选择与操作意图；旧审批历史可读但不续期 | 仅 FAQ 合成 profile；回退是新的确认发布，不直接还原 current；旧未知审批请求只查原回执；权限不足只展示有权范围和纠正上传入口 |
@@ -104,13 +115,13 @@ Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、
 | `apps/api/src/content-intake/seats.ts` | 管理员资格检查采用请求时授权；成功检查是命令的授权线性化点，后续撤销不取消已受理命令，撤销后的新命令失败 | 资格检查与数据库写入不在同一事务；数据库身份与外部口令文件也不是单个原子提交；create、reset、disable 各自完成边界见资料页文档 |
 | `apps/api/src/content-intake/seat-self-password.ts` / `apps/desktop/src/main/seat-self-password-ipc.ts` | 自助改密通过私有产品会话绑定和既有密码准入定位当前坐席，口令文件负责并发时的凭据版本核对与原子替换；Main 持有原操作 ID | 入口独立于账号管理和业务授权。Dashboard 主帧只提交当前与新密码，或核对原操作意图。会话和结果边界见[坐席自助改密](reference-intake-pages.md#坐席自助改密) |
 | `apps/desktop/src/shared/seat-account-intent.ts` | 账号意图、账号列表与口令写入结果的类型和解析器 | 账号列表由 Main 读取；密码状态、创建补救和重置核对见[坐席命令](reference-intake-pages.md#坐席命令) |
-| `apps/desktop/src/shared/runtime-ports.ts` | 开发、WSL 测试、生产的固定 loopback 端口对，以及合成栈保留端口和相邻端口对判定 | 环境根目录、数据库、进程生命周期和用户数据路径；这些分别由合成栈脚本与 Main 的配置边界拥有 |
+| `packages/unified-contracts/src/runtime-ports.ts` | Mac 业务预留及各环境固定端口对，监听与 loopback 地址校验。API 和桌面使用包入口，Node 脚本直接读源码 | 环境根目录、数据库、进程生命周期和用户数据路径；这些分别由合成栈脚本与 Main 的配置边界拥有 |
 | `apps/api/src/content-intake/discovery.ts` managementContext | 在原内容事务和发布锁内投影当前来源版本、本人 principal、事实版本、发布基线及最早有效期；只允许当前来源 import，receive 重新验权并比较版本 | 只读输入提示，不是资格、租约或提交票据；仅隔离宿主注册，不从 userId 推断主体或把未知基线当空值 |
 | `apps/api/src/content-intake/discovery.ts` candidates | 会话及完整权限绑定的候选游标；每页最多扫描 limit 个版本，readiness 复用 readCandidate | 可因动态状态过滤返回带 nextCursor 的空页；非同一时刻快照；不推断当前发布基线 |
 | `apps/api/src/content-intake/discovery.ts` principals / `transaction.ts` 身份投影 | 冻结参与人目录的来源/用途授权、会话及权限绑定游标；transaction 统一拥有主体事实/岗位投影，一次批量读取最多 limit+1 条身份；正式账号从 `app_users.display_name` 取标签，合成宿主可显式注入登记标签 | 贡献人可禁用或无业务 grant，授权接收人复用原岗位/同人规则并须事实新鲜；系统主体及两个旧合成身份的已知旧事实不进入目录，后者作为当前操作者或有新事实、姓名、飞书绑定、组织登记或核对基线后的新登录时恢复正常判断。迁移 0079 的受限函数只返回新身份活动的布尔值，不暴露身份标识；通过用途过滤的主体缺标签时整页失败，历史和授权不变 |
 | `apps/api/src/content-intake/sop-graph.ts` / `contract-view.ts` | 现有 facade 内的完整图闭包、canonical、精确依赖、媒体 owner、联合质量目标及受控当前图分页；exact view 通过可信请求上下文传递，持久 job 与 receipt 保留原 view | 既有权限、事务、current 与回执所有者继续负责原职责；C query wire 与权限事实由独立 query owner 拥有，D continuation 与受控媒体消费由下述 active owner 接线 |
 | `apps/api/experiments/content-intake-p1/` | P1 权限/委派、材料/人工审批证据与提交点合成模型；复用 test-support 身份摘要工具 | API dist、正式 HTTP/DB 权限、真实飞书请求或第二发布指针 |
-| `packages/database/` | 在同一已验证快照内确定性生成当前九十一段 migration：0031/0032 为直发增量，0033 原子安装冻结运行伴随合同，0034 追加CSV格式守卫，0035追加旧CHECK执行闭包，0079 投影身份活动，0080 将导入批次租户绑定到当前内容主体，0081 拒绝没有 principal 或只有 `default` 租户主体的新增导入批次；0082 收敛权限 evaluator，0083 保存旧 SOP projection，0084 登记 unified storage，0085 完成正常图生命周期事务，0086 登记显式查询事实和独立 query lease，0087 拥有 continuation 生命周期与历史媒体授权，0088 接入正式资源停用材料、质量与发布谱系以及 v12 的完整资格和精确查询证明，0089 完成坐席名称投影，0090 登记负责人明确确认的文件查询事实；拥有 catalogue、私有账本、合法前缀／N-1 升级规划、同会话锁／事务、稳定错误及 PG15 精确后验 | 创建连接、读取环境变量、API repository、desktop adapter、凭证、真实数据、部署或备份恢复 |
+| `packages/database/` | 在同一已验证快照内确定性生成当前九十四段 migration：0031/0032 为直发增量，0033 原子安装冻结运行伴随合同，0034 追加CSV格式守卫，0035追加旧CHECK执行闭包，0079 投影身份活动，0080 将导入批次租户绑定到当前内容主体，0081 拒绝没有 principal 或只有 `default` 租户主体的新增导入批次；0082 收敛权限 evaluator，0083 保存旧 SOP projection，0084 登记 unified storage，0085 完成正常图生命周期事务，0086 登记显式查询事实和独立 query lease，0087 拥有 continuation 生命周期与历史媒体授权，0088 接入正式资源停用材料、质量与发布谱系以及 v12 的完整资格和精确查询证明，0089 完成坐席名称投影，0090 登记负责人明确确认的文件查询事实，0091 批量校验 SOP 条目停用，0092 维护管理员查询授权策略，0093 为既有授权查询复用执行计划，0094 简化授权版本摘要的序列化；拥有 catalogue、私有账本、合法前缀／N-1 升级规划、同会话锁／事务、稳定错误及 PG15 精确后验 | 创建连接、读取环境变量、API repository、desktop adapter、凭证、真实数据、部署或备份恢复 |
 | `apps/desktop/tests/unit/` | 纯函数、协议、脚本和安全合同 | 真实 OS 交互断言 |
 | `apps/desktop/tests/component/` | React 状态、焦点、拖拽和视图行为 | 打包产物验证 |
 | `apps/desktop/tests/e2e/` | Electron 窗口、renderer→preload→main 的集成链 | 把合成输入写成真实 macOS/Windows 证明 |
@@ -122,9 +133,9 @@ Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、
 
 产品迁移 `0026_intake_discovery_index` 只增加非撤销授权按主体/范围/来源/动作/截止检索的物理索引；`authorization_deadline` 仍是业务判定所有者，原 ACL 与旧迁移不变。容量消费及边界见[授权发现验收](../evidence/qa/content-intake-p2-discovery/README.md)。
 
-`apps/api/src/content-intake/organization/` 单一拥有事实 writer、原生字段/分页观察和版本化登记刷新，复用 content lock、事实历史/版本指针及 revocation generation；0033 已接收冻结组织存储与 provenance 同事务义务。只接受可信服务注入的组织 transport 和受限组织池，不创建主体或业务 grant。`experiments/intake-organization/http-transport.ts` 仍拥有固定回环 HTTP、响应预算和取消释放；应用级 session owner 按租户/app 共享令牌代次、失效、关闭及配额，借用 transport 不得重置配额。正式飞书 transport 仍未装配，双扫描不证明上游原子性。实际合成受限池结果见[本轮接入](../evidence/qa/intake-parallel-recovery/runtime-formal/README.md)，[旧组织刷新](../evidence/qa/intake-organization/README.md)和[旧原生观察](../evidence/qa/intake-organization/native-observer/README.md)仅保留对应历史输入的证据。
+`apps/api/src/content-intake/organization/` 管原生分页观察、版本登记刷新和唯一 writer。沿用内容锁、事实历史及版本指针、撤权代次。0033 要求组织存储与 provenance 同事务。限可信服务 transport 和受限组织池，不建主体或业务授权。`experiments/intake-organization/http-transport.ts` 管回环 HTTP、响应预算和取消释放。应用级 session 按租户/app 共享令牌代次、失效、关闭和配额，借用不得重置。正式飞书 transport 未装配，双扫描不保证上游原子性。见[合成接入](../evidence/qa/intake-parallel-recovery/runtime-formal/README.md)、历史[组织刷新](../evidence/qa/intake-organization/README.md)和[原生观察](../evidence/qa/intake-organization/native-observer/README.md)。
 
-`apps/api/experiments/intake-runtime/runtime-candidate.ts` 是合成装配候选的单一生命周期所有者：只接受显式本机Unix socket、五个不同登录角色、受控对象目录和同tenant/app的合成身份/组织输入，拥有启动校验、回环HTTP、共享组织令牌/配额和关闭顺序。既有auth拥有会话，组织模块拥有登记观察/事实写入，business/usage/worker service继续拥有业务，候选不重新实现授权或发布。它保留私有actor且额外要求当前scope的有效组织登记；这不替代真实OAuth租户证明或可信registrar的一致绑定。候选不进入API dist、不被生产app/server导入，实际23项PG15和关闭异常边界见[装配证据](../evidence/qa/intake-runtime-closeout/README.md)。
+`apps/api/experiments/intake-runtime/runtime-candidate.ts` 独占合成候选启停、回环 HTTP 与组织令牌配额。限本机 Unix socket、五个不同登录角色、受控对象目录和同 tenant/app 合成身份与组织。复用 auth 会话、组织登记观察写入和 business/usage/worker 服务，保留私有 actor，并验当前范围有效组织登记。真实 OAuth 租户证明与可信 registrar 绑定须另验。候选不进 API dist 或生产 app/server。[23 项 PG15 及关闭异常](../evidence/qa/intake-runtime-closeout/README.md)。
 
 `apps/api/src/content-intake/capacity.ts` 是 P2 磁盘容量生命周期的唯一 API 所有者，复用对象存储分配 ID、落盘前准入、持久删除。0029 私有账本在既有内容锁下统一计入输入、报告、普通/回滚审核包；所有调用方在同一业务事务采用。释放先写 tombstone 阻止迟到采用，再在锁外删除文件并同步目录，最后释放额度。未知提交、已登记引用、未知磁盘文件和历史资料不得因超时推断可删除。报告预留被明确拒绝时仍将任务终结，避免占满候选配额。没有新 renderer/HTTP 能力或生产 ACL；规则与实际证据见[容量验收](../evidence/qa/content-intake-p2-capacity/README.md)。
 
@@ -143,35 +154,29 @@ Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、
 
 ### 依赖方向门
 
-显式 FAQ profile 不创建 `ProductAnnounce`；Main 仍为共享 Fox 注册既有公告 IPC 的 null 服务分支，返回不可用投影并保留 sender/role/main-frame 门。该分支没有旧公告、hydrate 或网络副作用，不代表 FAQ 已提供未读公告能力。
+显式 FAQ profile 无 `ProductAnnounce`。Main 为 Fox 提供空公告投影，仍验 sender、role 和主帧，不触发 hydrate 或网络。
 
-`pnpm check:architecture` 读取源码和 workspace 的 package 依赖，不启动应用，也不改运行时行为。失败时退出码非零，并打印文件、规则和修复方向。别名只认 `apps/desktop/tsconfig.json` 的 `paths`（与桌面 bundler 使用的是同一张表）。
+`pnpm check:architecture` 静态查源码与包依赖，失败报文件、规则和修复方向，非零退出。别名沿用 `apps/desktop/tsconfig.json` 的 `paths`。
 
-| 规则 | 禁止 | 当前允许 |
+| 规则 | 禁止 | 允许 |
 | --- | --- | --- |
-| `renderer-no-privileged-import` | renderer 导入 main、preload、`electron` 或数据库（`@customer-agent/database`、`pg`、sqlite） | `@shared/*` 纯类型与纯函数、renderer 自己的 React 视图、`@customer-agent/contracts` 类型 |
-| `preload-no-generic-ipc` | 把 `send` / `on` / `invoke`，或调用方传入的 channel，暴露给 renderer | 对 preload 内部写死的 channel 调用 `ipcRenderer`；私有 helper 可以收口多个固定 channel |
-| `packages-no-app-dependency` | `packages/*` 的源码或 package 依赖指向 `apps/*` | 依赖其他 package、Node 内置模块和根 `scripts/` |
-| `api-no-desktop-dependency` | `apps/api` 的源码或 package 依赖指向 `apps/desktop` | `@customer-agent/contracts` 与 `@customer-agent/database`。D5 合成整链只允许 `apps/api/tests/backend-runtime.e2e.test.ts` 动态装载 main 的 `product-http`、`product-session`、`product-announce`、`product-search` |
-| `shared-no-ui-runtime` | `apps/desktop/src/shared` 依赖 React、DOM 或 Electron，包括再导入 renderer、preload、main | `import type` 自 `@customer-agent/contracts`，以及 `node:crypto` 这类纯计算 |
+| `renderer-no-privileged-import` | main、preload、Electron、数据库 | `@shared/*` 纯类型与函数、React 视图、`@customer-agent/contracts` 类型 |
+| `renderer-entry-missing`、`renderer-unreachable-module` | 桌面构建缺少 `src/renderer/main.tsx`，或 renderer 中存在入口无法到达的源码模块，包括孤立引用环 | 静态导入、类型依赖、字面量动态导入及已有检查器可解析的文件引用。声明文件不单独报错，测试专用代码放在 tests |
+| `preload-no-generic-ipc` | 暴露 send/on/invoke 或可选 channel | 私有 helper 调固定 channel |
+| `packages-no-app-dependency` | packages 依赖 apps | 其他包、Node 内置模块及根 scripts |
+| `api-no-desktop-dependency` | API 依赖桌面 | contracts、database。仅 `apps/api/tests/backend-runtime.e2e.test.ts` 动态装载 main 的 `product-http`、`product-session`、`product-announce`、`product-search` |
+| `shared-no-ui-runtime` | React、DOM、Electron、renderer、preload、main | contracts 类型及 `node:crypto` 等纯计算。可用 document/window 作参数名，禁读同名全局对象 |
 
-`document` / `window` 作为普通参数名或协议字段（例如检索文档、`RetrievalWindow`）不是 DOM 依赖。共享包不得因此改读浏览器全局对象。
+`DEV-M0-W1` 仅移动桌面包到 `apps/desktop` 并同步路径、包、测试与打包，保留根 pnpm 入口，不改 IPC、API、DB、UI 与依赖方向。
 
-`DEV-M0-W1` 只把现有桌面包原样移入 `apps/desktop`，并同步 package、路径、测试和打包配置；根 `pnpm` 命令继续作为唯一公开入口。该切片不得混入 IPC 改造、API、DB 或 UI 行为，迁移后的模块边界和依赖方向保持不变。
+- `DEV-M0-W2` 根 intake 验存不可变输入，互斥 rollover/read snapshot。`packages/contracts/scripts/generate-contracts.mjs` 只编译锁内一致快照，拒外部 `$ref`、版本或双哈希漂移、手改生成物，保留 `x-unique-by`。校验器按 schema 懒编译，限量报路径和关键字，不回显正文。
+- `DEV-M0-W3` 仅 `apps/api/src/runtime-config.ts` 在 Fastify 构造前验 profile、auth、bind、port、构建版本并脱敏。历史限 `formal-dev|test + AUTH_MODE=mock + 127.0.0.1`，现见[运行配置](reference-api-runtime-config.md#1-单一-profile)。仅导出 `startApi()` 和 `close()`，禁自动 HEAD。
+- `DEV-M0-W4` 仅 `packages/database` 管 DDL 切分、不可变 SHA 目录、`customer_agent_meta.schema_migrations`、固定 advisory-lock key、事务及后验。生成器验上游可执行段无重漏。每段与账本行用传入的同一已连接 `pg.Client` 同事务。API 启动不调迁移，运行池无 owner 能力。
+- `DEV-M0-W5` runtime-config 仅在进程内传本机 PG 配置。`apps/api/src/service-repository.ts` 独占 pg.Pool、schema 指纹、single-flight deadline、错误归一和幂等关闭。`runtime-diagnostics.ts` 只报稳定脱敏词。`GET /health` 不查依赖。`GET /ready` 单次只读验库、PG15、schema.v1.12、8 函数与 2 视图的可信检索依赖摘要、pgcrypto.digest 扩展归属、runtime/login/definer 双向边界、参数 ACL、库与全部用户 schema 的表列函数有效 ACL。非 owner 的 public CREATE 或超时成功均拒绝。auth/storage/content 仍 not_ready，监听不代表业务就绪或激活。
 
-`DEV-M0-W2` 把“合同接收”与“合同编译”分为两个写入所有者：根 intake 脚本验证、保存不可变输入并拥有 rollover/read snapshot 互斥；`packages/contracts/scripts/generate-contracts.mjs` 只从锁内一致快照生成产品资产。生成器拒绝外部 `$ref`、来源版本/双哈希漂移和手改生成物，并保留已登记的 `x-unique-by` 验证扩展；运行时 validator 按 schema 延迟编译，只返回数量有上限的 schema 路径与关键字，不回显请求正文。
-
-`DEV-M0-W3` 由 `apps/api/src/runtime-config.ts` 单独拥有 profile、auth、bind、port、build version 与错误脱敏；配置必须先于 Fastify 构造通过。该历史切片当时只有 `formal-dev|test + AUTH_MODE=mock + 127.0.0.1` 可启动；当前 Feishu 配置条件见 [API 运行配置](reference-api-runtime-config.md#1-单一-profile)；公共 package 入口只提供 `startApi()` 和窄 `close()` 生命周期，不暴露 Fastify 实例或替换路由 owner 的 factory。自动 HEAD 派生继续关闭。
-
-`DEV-M0-W4` 由 `packages/database` 单独拥有 DDL source split、不可变 SHA catalogue、`customer_agent_meta.schema_migrations` 账本、固定 advisory-lock key、逐 migration 事务与后验验证。生成器机械证明上游可执行区间完整且只归属一次；runner 要求调用方传入同一个已连接 `pg.Client`，并把 migration 与账本行放在同一事务。API startup 不调用这一控制面，runtime pool 不获得 migration-owner 能力。
-
-`DEV-M0-W5` 在 `apps/api/src/runtime-config.ts` 增加只在进程内传递、仅允许本机 PostgreSQL 的 DB bootstrap config，并由 `apps/api/src/service-repository.ts` 单独拥有一个 `pg.Pool`、schema 指纹、single-flight deadline、错误归一化与幂等关闭；`runtime-diagnostics.ts` 只输出稳定、脱敏的运行诊断词表。`GET /health` 不触碰依赖；`GET /ready` 通过一次只读查询核对 database、PostgreSQL 15、`schema.v1.12`、8 个函数 + 2 个视图的完整可信 search 依赖摘要、`pgcrypto.digest` extension 所有权、runtime/login/definer 双向角色边界、parameter ACL，以及当前数据库和全部用户 schema 的精确表/列/函数有效 ACL。任意非 owner 的 `public CREATE` 与 deadline 后才完成的成功探针也失败关闭；auth/storage/content 明确保持为 `not_ready`。因此 W5 的服务可以监听并证明基础设施状态，但仍不会获得业务就绪或 runtime activation。
-
-`DEV-M1 W0/W1` 在不改写上述历史切片的前提下前滚到 `schema.v1.13`：第十段 migration 只替换受控 search projection 与 schema comment，精确的 v1.12 ledger 只计划 `0010`。API 新增进程内 opaque mock session、成对 mock header、策略只读路由和 Owner-only 管理写入口。私有 bootstrap 在任何 pool/Fastify 构造前验证两条不同登录 DSN 指向同一数据库目标、总连接预算和互不复用的 HMAC 域；管理 SQL 每次写入前同时证明登录、`app_content_admin`、`cs_ai_definer`、`set_policy_flag` 定义和 ACL，任一角色或函数漂移均失败关闭。未捕获请求异常只返回稳定 500 合同，不回显原始错误；空 JSON、坏 JSON、超大正文和不支持的媒体类型统一返回稳定 400。
-
-`DEV-M1 W2` 继续以追加方式接收 `schema.v1.14`：第十一段 migration 只增加 ready-no-hit 上下文，精确 v1.12/v1.13 ledger 分别只规划缺失后缀。API 的 `SearchRepository` 在一条参数化 SQL 内完成 scope-only 快照读取并返回已门禁候选池；`search-decision` 拥有相关性、确认/断言冲突与 Top 3；`SearchService` 映射公开候选字段。历史 bigram AND + ILIKE 主召回已由该判定层取代，来源/平台/商品/有效期门禁仍只在数据库。W2 结束时 `/v1/search` 已有鉴权、输入门禁、脱敏/HMAC 与稳定错误壳，但 operation 暂时固定 503；该临时边界已由下述 W3/W4 事务接线取代。
-
-`DEV-M1 W3/W4` 由 `EventRepository` 拥有 runtime `PoolClient` 事务、版本化 HMAC 幂等、fencing 和事件状态机。搜索在同一事务内完成受控检索、`query_events`、精确候选四元组和 `idempotency_complete`；当前只放行 synthetic，查询文本固定 suppressed。来源拒绝先回滚业务事务，再用新连接写不含原文/定位符的审计。Adoption 由数据库唯一键保证 first-wins，`adopted` 只代表成功复制；Escalation 保持非终态并按 query/action 返回稳定事实。只有搜索成功而 telemetry INSERT 单独不可用时返回零事件的 `collection_disabled`。
+- `DEV-M1 W0/W1` 从 v1.12 只追加 0010，v1.13 仅换 search projection 和 schema comment。API 加进程内 opaque mock session、成对 mock header、策略读及 Owner 写。创建池和 Fastify 前核对异登录同库、总连接预算及 HMAC 分域。管理写前逐次验登录、app_content_admin、cs_ai_definer、set_policy_flag 定义与 ACL，漂移即拒。异常脱敏 500，空、坏或超大 JSON 及不支持媒体返回 400。
+- `DEV-M1 W2` v1.14 的 0011 只加 ready-no-hit 上下文，旧账本仅补缺失后缀。SearchRepository 单条参数化 SQL 取范围快照，来源、平台、商品及有效期门禁归库。search-decision 取代 bigram AND + ILIKE，管相关性、确认/断言冲突和 Top 3。SearchService 映射公开字段。/v1/search 当时已有鉴权、输入门禁、脱敏/HMAC 与稳定错误，临时 503 后由 W3/W4 接线。
+- `DEV-M1 W3/W4` EventRepository 管 PoolClient 事务和事件状态。事件、待办、运营、资料导入与发布共用 `apps/api/src/repository/idempotency.ts`。只读查询未命中后才能申请写入资格，只有获得版本号的申请才能在原连接、原操作和原持有者下完成写入。各调用方仍负责事务、重放校验和 200 或 202 状态码。合成搜索同事务检索、记 query_events、候选四元组及 idempotency_complete，文本 suppressed。拒来源先回滚再换连接审计，禁原文和定位符。Adoption 唯一键首写生效，adopted 只表示已复制。Escalation 非终态，按 query/action 读稳定事实。仅检索成功而单独 telemetry INSERT 不可用才报零事件 collection_disabled。
 
 `G1A-E0 T1～T3` 只存在于 API 测试支持目录：读取器要求仓外绝对规范路径、0700 根目录、0600 当前用户普通文件、固定四成员、无软/硬链、大小/LF/canonical JSON、仓外 manifest SHA-256 锚点、与实际 ID 清单绑定的 comparison manifest hash、DLP/独立性 EVD 和 20+12+18 冻结分母；装载器在一次性 PostgreSQL 15 中用正式 question/governance hash 与四域 source gate 做事务内后验，任一失败整批回滚。runner 以 `REPEATABLE READ READ ONLY` 事务调用同一 `SearchBackend/SearchRepository`，保持 HTTP、事件和桌面不参与。Node 网络守卫的观察面显式为 `NODE_TCP_FETCH_GUARD_ONLY`，`process_guard_attempts=0` 不能冒充宿主级零出站或 OS 沙箱；成功或失败都必须关闭 client、停止集群并删除临时目录，内部报告保留聚合及逐题候选观测；输出通过版本化安全交付合同。T3 仅自动评估 `expected_search_action`，其候选结论写入 `search_action_result`；`downstream_action` 在 T5 前保持 `NOT_EVALUATED`，因此整体 `decision` 不得提前通过，硬失败还会使受控包命令非零退出。该实现不进入 `apps/api/dist`，纯合成结果固定为 `NOT_SIGNED / NOT_EVALUATED`。
 
@@ -181,66 +186,68 @@ Main 为已解析的产品 profile 创建 `ProductAnnounce`，并注册公告、
 
 ## 3. 窗口和安全边界
 
-`OverlayRole` 只有 `fox | query`。`RendererRole` 是 `fox | query | dashboard | login | sop`（`apps/desktop/src/shared/overlay-events.ts`，由 `window-role.ts` 从 `?role=` 读取）。
+`window-role.ts` 读 `?role=`。`OverlayRole` 仅 fox、query，用 `index.cjs`。其余各用同名独立 preload。
 
-| RendererRole | Renderer | preload | 主要能力 |
-| --- | --- | --- | --- |
-| `fox` | `FoxApp` | overlay `index.cjs` | 浮窗拖拽、贴边、快捷键唤起、打开 Query |
-| `query` | `QueryApp` | overlay `index.cjs` | 查询胶囊、BM25/hydrate 或未登录 S0 fixture 检索、复制、内容测量与缩放意图、打开 Dashboard / SOP |
-| `dashboard` | `DashboardApp` | 独立 `dashboard.cjs`（`dashboardWording` / `dashboardContent` / `dashboardIteration` / `dashboardOps`） | 当前页是工作台、内容库、SOP、资料审核、设置。内容库只读当前发布目录。preload 保留旧 SOP 与待办通道，但普通服务不提供这些旧操作，见下文。资料页走 `dashboard:content-parse` 与 import-then-publish（无独立 import IPC）。软件目录禁止 latest.yml。没有 `dashboardAnnounce` 或 `dashboardDesk`。 |
-| `login` | `LoginApp` | 独立 `login.cjs` | 飞书 / 账号 chooser；isolated session；不进 `trustedContents()` |
-| `sop` | `SopApp` | 独立 `sop.cjs` | 渲染流程投影。v12 注册表由 Main 按办理实例分派窗口、缩放和书签，指令仅进自身主帧。Dashboard 打开时收起 SOP 并保留进度 |
+| RendererRole | Renderer | 主要能力 |
+| --- | --- | --- |
+| fox | FoxApp | 拖拽、贴边、快捷键和打开 Query |
+| query | QueryApp | intake、旧 BM25/hydrate 或未登录 S0 查询，复制、测量、缩放及打开 Dashboard / SOP |
+| dashboard | DashboardApp | 只读发布目录，保留旧 SOP 与待办。旧资料走 `dashboard:content-parse` 后导入发布，无独立 import IPC。禁 latest.yml，无 dashboardAnnounce 或 dashboardDesk。见[装配](#桌面查询与工作台装配) |
+| login | LoginApp | 飞书与账号选择，隔离 session，排除于 `trustedContents()` |
+| sop | SopApp | 流程投影。Main 按 v12 办理实例分派窗口、缩放及书签，只发自身主帧。打开 Dashboard 收起 SOP，保留进度 |
 
-所有受信 renderer 都通过 `contextIsolation: true`、`sandbox: true`、`nodeIntegration: false` 的窗口偏好运行。`apps/desktop/src/shared/overlay-events.ts` 和 `apps/desktop/src/shared/contracts.ts` 是 main 与 preload/renderer 共同遵守的协议边界。任何新能力都应先增加窄类型的 channel、validator 和失败返回，再接到 UI。
+受信窗口均用 `contextIsolation: true`、`sandbox: true`、`nodeIntegration: false`。协议见 `shared/overlay-events.ts` 与 `shared/contracts.ts`。先定义窄通道、校验与失败返回，再接 UI。
 
-API 的普通启动在认证与岗位检查后拒绝无店铺范围的旧查询统计、优化待办、不准反馈、旧 SOP 目录与维护，以及旧话术修改和下架。显式合成测试装配可在 `test` 配置下调用这些接口，调用方须提供隔离的合成依赖；配置名称本身不能保证数据隔离。新版资料发布、查询与复制继续使用既有资格和权限链。
+API 默认在认证和岗位检查后拒绝无店铺范围的旧查询统计、优化待办、不准反馈、SOP 目录与维护、话术修改及下架。仅 `test` 显式注入隔离合成依赖才可调用。新版发布、查询和复制沿用资格与权限链。
 
-Dashboard 没有 overlay 的 `customerAgent`（search / login / copy / inaccuracy）。独立 `dashboard.cjs` 只暴露话术库只读、内容会话/解析/发布、话术优化待办 list/start/close，以及 `dashboardOps`（检索账 / SOP / 话术下架 / 软件目录 / 打开下载页）。这是有意收窄，不是「完全无 preload」。ops-loop HTTP 已由 Main `dashboard-ops-loop.ts` 消费冻结合同；不要把通用 IPC 或 Node 权限塞进当前窗口。
+Dashboard 禁用 overlay 的 `customerAgent`（搜索、登录、复制、不准反馈）、通用 IPC 和 Node 权限。旧待办仅 list/start/close。`dashboardOps` 提供检索账、SOP、话术下架、软件目录和下载页入口。Main `dashboard-ops-loop.ts` 消费冻结 HTTP 合同。
 
 ## 4. 数据边界
 
-下图合同组件数与数据库版本保留旧切片示意（165 / v1.17），不是当前 P2 版本；当前消费范围以页首和 [P2 交接](reference-content-intake-p2-contract-handoff.md)为准。图形版本标注尚待专门同步，本次未重绘。
+下图沿用旧切片 165 / v1.17，当前版本见页首及 [P2 交接](reference-content-intake-p2-contract-handoff.md)。
 
 ```text
-SYNTHETIC_SCRIPTS ──local searchScripts──> Query view model
-                                      └──copyText──> system clipboard
+SYNTHETIC_SCRIPTS → 本地 searchScripts → Query view model → copyText → 系统剪贴板
 
-dashboardWording.list ──snapshotCatalog (matchesLease) / 磁盘 hydrate 回退──> 话术库
-dashboardOps           ──scriptDelete pending_review──> 话术库下架
-dashboardIteration     ──iteration-tasks──> 管理概览待办
-dashboardContent       ──parse / publishDraft (import-then-publish)──> 内容管理
-dashboardOps           ──sop catalog/import/patch/delete──> SOP
-dashboardOps           ──metrics/retrieval、metrics/question──> 管理概览 KPI
-dashboardOps           ──software/releases──> 系统同步软件目录
-productSearch.reportInaccuracy ──POST /v1/inaccuracy-reports──> 话术不准
+dashboardWording.list → snapshotCatalog (matchesLease) 或磁盘 hydrate → 话术库
+dashboardOps
+  ├─ scriptDelete → pending_review 下架
+  ├─ SOP catalog/import/patch/delete
+  ├─ metrics/retrieval、metrics/question → 概览 KPI
+  └─ software/releases → 同步软件目录
+dashboardIteration → iteration-tasks → 概览待办
+dashboardContent → parse / publishDraft (import-then-publish) → 内容管理
+productSearch.reportInaccuracy → POST /v1/inaccuracy-reports
 
-contracts/upstream/customer-agent/<contract_set_id>
-  ──VERIFIED_NOT_ACTIVATED──> packages/contracts codegen
-                                ├─ bundle.generated.yaml
-                                ├─ openapi.generated.ts
-                                └─ 165 component runtime schemas
-                                          ├─ HealthResponse ──> apps/api GET /health
-                                          └─ Ready/NotReady ──> apps/api GET /ready
+contracts/upstream/customer-agent/<contract_set_id> (VERIFIED_NOT_ACTIVATED)
+  └─ packages/contracts 生成 bundle.generated.yaml、openapi.generated.ts 及 165 个运行时 schema
+     ├─ HealthResponse → API GET /health
+     └─ Ready/NotReady → API GET /ready
 
-v1.17 migrated PG15
-  ├─ app_runtime pool ──> readiness / search / events / import / announce / iteration-tasks / ops-loop
-  ├─ isolated app_content_admin pool ──> policy / publish / rollback
-  └─ 独立 auth / worker / review 能力池 ──> 产品会话 / 导入处理 / 审核质量门
+PG15 v1.17
+  ├─ app_runtime → readiness / search / events / import / announce / iteration-tasks / ops-loop
+  ├─ 隔离 app_content_admin → policy / publish / rollback
+  └─ 独立 auth / worker / review 池 → 产品会话 / 导入处理 / 审核质量门
 
-/v1 search + events ──synthetic transaction 可用──> renderer 仍不允许直连
-/v1 auth adapter ──D1 会话与 D2 search/copy 已接线──> renderer 仍不允许直连
+/v1 合成事务 search + events、auth adapter（D1 会话与 D2 search/copy）禁 renderer 直连
 
-仓外 G1A-E0 package ──test-only verifier──> ephemeral PG15
-  └─ same SearchBackend + zero events ──> scrubbed aggregate report（NOT_SIGNED）
+仓外 G1A-E0 → 测试 verifier → 临时 PG15 → 同一 SearchBackend
+  └─ 零事件，仅交付脱敏聚合报告（NOT_SIGNED）
 ```
 
-上图 Dashboard 数据面不再走 `DASHBOARD_MANIFEST` 冒充生产数字。话术库、待办、内容发布、ops-loop（SOP / 检索账 / 话术下架 / 软件目录）和 Query 不准落库画在该 ASCII。没有产品会话时这些写口仍 fail-closed，页面写一句何时会有数据，不写「未接入」。
+无产品会话时，工作台写口关闭。
 
-未登录的 S0 仍由 `apps/desktop/src/renderer/features/search/search-service.ts` 做本地 n-gram，返回展示用 `RankedScript`。合成登录后由 main `ProductSearch` 走仓外 BM25 + RRF 与可选 MiniMax；有 hydrate 快照时不打 leftover `/v1/search`。见 [桌面语义检索](reference-desktop-retrieval.md)。正式衔接必须在对应切片由本仓 main-process adapter 和正式服务模块完成，不能把 fixture 直接插入正式表，具体字段缺口见 [原型基线 → 正式九端口](reference-api-adapter-handoff.md)。
+S0 未登录时 `search-service.ts` 用本地 n-gram 返回 `RankedScript`。合成登录后 Main `ProductSearch` 用仓外 BM25、RRF 和可选 MiniMax，有 hydrate 不调 `/v1/search`。见[桌面语义检索](reference-desktop-retrieval.md)。正式衔接经 Main adapter 和正式服务，禁止将 fixture 写入正式表。
 
-`customer-agent-contract-set/v2` 工具仅为 1.21.0/schema.v1.23 组合候选增补九件封闭运行伴随输入（共十二件包），逐件绑定源 Git、安装清单、外层 SHA 和消费锁；暂存副本必须与已核验源 manifest 完全一致。受锁消费者提供只读 `runtime_sources`，静态接收不执行 SQL 或代替运行安装器校验迁移账本。治理 `e35c0c0` 已冻结并导出完整包，产品已实际 intake；生成器验证前32段安装依赖后追加0033，消费锁仍 VERIFIED_NOT_ACTIVATED。 CSV v3 已按治理 `adbc7b1` 实际接收14件封闭包，核对来源SHA独立冻结/批准并拒绝浅克隆；0034只追加已冻结CSV增量，前33段不变。现行 v4 从治理 `db6ba13` 实际接收16件包，保留旧CSV installation与十项依赖，外加新安装清单和ACL；0035事务先核验旧34段的完整物理状态，再授权、写账本并核验新状态，任一步失败整体回滚。其完整性与历史兼容规则见 [P2 合同交接](reference-content-intake-p2-contract-handoff.md)。
+[合同交接](reference-content-intake-p2-contract-handoff.md)保留兼容规则。以下均已接收，静态接收不执行 SQL 或代验账本。
 
-合同快照只由 `scripts/customer-agent-contract-set.mjs` 接收和复核：目录成员、来源 commit、字节数与 OpenAPI / DDL SHA-256 任一不符即失败。`packages/contracts` 在该验证之后生成并校验组件合同；它不修改消费锁，`runtime_activated=false` 继续成立。`apps/api` 读取 provenance 和 HTTP component validators；D2 main 使用该包的运行时 validator；shared 仅导入合同类型，renderer/preload 不加载合同运行时。当前 `/v1` 已实现合成产品身份、内容导入与审核发布、公告、synthetic-only Search + Events 主链、coach/owner 的冻结 iteration-task 列表/开始/关闭，以及 OpenAPI 1.14.0 ops-loop；桌面 D1 会话/HTTP adapter 已实现，D2 搜索与复制已接线，不准落库与 `dashboardOps` 已接到同一产品会话，方案为 APPROVED。真实 `approved_redacted/pilot_recorded` 与正式运行激活仍受各自批准门约束；飞书登录 provider 已存在，P2 原生组织观察/登记刷新/writer 已进入 src 单一所有者并仅由合成 host 装配；本期确认直发不装配审批 transport，旧审批只保留历史读取和失效约束。
+- `customer-agent-contract-set/v2`（`e35c0c0`，1.21.0/schema.v1.23）增九件运行伴随输入至十二件，逐件绑源 Git、安装清单、外层 SHA 与消费锁，暂存件须同已验 manifest。只读 `runtime_sources`。生成器验前 32 段后追加 0033，仍 VERIFIED_NOT_ACTIVATED。
+- CSV v3（`adbc7b1`）14 件，验来源 SHA、独立冻结及批准，拒浅克隆。0034 只追加冻结 CSV 增量。
+- v4（`db6ba13`）16 件，保留 CSV 安装及十项依赖，新增清单和 ACL。0035 同事务验前 34 段物理状态、授权、记账及后验，失败整体回滚。
+
+`scripts/customer-agent-contract-set.mjs` 独占接收复核，成员、commit、字节数及 OpenAPI / DDL SHA-256 均须一致。验证后 `packages/contracts` 生成并检查组件，不改消费锁，`runtime_activated=false`。API 读 provenance 和 HTTP 校验器，D2 Main 用运行时校验，shared 只导类型，renderer/preload 不加载合同运行时。
+
+`/v1` 合成身份、导入审核发布、公告、Search + Events、coach/owner 待办 list/start/close 与 1.14.0 ops-loop 已实现。D1 会话与 HTTP、D2 查询复制、不准落库及 `dashboardOps` 共用产品会话（APPROVED）。`approved_redacted/pilot_recorded` 和正式激活另批。已有飞书登录 provider，P2 组织观察、登记刷新与 writer 由 src 独占，仅合成 host 装配。直发无审批 transport，历史审批仅读取和约束失效。
 
 ## 5. 测试和验证层级
 
@@ -264,13 +271,16 @@ v1.17 migrated PG15
 
 Query 手动展开尺寸由 overlay 状态机保存并应用到后续结果。renderer 发送有序手势的方向和相对位移，Main 从原生起始 bounds 计算并回传实际尺寸。详见[缩放合同](reference-desktop-contracts.md#4-query-实测布局与缩放-ack)。
 
-`apps/desktop/src/shared/overlay-machine.ts` 是 Fox / Query overlay 的唯一状态与转换所有者，集中保存 lifecycle/content phase、active surface、handoff identity/mode、focus intent、layout/resize sequence、drag session/settle identity、session epoch、generation 和 window generation。`applyOverlayEvent` 是纯函数，返回 `applied / ignored / rejected`、下一状态和 typing 后的 `NativeEffect[]`；BrowserWindow、focus、bounds、timers 和 renderer command 只能由 `overlay-controller.ts` 执行这些 effect。迟到 handoff、layout、drag、blur、session、release 和内容事件按 window generation、session epoch、handoff/layout sequence、release/content revision 与 drag settle identity fail-closed，不能重新打开已关闭窗口、回滚 release 或提交旧显示器的 bounds。Query 首次订阅晚于打开命令时，reducer 重放创建 opening 时保存的原始 `prepare-search`，不会用零中心或 identity transform 重造动画起点。
+`apps/desktop/src/shared/overlay-machine.ts` 独占 Fox / Query 的生命周期、内容阶段、活动窗口、handoff 身份与模式、焦点、布局与缩放序号、拖动及收尾身份、会话及窗口代次。纯函数 `applyOverlayEvent` 返回 `applied / ignored / rejected`、新状态与 `NativeEffect[]`。
 
-Main 将同一个 `OverlaySnapshotProjection` 投影到 Fox / Query：`contract` 的类型、构造与运行时校验直接来自 ARC-01 `@customer-agent/unified-contracts`，外层只增加桌面渲染所需的 content/release sequence、focus、drag、Fox edge 与 shortcut 只读视图。projection 对顶层、handoff、layout、drag、session、settle、Fox、shortcut、rect 和 pending-open plan 都使用 exact-key 校验；renderer 不维护第二份 authoritative handoff/layout 真值。每条 renderer report 携带发起时的 session epoch、generation、window generation 与 content revision，release change 另带服务端单调 `releaseSequence`，Main 不让当前状态替旧事件补身份。没有 snapshot 时 Query 不生成默认 identity，也不报告 UI、layout 或 release。session epoch 变化通过 injectable typed work port 实际取消旧 query/copy、清空内容并把焦点恢复到仍存活的 Query；窗口重建只接受当前值加一的 generation，保留当前 release，并使旧 ACK 全部失效。新增的 `overlay:event` 是固定、精确 payload 的窄通道，也只接受可信主 frame；frame observation 作为其封闭事件变体，没有通用 IPC。
+- **交接。** Query 模式确认可晚于展开。overlay preload 首次注册 `onOverlayCommand` 后发 `overlay:query-subscribed`，不缓存命令。Main 仅受理可信 Query 主帧，按当前开关意图交接。迟订阅重放 opening 原始 `prepare-search`，保留动画起点，不重开已关窗口。
+- **只读投影。** Main 向两窗发布同一 `OverlaySnapshotProjection`。ARC-01 `@customer-agent/unified-contracts` 定义、构造并校验 `contract`。桌面补充内容和发布序号、焦点、拖动、Fox edge 和快捷键。顶层及 handoff、layout、drag、session、settle、Fox、shortcut、rect、pending-open plan 均验精确键。renderer 不另存交接或布局真值。缺快照时 Query 不造身份，不报 UI、布局或发布。
+- **事件。** `overlay:event` 只收可信主帧的封闭类型，含帧观测。报告自带发起时的 session epoch、generation、window generation 和 content revision，发布变化另带服务端单调 `releaseSequence`。Main 不补身份。拒绝旧代、旧交接、旧布局、旧拖动和旧内容事件，含 blur，禁止倒退发布和提交旧屏 bounds。换会话经 typed work port 取消查询和复制、清空内容并复焦存活 Query。重建仅接受窗口代次加一，保留发布并作废旧 ACK。
+- **内容。** 仅 `RESULTS` 或 `COPIED` 能进入 `COPIED`。空问题、命中、空结果和错误可重置活动内容态，revision 递增。
+- **副作用。** 仅 `overlay-controller.ts` 按 reducer 的 `NativeEffect` 执行窗口、焦点、bounds、timer 和 renderer 命令，含 Query 再激活、显示锚点、布局 ACK 和快捷键状态。事件被拒不改布局、不 ACK。原生回退缩放完成后 Main 发 `LAYOUT_FALLBACK_APPLIED`，reducer 再给 `SEND_RENDERER_COMMAND`。嵌套 effect 全部执行后只发一次快照。快照不触发转换，不重排已消费的超时。
+- **超时。** 交接、布局、拖动按创建时会话、代次和窗口身份回到 reducer 判定回退。布局另验序号与内容版本。重试、关闭或旧代 timer 不能补发命令。原生拖动、显示器协调及收尾绑定会话、窗口与 drag generation，生命周期或拖动换代后停用旧 timer。
 
-Reducer 的 content transition table 保留原产品的合法路径：`RESULTS` / `COPIED` 才可进入 `COPIED`，空问题、命中、空结果和错误可从活动内容态重置；content revision 单调递增，迟到事件不能覆盖新内容。Main 在完整 effect 队列收敛后只发布一次快照；布局 ACK 的嵌套 effect 不再回放旧快照或重排已消费的超时。handoff、layout 和 drag timeout effect 携带创建时的 session / generation / window identity，layout 还携带 sequence 与 content revision；超时回到 reducer 判定后才执行 fallback，retry、关闭和旧代 timer 不能在当前状态上产生迟到的 renderer command。
-
-所有 transition 驱动的 renderer command 都由 `NativeEffect` 表达，包括 Query reactivation、display anchor 同步、fallback layout ACK 和 shortcut status。fallback native resize 完成后，Main 发出 `LAYOUT_FALLBACK_APPLIED`，再由 reducer 产生 `SEND_RENDERER_COMMAND` ACK。Main 只保留 effect executor 内的发送入口；snapshot 发布是 effect 队列收敛后的单向投影，不参与状态转换。被 reducer 拒绝的 layout report 不再按当前状态改原生 bounds 或提交 ACK。原生 Fox drag transaction、display reconciliation 和 post-drag work 绑定 session / window identity 与 drag generation，lifecycle 或 drag generation 变化后旧 timer 不得执行。frame 指标使用完整 origin identity 加 command kind/id，`coldMs` 是首个完成观测自身的 callback duration，并明确只测 Main 发送到 renderer callback，不宣称 paint completion。
+帧指标绑定完整 origin 身份及命令 kind/id。`coldMs` 取首个完成观测的回调耗时，从 Main 发送至 renderer 回调，不代表绘制完成。
 
 ```text
 unit          纯函数、协议、脚本和安全门
@@ -282,67 +292,30 @@ e2e           Electron 窗口与多进程链路
 manual        真 macOS / Windows、Stage Manager、Dock、签名与合成器
 ```
 
-常用入口：
-
-```bash
-pnpm test             # contracts + API + desktop unit/component；不含 Electron E2E
-pnpm test:contract    # 生成物、165 个 component schema 与正反边界
-pnpm test:api         # 配置拒启、未注册路由、合同 health 与真实 loopback
-pnpm --filter @customer-agent/api test:integration # 隔离 PG15 runtime pool/schema/ACL
-pnpm test:g1a:e0    # 真实包同形的纯合成 E0：输入边界、PG15、同一 SearchBackend、清理
-pnpm test:g1a:e0:package # 仅在仓外真实包及 manifest SHA 已获授权时运行
-pnpm contracts:codegen:check # 重新生成到内存并做字节级零漂移检查
-pnpm test:float       # 浮窗相关快速回归
-pnpm test:e2e:float   # build 后只跑浮窗 E2E
-pnpm check            # Linux/本机统一非设备总门；含候选产物生成与扫描
-pnpm artifact:m0:verify # 只复核非部署型 contracts/database/API 候选产物
-pnpm lint
-pnpm typecheck
-pnpm build
-pnpm check:architecture # 模块依赖方向；不启动应用
-```
+`pnpm help:dev` 列命令。`pnpm test` 跑合同、API、桌面单元与组件，不含 Electron E2E。`pnpm check` 是非设备总门，含候选产物生成与扫描。`pnpm test:g1a:e0` 只用合成输入，`pnpm test:g1a:e0:package` 须已获仓外包与 manifest SHA 授权。
 
 自动化 renderer 点击不能冒充真实 WindowServer、Dock、Stage Manager 或 Windows 合成器证明。真实设备门禁继续列在 [如何验证桌面 Demo](how-to-verify-desktop.md)。
 
 ## 6. 生成物与清理边界
 
-源码仓只保留可复现输入和冻结证据。以下内容可以重新生成或重新安装：
+`pnpm clean:generated` 只清派生产物，含 `apps/api/dist/`、`release/local-unsigned/`、`release/m0-formal-runtime-candidate/`（W6，`pnpm artifact:m0:build` 重建）和 `apps/desktop/` 下的 `out/`、`test-results/`、`playwright-report/`、`node_modules/.vite*` 及 `build/icon.png`、`icon.ico`、`icon.icns`。图标由脚本或打包重建。
 
-| 类型 | 路径 | 处理方式 |
-| --- | --- | --- |
-| Electron/Vite 输出 | `apps/desktop/out/` | `pnpm clean:generated` |
-| 本地未签名包 | `release/local-unsigned/` | `pnpm clean:generated` |
-| W6 非部署型正式服务候选 | `release/m0-formal-runtime-candidate/` | `pnpm artifact:m0:build` 重建；`pnpm clean:generated` 清除 |
-| 派生打包图标 | `apps/desktop/build/icon.png`、`icon.ico`、`icon.icns` | `pnpm clean:generated`；按需重新运行图标生成或打包脚本 |
-| 测试报告 | `apps/desktop/test-results/`、`apps/desktop/playwright-report/` | `pnpm clean:generated` |
-| Vite 临时缓存 | `apps/desktop/node_modules/.vite*` | `pnpm clean:generated` |
-| API TypeScript 输出 | `apps/api/dist/` | `pnpm clean:generated` |
-| 依赖 | 根、`apps/api/node_modules/`、`packages/database/node_modules/` 与 `apps/desktop/node_modules/` | 只有归档时才用 `pnpm clean:deep` |
-| CodeGraph 索引 | `.codegraph/` | 本地工具状态，不进业务提交 |
-| 用户参考 ZIP | `clawd-on-desk-0.15.0.zip` | 只读、忽略、不得复制资源进仓 |
+根与各包依赖仅归档时用 `pnpm clean:deep`。`.codegraph/` 不入库。忽略只读参考 `clawd-on-desk-0.15.0.zip`，禁止复制资源进仓。
 
-`pnpm workspace:check` 对所有保留输入实行三个独立 allocated-byte 预算：源码/测试/文档/资产/迁移/生成源码与配置 19.25 MiB、冻结合同 `contracts/upstream/` 16 MiB、冻结证据 `evidence/` 10.5 MiB，总量 45 MiB；任一分组或总量超限均失败。依赖、各已知包构建输出和精确派生图标单独统计，不误算成源码增长，也不借此排除未知文件或冻结历史。分组共享 inode 计数以避免重复统计硬链接，实际字节构成与批准依据见[预算收尾证据](../evidence/qa/intake-size-closeout/README.md#批准后的正式预算检查)。它还验证根 workspace 门面不声明版本，并要求 `.gstack/package-json-path` 唯一指向 `apps/desktop/package.json`，避免发布版本与安装包版本分叉。清理器是精确 allowlist，遇到未知路径或符号链接会停止。
+`pnpm workspace:check` 按逻辑字节核对源码输入、冻结合同、冻结证据的分组及总额。上限见[检查脚本](../scripts/workspace-hygiene.mjs)，[历史预算](../evidence/qa/intake-size-closeout/README.md#批准后的正式预算检查)保留原口径。根门面禁版本，`.gstack/package-json-path` 只指向 `apps/desktop/package.json`。清理遇未知路径或符号链接即停。
 
 ## 7. 当前架构评价
 
-当前目录结构已经把合同接收/校验、migration 控制面、API host、runtime/admin 双 pool、SearchBackend、事件事务、内容导入/发布、桌面产品 adapter、测试专用 E0 runner 和生产栈 supervisor 分到各自 owner；两个 API pool 不共享登录，renderer 权限未放宽。2026-10-14 在 `4a22c6b` 上运行 `pnpm check:architecture`，438 个源码/配置文件、0 个依赖方向违规。更早的记录仍有效：`main@4739c39` 的 CI run `37024571842` 是 303 个文件、0 违规；统一工作台当时是 389 个文件、0 违规。`runtime_activated=false` 和 synthetic-only 边界仍保留。
+[目录归属](#2-目录归属)区分合同、迁移、API host、检索与事件事务、内容、桌面、E0 runner 和生产栈 supervisor。runtime/admin 分池分登录。renderer 权限不变，`runtime_activated=false`，仅合成。`pnpm check:architecture` 历史记录均为零违规，`4739c39` CI `37024571842` 检查 303 文件，统一工作台 389，2026-10-14 `4a22c6b` 为 438。
 
-工作台的侧栏有工作台、内容库、SOP、资料审核、设置。`IntakeManagement` 同时支撑工作台摘要和资料审核。`IntakePermissions` 挂在「设置」，页内分别渲染授权与账号能力。话术库是常驻的 `IntakeLibrary`。legacy 工作台的 SOP 读取当前会话树。FAQ 与远程工作台通过 `dashboard:workbench-mode` 读取 Main 的手动流程入口状态，办理入口留在 Query。使用记录没有来源时写「使用记录还不能在这里看。」。`DASHBOARD_MODULE_IDS` 与这五页一致。知识库组件、本机草稿路由和对应 Main/preload 通道已删除；既有磁盘文件保留但运行时不读写。字段见[资料页与设置页](reference-intake-pages.md)。
+- ARCH-01 管依赖方向，ARCH-02 抽取 `@customer-agent/retrieval-core`，ARCH-03 分离 API runtime/config/features，ARCH-04 分离桌面平台、查询视图模型和组件。桌面检索 adapter 管领域字段与发布租约，`server.ts` 组合路由与合同。
+- [OVL-01](#53-桌面-overlay-单一状态所有者ovl-01) 只收口 overlay 决策。`FoxApp.tsx`、`QueryApp.tsx` 读快照，后者仍管查询命令及内容。查询传输、SOP、API 和数据库归属不变。
+- `DashboardApp.tsx` 管导航、侧栏四阶段和拖宽。`DASHBOARD_MODULE_IDS` 对应工作台、内容库、SOP、资料审核、设置。`IntakeManagement` 支撑摘要和审核，`IntakePermissions` 区分授权与账号，`IntakeLibrary` 常驻。旧 SOP 读当前会话树。FAQ 与远程工作台经 `dashboard:workbench-mode` 读手动流程入口，办理在 Query。无来源时写「使用记录还不能在这里看。」。知识库、本机草稿及对应 IPC 已删，保留原文件且不读写。见[资料页与设置页](reference-intake-pages.md)。
+- `shared/fox-presence.ts` 管姿态、截止和几何。`renderer/lib/fox-presence-runtime.ts` 管 DOM、`setTimeout` 和 `Date.now`，禁止 Main、preload 导入。
 
-四个结构性改造已落地：ARCH-01 的依赖方向门、ARCH-02 的 `@customer-agent/retrieval-core`、ARCH-03 的 API runtime/config/features 拆分，以及 ARCH-04 的桌面平台/查询 view-model/展示组件拆分。OVL-01 随后把窗口 handoff、layout、focus、drag、session 与 renderer phase 收口到共享 overlay reducer；`overlay-controller.ts` 只执行 typed native effects，`QueryApp.tsx` 和 `FoxApp.tsx` 只消费 snapshot，`DashboardApp.tsx` 继续拥有工作台导航状态。
+[叶子模块合同](reference-extracted-module-contracts.md)列输入、输出、协议和测试，非跨窗公共 API。合同运行时、迁移控制面和安全边界 RFC 仍为 `DRAFT · 等待第二个真实消费者`，暂不抽公共包。本机 CodeGraph 索引不入库，按 `AGENTS.md` 选择索引或定向搜索。
 
-剩余耦合是有意保留的产品语义：检索 adapter 仍绑定桌面字段与发布租约，API `server.ts` 仍组合本项目的路由和合同，主状态机仍集中在上述入口。三份可复用能力 RFC（合同运行时、Migration 控制面、安全边界）均为 `DRAFT · 等待第二个真实消费者`；当前项目单独通过不能证明跨项目复用，出现第二个真实消费者前不继续抽公共包。
-
-CodeGraph 已就绪：仓根有 `.codegraph/`，本机 CLI 与 MCP 服务均可用（当前服务版本 1.6.0），本轮已用它读取跨模块调用路径。索引属于本机工具状态，不提交到业务仓；改代码前优先用 CodeGraph，索引过期或不可用时按 `AGENTS.md` 的规则降级到定向源码检查。
-
-
-高耦合业务入口仍按领域分工：`overlay-controller.ts` 执行 overlay typed effects，`QueryApp.tsx` 拥有查询命令与业务内容，`DashboardApp.tsx` 负责侧栏四阶段与拖宽。OVL-01 明确只把 overlay 窗口生命周期、handoff、layout、focus、drag 与 session 的决策移到 shared reducer；query transport、Dashboard、SOP、API 与数据库所有权不变。setBounds、原生焦点和 timer 仍是 Main 的副作用实现，但只在 reducer 接受事件后执行，不再自行推断下一次 handoff。
-
-Query 的模式确认可晚于原生窗口展开。overlay preload 在首次 `onOverlayCommand` 注册之后发出窄 `overlay:query-subscribed` 握手；Main 仅接受可信 Query 主帧，按当前开关意图重新建立交接，不在 preload 排队历史命令，不让迟到订阅撤销已完成的关闭。
-
-Fox presence 的纯姿态解析、deadline 计算与数值几何保留在 `apps/desktop/src/shared/fox-presence.ts`；依赖 DOM、`setTimeout` 与 `Date.now` 的运行时所有权集中在 `apps/desktop/src/renderer/lib/fox-presence-runtime.ts`。Main 与 preload 不得导入后者。
-
-叶子模块的输入、输出、协议边界和对应测试见 [抽取叶子模块合同](reference-extracted-module-contracts.md)。该页是维护参考，不把这些 helper 提升成跨窗口公共 API。
+工作台侧栏、键盘导航、标题和挂载由同一份可见页面列表驱动。内容库只有在读取成功且仍有效时才显示分类、正文和条数。查询窗和内容库共用店名显示规则，仍各自持有选择和资格。Main 的 `retrieval-file.ts` 负责仓外路径校验与同目录原子替换，索引、向量、发布快照和检索统计分别负责自己的文件格式。
 
 ## 相关文档
 
@@ -377,40 +350,42 @@ B4 的 `apps/api/tests/support/g1a-e0/assemble-package.ts` 拥有仓外规范化
 
 ### D1 桌面产品会话所有权
 
-`main/product-session.ts` 拥有 token、epoch、PKCE 与退出/过期；`product-http.ts` 拥有有界 HTTP（loopback 或 https 公网主机名）；`product-session-store.ts` 拥有按 `apiOrigin` 分文件的 safeStorage 密文；`product-login-window.ts` 拥有独立登录选择器、`allowedLoginUrl` 外开白名单与账号 callback GET；`product-ipc.ts` 绑定 sender/main-frame 与能力。shared 只提供脱敏状态/失败合同，preload 校验投影，Query 不获得 token。无环境变量的 S0 搜索保持本地；显式接入 profile 经 D2 的受控 adapter 搜索，绝不因 API 失败回退 fixture。
+`main/product-session.ts` 管 token、epoch、PKCE、退出和过期。`product-http.ts` 限 loopback 或公网 HTTPS 主机名及请求预算。`product-session-store.ts` 按 apiOrigin 分存 safeStorage 密文。`product-login-window.ts` 管登录选择器、allowedLoginUrl 外开及账号 callback GET。`product-ipc.ts` 绑 sender 和主帧。preload 校验 shared 脱敏投影，Query 无 token。默认 S0 本地搜，旧接入用 D2，失败禁退 fixture。
 
 ### D2 桌面候选与复制所有权
 
-`main/product-search.ts` 持有按 sender、sessionEpoch、generation 绑定的后端候选，验证平台、商品范围、有效期与占位符后写剪贴板，再调用 adoption。取消、身份变化或窗口销毁使旧候选失效；复制与事件结果分开。`product-search-ipc.ts` 只允许 Query 主 frame 调用查询、取消、复制、escalate 和 terminal；接入 profile 禁止旧 `copyText` 任意正文入口。Query 只展示原文和类别，不展示数值分数。
+`main/product-search.ts` 按 sender、sessionEpoch、generation 绑候选，取消、换身份或销窗失效。验平台、商品范围、时效和占位符后复制，再调 adoption，分报结果。`product-search-ipc.ts` 仅 Query 主帧可查、取消、复制、escalate 和 terminal。接入时禁 `copyText` 任意正文入口。仅展示原文和类别。
 
 ### D3 桌面公告租约所有权
 
-`main/product-announce.ts` 持有 current/snapshot/ACK 与离线租约；renderer 只看到脱敏发布视图。ACK 不续租，也不表示已读。租约绑定 sessionEpoch；失效后清候选。`QueryApp` 对 `source_gate` / `unavailable`：查询中或已有结果时走 ERROR，文案分别是「内容暂不可用，请联系话术师核实」/「服务暂不可用，请重试」，空闲输入态静默回 SEARCH_INPUT；只有 `expired` 才显示「当前版本已失效，请重新核验」。
+`main/product-announce.ts` 管 current、snapshot、ACK 和 sessionEpoch 离线租约。renderer 只见脱敏发布。ACK 不续租或标读，失效清候选。查询中或已有结果时，source_gate 和 unavailable 进 ERROR，分别提示「内容暂不可用，请联系话术师核实」「服务暂不可用，请重试」。空闲时静默回 SEARCH_INPUT。仅 expired 提示「当前版本已失效，请重新核验」。
 
 ### D4 桌面合成求助入口
 
-无匹配时 Query 展示「没找到可用话术」，可复制联系方式或打开隔离求助窗。`opened` 只表示入口动作；状态限于「已打开入口 / 已复制联系方式 / 待核实」。`POST /v1/events/escalate` 是辅助动作，不冒充 terminal；用户明确离开无匹配结果时才记 `no_hit_exit`。
+「没找到可用话术」可复制联系方式或开隔离求助窗。opened 只记入口，状态限已打开入口、已复制联系方式和待核实。`POST /v1/events/escalate` 非 terminal，明确离开才记 no_hit_exit。
 
 ### D5 合成整链
 
-`apps/api/tests/backend-runtime.e2e.test.ts` 在同一 PG15 进程链上跑导入、worker、审核、发布、回退，并用桌面 `ProductSession` / `ProductAnnounce` / `ProductSearch` 经 loopback 查询与复制。回退后旧候选 STALE；退出后本地会话清空。不经 Dashboard，不启动跨仓 runner。
+`apps/api/tests/backend-runtime.e2e.test.ts` 串联 PG15 导入、worker、审核、发布、回退和 loopback 桌面会话、公告、查询与复制。回退旧候选 STALE，退出清空会话。无 Dashboard 或跨仓 runner。
 
 
 `content-intake/transaction.ts` 是唯一内容事务 owner，直接调用冻结 `intake_runtime.lock_product_session`；ZA003/SESSION_UNAVAILABLE 映射为未授权。各业务 owner 可注册事务内最终不变量检查，但不得自行 COMMIT；最终事实/最早截止仍由事务 owner 复核。
 
-ACL-01 的路由准入先由 `installAccessAdmission` 在请求阶段验证 authenticated actor，并通过单个 `content_intake.access_snapshot` 观察 facts、role、policy/store 版本、有效 source、allocation 和 account 能力。`requestActor` 让 route handler 复用同一 authenticated DTO，避免重复认证。`/v1/access/query`、`/v1/access/settings` 和 `/v1/access/admin` 分别只返回 Query、Dashboard settings 与 administrator 的最小投影。dashboard 的 access revision 或 deadline 变化会使本机 projection 失效；PostgreSQL 的 `authorization_sources`、`authorization_deadline`、`seat_administration_allowed` 和命令事务仍拥有最终写入决定。
+统一检索在路由准入和取得事件事务执行权后分别读授权。0093 PG 会话只复用 SQL 计划，按当次主体、动作、时间与快照查祖先授权、角色上限及店铺。0094 优化 `revisionSeed` 有序 JSON，摘要仍含撤销记录，来源与范围按当前有效性判断。
+
+ACL-01 的 `installAccessAdmission` 认证主体，一次 `content_intake.access_snapshot` 取 facts、role、policy/store 版本、有效 source、allocation 和 account 能力。handler 以 `requestActor` 复用认证 DTO。`/v1/access/query`、`/v1/access/settings`、`/v1/access/admin` 各返最小投影。revision 或 deadline 变化使 Dashboard 本机投影失效。PG 的 `authorization_sources`、`authorization_deadline`、`seat_administration_allowed` 和命令事务决定能否写入。
 
 ACL migration source 为 `packages/database/overlays/0082_access_evaluator.sql`，SOP migration source 为 `packages/database/overlays/0083_sop_pipeline_projection.sql`。INT-SCHEMA 已将两份 source 按 0082、0083 排序接入运行时迁移链，并由现有 generator 生成 manifest、catalogue 与每段 physical/ACL 校验 pin。`packages/database/migrations/0082_access_evaluator.sql` 和 `0083_sop_pipeline_projection.sql` 只在 source 前增加标准来源头，source 正文保持不变。
 
 SOP 单行删除合同已随批准的 schema1.28/0040 版本化接收，应用消费者仍留显式合成实验：`packages/content-intake/src/sop.ts` 唯一产生 `rowBindings`；治理候选拥有持久行映射与新版本删除 SQL；`apps/api/experiments/sop-row-deletion/consumer.ts` 只在显式合成测试装配中复用事务、资格、回执和提交后预览变更。`linked-preview.ts` 拥有预览数组别名与候选版本，解析成功登记版本、删除回执按版本及剩余行集合投影，空态也保留版本屏障，晚解析和旧回执不得改新版本。实验私有回执还绑定冻结材料的输入对象，删除只从该对象暂存字节生成独立候选预览，保留未删除图片且不修改既有发布别名。`trusted-stage.ts` 是同一实验的可信解析入口：从已采用对象读真实字节并校验摘要，复用唯一 SOP parser/material 构造，经已接收后继窄函数在同事务写候选、词项、job、完整行和媒体。新解析行显式列入 `freshRowIds`；继承只接受精确发布谱系与完整行／媒体映射；本轮持久候选逐张验证系统附件，不再因缓存为空拒绝继承。缺文件或错误摘要仍明确拒绝。图片字节读取在内容锁外完成，最终事务重新核对同一份行／媒体快照与资格；validated 恢复只取该 job 自己未采用的预约描述符，经已有带锁释放能力清理冗余副本，未知提交继续保留。预览在 COMMIT 前暂存输入、确认成功后采用，明确回滚只清本次暂存，未知提交保留。旧冻结 DELETE/204 未改；正式 HTTP/Main 与运行装配未接线，不从实验导入生产；持久字节读取仅在本轮候选实验显式装配。删除后重用由同一候选维护不可变删除事件：parser透传声明版本优先/无列hash的内容版本，新job不算新版本；旧版删除屏障不因新版本恢复当前媒体状态而消失。本轮后继候选将候选／发布媒体关系键补入 row_id，发布谱系的语句级触发器同事务写完整图片关系，图片原物理对象继续去重。正式0040已完成容量、并发和相关合成回归；HTTP/Main接线、生产装配及当前增量审查仍须各自完成，不由合同接收替代。
 
-`content-intake/runtime-pool.ts` 唯一拥有四用途连接的显式 SET ROLE/assert_purpose、借出失败销毁及关停；连接配置由调用者显式提供，不创建角色或读取环境凭据。业务/usage 分别创建原 service，worker 只服务既有失败收尾和报告容量。组织 `organization/{facts-writer,feishu-observer,registered-refresh}.ts` 隐藏可信绑定、观察及写入/恢复，在受限组织连接内消费冻结 schema/mapping；HTTP transport 仍留实验目录，无生产飞书接线。
+`content-intake/runtime-pool.ts` 管四用途连接的 SET ROLE、assert_purpose、借出失败销毁与关停。配置由调用方传入，不建角色或读环境凭据。business 和 usage 分池建服务，worker 仅管失败收尾和报告容量。组织池按冻结 schema/mapping 验绑定、观察、写入及恢复。
 
-`shop-directory.ts` 借用原内容事务及真实 ProductSession，会话锁后 prepare 有界目录，最终 finish 和 deadline 通过才返回。Main `content-intake-access.ts` 完整消费分页并要求名称 shopId 集合与已授权 shops 相等，名称失败保留编号与可见提示；Query 只投影显示名，同名附 ID，不改变授权或新建 IPC。
+`shop-directory.ts` 复用内容事务和 ProductSession。会话锁后 prepare 有界目录，finish 和截止均通过才返回。Main `content-intake-access.ts` 读齐分页，核对 shopId 集合等于授权 shops。失败留编号及提示。Query 只显示名称，同名附 ID，无授权或 IPC 变化。
 
-独立合成 host 的 `purpose-runtime` 使用当前完整迁移目录及四个低权 LOGIN，实际组织登记/观察/写入后启动业务、usage、worker 消费者；没有 SQL 改写桥或候选重复安装。旧 experiments SQL/probe 测试显式固定旧32段基线，仅保留历史实验边界。当前实现/证据见[正式合同合成接入](../evidence/qa/intake-parallel-recovery/runtime-formal/README.md)。生产 app/server 注册、真实配置和真实数据仍未完成。FAQ 工作台接线见下一段，不把合成桌面验收等同生产激活。
+`purpose-runtime` 用完整迁移、四个低权 LOGIN 和合成组织登记、观察、写入验证业务、usage、worker，无 SQL 改写或重复安装。历史实验固定 32 段。[合成接入](../evidence/qa/intake-parallel-recovery/runtime-formal/README.md)与[正常装配](how-to-develop-content-intake.md#运行接入准备与并行边界)各自核验，上线另批。
 
-`main/content-intake-catalog.ts` 独占 Dashboard 的店铺/商品/场景选择、完整分页读取和失效；复用独立的 `ContentIntakeUsage` 实例，与 Query 的资格、选择和复制句柄隔离。每条所属域只取本次签发资格的唯一 source→domain 映射，重复/缺失映射拒绝，整组超限不截断显示。窄 `content-intake-catalog-ipc.ts` 仅接受 Dashboard 主 frame 的 current/command，窗口销毁释放实例；preload 不暴露 URL、身份、资格或复制能力。`IntakeLibrary` 保持一份视图供话术库使用，正文失效即清空，名称失效只回退编号。它表达当前条件下可用内容，不是全库清单、公告已读或同步完成证明。上传来源的域由既有 discovery 权限投影透传，显示在原上传选择器。验证见[统一工作台合成证据](../evidence/qa/intake-unified-workspace/README.md)。
+`main/content-intake-catalog.ts` 管 Dashboard 店铺、商品和场景选择、完整分页和失效。`ContentIntakeUsage` 实例独立于 Query 资格、选择与复制句柄。仅按本次资格的唯一 source→domain 映射归域，重复、缺失或超限整组拒绝。`content-intake-catalog-ipc.ts` 限 Dashboard 主帧 current/command，销窗释放。preload 无 URL、身份、资格或复制能力。`IntakeLibrary` 的单一视图限当前条件，正文失效清空，名称失效留编号，不表示全库、公告已读或同步完成。上传选择器展示 discovery 权限投影中的来源域。[工作台验证](../evidence/qa/intake-unified-workspace/README.md)。
 
 
 `packages/content-intake/src/csv.ts` 隐藏UTF-8/CSV语法、固定23列、来源逐记录绑定与预算；`faq-rules.ts` 单一拥有FAQ/问法业务约束，runner在隔离子进程按受信模板选择CSV/XLSX并核对返回policy。`apps/api/src/content-intake/input-format.ts` 单一拥有登记template/rule/mapping/structure到MIME、context和逻辑selectedSheets的映射，由files/service/material消费。Main只拥有原生有界读、原字节及未知请求重放；renderer不提供路径、MIME或解析结果。CSV采用运行依赖csv-parse7.0.3，不新增服务或生产注册。实验目录仅保留合成模板与历史说明；实际验证见[CSV接入](../evidence/qa/intake-csv-runtime/README.md)。
@@ -444,35 +419,27 @@ W5 的 `@customer-agent/contracts/sop-candidates` 从冻结的 OpenAPI 1.31.0 �
 
 ### OBS-01 观测机制
 
-`apps/api/src/observability/` 只拥有纯观测转换。`assembleTrace` 校验 ordinary 与 SOP 的阶段顺序、trace 关联、重复和迟到阶段，并汇总状态与时长。`summarizeLatency` 计算 p50、p95、p99、样本数、错误数和 warm/cold 标签。`buildAlertRecords` 只消费已经分类的预算、unknown operation、dead-letter、stale release 与 release-index 事实。`aggregateEvaluationPair` 先按冻结合同校验 ordinary 与 SOP 记录，再按固定 dataset ID/version 聚合。脱敏器移除未知字段，序列化器随后用合同 parser 重建 canonical 输出，因此未知字段不会进入序列化结果。
+`apps/api/src/observability/` 仅做纯转换。`assembleTrace` 校验 ordinary/SOP 阶段顺序、trace 关联、重复和迟到，汇总状态和耗时。`summarizeLatency` 统计 p50/p95/p99、样本与错误数、warm/cold。`buildAlertRecords` 只读已分类的预算、unknown operation、dead-letter、stale release 和 release-index 事实。`aggregateEvaluationPair` 按冻结合同校验 ordinary/SOP，按固定 dataset ID/version 聚合。脱敏先删未知字段，序列化再用合同 parser 重建 canonical 输出。
 
 `apps/desktop/src/main/observability/` 只把 copy、overlay 和 Dashboard 的稳定字段转换成合同 `StageRecord`。它不持有 Query、SOP、release、Dashboard 或授权状态。
 
-API 与 Desktop 的 OBS 模块直接导入 `@customer-agent/unified-contracts`，合同类型与 parser 只有该 workspace 包一个来源，不保留声明副本或同步脚本。`scripts/observability/report.ts` 使用合成 fixture 重建 JSON 和 Markdown 报告。报告中的延迟值是 fixture 分布，不是运行时性能结果。
+API 与 Desktop OBS 直接从 `@customer-agent/unified-contracts` 获取唯一合同类型和 parser，无副本或同步脚本。`scripts/observability/report.ts` 用合成 fixture 重建 JSON 及 Markdown，延迟仅代表样本分布。
 
-INT-API 已把 API request ID、QueryCoordinator 的 access、release-read、recall 或 SOP stage，以及 response validation 接到 typed observer port。默认序列化 sink 使用 OBS runtime 的 canonical serializer；observer 或 sink 失败不会改变查询结果。QRY-01 与 SOP-01 仍拥有各自的 pipeline 行为。INT-DESKTOP 在 Main 组合一个 Query/API session adapter、一个共享 DSH control plane 和一个 OVL `OverlayController`。DSH release invalidation 通过既有 typed Query command seam 取消查询、使复制失效并清空旧内容，不经过通用广播。默认 sink、retention、告警接收人和真实 dead-letter 存储仍未确定。
+INT-API 的 typed observer port 接收 API request ID、QueryCoordinator 的 access、release-read、recall 或 SOP stage 及 response validation。默认序列化 sink 用 OBS runtime canonical serializer。observer 或 sink 失败不改变结果。QRY-01、SOP-01 各管自己的 pipeline。INT-DESKTOP Main 组合 Query/API session adapter、共享 DSH control plane 和 OVL `OverlayController`。DSH release invalidation 经 typed Query command 取消查询、使旧复制句柄失效并清空旧内容，无通用广播。默认 sink、retention、告警接收人和真实 dead-letter 存储待定。
 
 ### INT-API unified query composition
 
-`apps/api/src/integration/access.ts` owns the database-to-ARC access adapter. `integration/release.ts` reads the source-gated current release through the `intake_usage` capability and maps content and SOP projections into typed index inputs. `integration/query-runtime.ts` owns the lifecycle that shares one `AccessEvaluator`, one `QueryCoordinator`, one `ContentPipeline`, one mutable active `SopPipeline`, and one OBS observer port per API process. The content index is built at activation time and is not rebuilt inside a query.
+`server.ts` starts the runtime from intake pools before listening. Each process has one `integration/query-runtime.ts` assembly with a shared admission/query `AccessEvaluator`, `QueryCoordinator`, `ContentPipeline`, active replaceable `SopPipeline` and OBS port. `integration/access.ts` maps DB presale/campaign/aftersale to ARC domains and expands shopless grants over active scopes. Renderer projections confer no authority.
 
-`server.ts` creates the runtime from the configured intake pools, initializes it before listening, and passes the same evaluator to route admission and query evaluation. The integration adapter maps legacy intake domains (`presale`, `campaign`, `aftersale`) to ARC scope domains at the database boundary. It expands shopless source grants against the active release's source scopes; it does not convert a renderer projection into authority.
+`integration/release.ts` types content and SOP inputs from the source-gated current `intake_usage` release. Startup, publish and rollback share single-flight activation. Only activation indexes content. Every query reads the release ID once. External change triggers reload and unavailability, never stale results. Shutdown rejects new queries and waits for activation.
 
-`/v1/search` still enters the existing search route and event transaction. The event repository claims idempotency first, then requests the coordinated `SearchBackendResult` from the runtime, and continues to own `query_events`, `candidate_impressions`, source-denial audit and response mapping. It does not expose SOP flows through the ordinary SearchResponse contract. A selected SOP that cannot produce a valid flow fails closed without ordinary candidates.
+`/v1/search` retains its transaction. The event repository claims idempotency before requesting `SearchBackendResult` and owns `query_events`, `candidate_impressions`, source-denial audit and mapping. `SearchResponse` and impressions reference gated `release_items`. Missing current-lineage upserts abort activation with `RELEASE_INDEX_ITEM_GAP`. Assigning response/event identities to normalized intake entries requires an approved contract or migration change.
 
-`/v1/search` continues to reject SOP with HTTP 503 and the existing `OVERLOADED` error code after the separate SOP query contract was frozen. SOP failures use the frozen `OverloadedErrorEnvelope` shape with `details.reason=SOURCE_GATE_NOT_READY` and carry the stable domain distinction in the allowed extension field `details.sop_reason`. The four values are `SOP_UNAVAILABLE`, `SOP_SEVERITY_ORDER_REQUIRED`, `SOP_GATE_B_UNRESOLVED`, and `SOP_FLOW_CONTRACT_UNAVAILABLE`. These failures roll back the query event and impression transaction. The separate `/v1/sop/query` contract does not expand SearchResponse or permit ordinary-search fallback.
+SOP flows stay outside `SearchResponse` despite the separate `/v1/sop/query` freeze. Return 503 `OVERLOADED` (`OverloadedErrorEnvelope`, `details.reason=SOURCE_GATE_NOT_READY`), with `details.sop_reason` set to `SOP_UNAVAILABLE`, `SOP_SEVERITY_ORDER_REQUIRED`, `SOP_GATE_B_UNRESOLVED` or `SOP_FLOW_CONTRACT_UNAVAILABLE`. Roll back events and impressions. Never substitute content. Verify Main parsing of search and all four errors with Electron and synthetic HTTP/PG. Default API OBS logs only stable request/query tokens, failure codes, redacted query fingerprint and stage timings.
 
-Successful content publish and rollback responses trigger a single-flight reload through the app lifecycle hook. Startup uses the same activation path. Each query rechecks the current release identity with one lightweight read; if it moved out of band, the request returns the stable unavailable failure, the old index is not served, and a reload is requested. Runtime shutdown waits for an in-flight activation and makes later queries fail closed.
+`startApi` uses one environment snapshot. Before pool construction the private bootstrap parser validates mode, product identity, object storage, database targets and distinct purpose logins for all three intake pools. `CUSTOMER_AGENT_QUERY_MODE` defaults to `unified`. Explicit `intake-compat` uses intake FAQ and independent SOP APIs. It returns 503 `OVERLOADED` on `/v1/search` after admission and validation but before receipt replay. Each `/ready` reports mode and `x-customer-agent-query-mode` and rechecks the current catalog against entitlement gates for whole-release provenance, source, family and approval. Request transactions own eligibility, SOP facts, media and query `ready`/`blocked`.
 
-The API default OBS sink receives no raw question or answer. It receives stable request/query tokens, the existing redacted query fingerprint, stable failure codes and measured stage durations. The desktop adapter now parses ordinary `SearchResponse` and the four approved SOP fail-closed reasons at the Main HTTP boundary. A real Electron and synthetic HTTP/PostgreSQL host run is still required before this composition is treated as a complete product runtime.
-
-The current index projection reads the source-gated `release_items` that back the existing `SearchResponse` and `candidate_impressions` foreign keys. If the current intake lineage contains an upsert that has no corresponding `release_items` row, activation fails with `RELEASE_INDEX_ITEM_GAP` instead of serving a partial index. Mapping normalized intake entries into the ordinary SearchResponse and event candidate identity still needs an approved contract or migration change; INT-API does not invent those fields.
-
-`CUSTOMER_AGENT_QUERY_MODE=intake-compat` explicitly selects the existing intake FAQ and independent SOP APIs. The default mode is `unified`. The private bootstrap parser owns the mode and all three intake pool configurations. It validates product identity, object storage, database targets and separate purpose logins before pool construction. `startApi` resolves all of these values from one environment snapshot.
-
-In `intake-compat`, ordinary `/v1/search` returns the existing `503 OVERLOADED` after admission and request validation, before the event repository can replay a receipt. `/ready` describes the configured serving mode and includes `x-customer-agent-query-mode`. Its content check reads the current catalog through the same whole-release provenance, source, family and approval gates used when issuing an intake entitlement. User eligibility, SOP facts, media and per-query `ready` or `blocked` remain owned by the existing request transactions. Each readiness request reads current publication state.
-
-Restore evidence v2 binds the resolved query mode, purpose logins, database targets and pool limits to a non-secret configuration fingerprint. `release-query-profile.mjs` consumes the candidate's stack and API parsers. The runtime probe uses the same intake release reader as `/ready`. Deployment checks the configuration before migration and pointer switching, then matches the readiness mode header after restart. The rollback verifier still covers every committed migration prefix.
+Restore evidence v2 fingerprints resolved mode, logins, DB targets and pool limits without secrets. `release-query-profile.mjs` uses candidate stack/API parsers. The probe shares the `/ready` release reader. Deployment checks config before migration and pointer switch, then verifies the mode header after restart. Verify rollback for every committed migration prefix.
 
 ### 精确修复后继的版本接收（2026-10-12）
 

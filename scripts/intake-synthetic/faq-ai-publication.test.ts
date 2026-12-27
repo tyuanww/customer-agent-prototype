@@ -93,7 +93,7 @@ for (const critical of [false, true]) test(`managed API startup publishes an AI-
     const managed = { ...environment, ...mode };
     if (!critical) await assert.rejects(startApi({ environment: managed }), { code: 'FAQ_AI_CONTRACT_MISMATCH' });
     await installFaqAiContractForSyntheticPg15(admin, harness);
-    assert.equal((await verifyDatabaseMigrations(admin)).migrationCount, 92);
+    assert.equal((await verifyDatabaseMigrations(admin)).migrationCount, 94);
     if (!critical) {
       started = await startApi({ environment });
       assert.equal((await fetch(started.address + aiPath + '/reviews', { method: 'POST' })).status, 404);

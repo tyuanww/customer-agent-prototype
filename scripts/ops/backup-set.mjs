@@ -7,6 +7,7 @@ import {
   createReadStream,
   existsSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -179,17 +180,35 @@ function run(command, arguments_, options = {}) {
   return result.stdout;
 }
 
-function atomicWrite(file, contents, mode = 0o600) {
+function atomicWrite(file, contents, { exclusive = false } = {}) {
   const temporary = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(temporary, contents, { encoding: 'utf8', mode, flag: 'wx' });
-  const descriptor = openSync(temporary, 'r+');
+  const descriptor = openSync(temporary, 'wx', 0o600);
+  let published = false;
   try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
+    try {
+      writeFileSync(descriptor, contents, 'utf8');
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
+    if (exclusive) {
+      linkSync(temporary, file);
+      published = true;
+    } else {
+      renameSync(temporary, file);
+    }
+    fsyncDirectory(path.dirname(file));
+    if (exclusive) rmSync(temporary);
+  } catch (error) {
+    if (exclusive) {
+      try {
+        if (published) rmSync(file, { force: true });
+      } finally {
+        rmSync(temporary, { force: true });
+      }
+    }
+    throw error;
   }
-  renameSync(temporary, file);
-  fsyncDirectory(path.dirname(file));
 }
 
 function safeRealDirectory(directory, code) {
@@ -254,7 +273,15 @@ export function loadStackProfile(options = {}) {
   const profileFile = path.join(stackRoot, 'profile.json');
   const profile = readJson(profileFile, 'PROFILE_INVALID', 256 * 1024);
   if (!profile || typeof profile !== 'object' || Array.isArray(profile)) fail('PROFILE_INVALID', 'Profile must be an object');
-  if (profile.version !== 1) fail('PROFILE_INVALID', 'Unsupported profile version');
+  if (profile.version === 2 && process.platform === 'darwin') {
+    try {
+      createRequire(import.meta.url)('../synthetic-stack/profile.ts').parseStackProfile(profile, stackRoot, profileFile);
+    } catch (cause) {
+      fail('PROFILE_INVALID', 'Invalid Mac password profile', { cause });
+    }
+  } else if (profile.version !== 1 || Object.hasOwn(profile, 'identityMode')) {
+    fail('PROFILE_INVALID', 'Unsupported profile version or identity mode');
+  }
   if (profile.stackRoot !== stackRoot) fail('PROFILE_INVALID', 'Profile stackRoot does not match the selected stack');
   const databaseName = requiredString(profile.databaseName, SQL_IDENTIFIER, 'PROFILE_INVALID');
   const pgPort = positiveInteger(profile.pgPort, 'PROFILE_INVALID');
@@ -340,6 +367,32 @@ function psqlJson(pgBin, profile, sql, database = profile.databaseName, options 
   }
 }
 
+const OBJECT_CTES = `
+      objects AS (
+        SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'objectId', object_id,
+          'objectKey', object_key,
+          'sha256', sha256,
+          'bytes', bytes
+        ) ORDER BY object_id), '[]'::jsonb) AS value
+        FROM content_intake.objects
+      ),
+      batches AS (
+        SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'importBatchId', import_batch_id,
+          'sourceType', source_type,
+          'sourceRef', source_ref,
+          'sourceSha256', source_sha256,
+          'sourceSizeBytes', source_size_bytes,
+          'sourceBindingHash', source_binding_hash,
+          'status', status
+        ) ORDER BY import_batch_id), '[]'::jsonb) AS value
+        FROM public.import_batches
+      )`;
+const OBJECT_FIELDS = `
+      'objects', (SELECT value FROM objects),
+      'importBatches', (SELECT value FROM batches)`;
+
 function readDatabaseMetadata(pgBin, profile, options = {}) {
   const result = psqlJson(pgBin, profile, `
     WITH
@@ -368,27 +421,7 @@ function readDatabaseMetadata(pgBin, profile, options = {}) {
         ) ORDER BY position), '[]'::jsonb) AS value
         FROM customer_agent_meta.schema_migrations
       ),
-      objects AS (
-        SELECT coalesce(jsonb_agg(jsonb_build_object(
-          'objectId', object_id,
-          'objectKey', object_key,
-          'sha256', sha256,
-          'bytes', bytes
-        ) ORDER BY object_id), '[]'::jsonb) AS value
-        FROM content_intake.objects
-      ),
-      batches AS (
-        SELECT coalesce(jsonb_agg(jsonb_build_object(
-          'importBatchId', import_batch_id,
-          'sourceType', source_type,
-          'sourceRef', source_ref,
-          'sourceSha256', source_sha256,
-          'sourceSizeBytes', source_size_bytes,
-          'sourceBindingHash', source_binding_hash,
-          'status', status
-        ) ORDER BY import_batch_id), '[]'::jsonb) AS value
-        FROM public.import_batches
-      ),
+      ${OBJECT_CTES},
       roles AS (
         SELECT coalesce(jsonb_agg(jsonb_build_object(
           'name', role.rolname,
@@ -569,8 +602,7 @@ function readDatabaseMetadata(pgBin, profile, options = {}) {
     SELECT jsonb_build_object(
       'databaseOwner', (SELECT owner FROM db_owner),
       'migrations', (SELECT value FROM migrations),
-      'objects', (SELECT value FROM objects),
-      'importBatches', (SELECT value FROM batches),
+      ${OBJECT_FIELDS},
       'roles', (SELECT value FROM roles),
       'owners', (SELECT value FROM owners),
       'aclManifest', (SELECT value FROM acls)
@@ -812,31 +844,53 @@ async function toolingIdentity() {
   });
 }
 
-export async function inspectObjectStore(profile, database) {
+export async function verifyObjectStore(client, profile) {
+  const { rows } = await client.query(`
+    WITH ${OBJECT_CTES}
+    SELECT jsonb_build_object(${OBJECT_FIELDS}) AS metadata
+  `);
+  await scanObjectStore(profile, rows[0].metadata, true);
+}
+
+export function inspectObjectStore(profile, database) {
+  return scanObjectStore(profile, database, false);
+}
+
+async function scanObjectStore(profile, database, live) {
   const objectStore = profile.objectStoreDirectory;
   const objectRoot = path.join(objectStore, 'objects');
   const receiptRoot = path.join(objectStore, 'batches');
-  for (const directory of [objectRoot, receiptRoot]) {
-    const info = lstatSync(directory);
-    if (!info.isDirectory() || info.isSymbolicLink()) fail('OBJECT_STORE_INVALID', 'Object store partition is invalid');
-  }
+  const directoryExists = (directory) => {
+    const info = lstatSync(directory, { throwIfNoEntry: false });
+    if (!info && live) return false;
+    if (!info?.isDirectory()) fail('OBJECT_STORE_INVALID', 'Object store directory is invalid');
+    return true;
+  };
+  const hasRoot = directoryExists(objectStore);
+  const hasObjects = hasRoot && directoryExists(objectRoot);
+  const hasReceipts = hasRoot && directoryExists(receiptRoot);
 
   // The store publishes an object before its receipt. List receipts first so
   // a concurrent upload cannot add a receipt whose object was missed by the scan.
-  const receiptNames = readdirSync(receiptRoot).sort();
+  const receiptNames = hasReceipts ? readdirSync(receiptRoot).sort() : [];
   const objectFiles = new Map();
-  for (const name of readdirSync(objectRoot).sort()) {
+  for (const name of hasObjects ? readdirSync(objectRoot).sort() : []) {
     const file = path.join(objectRoot, name);
-    const info = lstatSync(file);
-    if (!OBJECT_ID.test(name) || !info.isFile() || info.isSymbolicLink()) {
-      fail('OBJECT_STORE_INVALID', 'Object partition contains an invalid entry');
+    if (!OBJECT_ID.test(name)) fail('OBJECT_STORE_INVALID', 'Invalid object name');
+    try {
+      const info = lstatSync(file);
+      if (!info.isFile()) fail('OBJECT_STORE_INVALID', 'Object is not a regular file');
+      objectFiles.set(name, Object.freeze({
+        objectId: name,
+        path: `objects/${name}`,
+        bytes: info.size,
+        sha256: await fileSha256(file),
+      }));
+    } catch (error) {
+      // Readiness can reclaim a probe during the scan. References still require its file below.
+      if (live && error?.code === 'ENOENT' && error.path === file) continue;
+      throw error;
     }
-    objectFiles.set(name, Object.freeze({
-      objectId: name,
-      path: `objects/${name}`,
-      bytes: info.size,
-      sha256: await fileSha256(file),
-    }));
   }
 
   const batchById = new Map(database.importBatches.map((batch) => [batch.importBatchId, batch]));
@@ -1681,9 +1735,41 @@ export async function createBackupSet(options = {}) {
   return result;
 }
 
+const SCRATCH_SUFFIX_LENGTH = 6;
+const RESTORE_SOCKET_DIRECTORY = 'socket';
+const RESTORE_PORT_LIMIT = 65_535;
+const MAC_SOCKET_PATH_MAX_BYTES = 103;
+
+function restoreScratchPrefix() {
+  const tmpdir = os.tmpdir();
+  const standard = path.join(tmpdir, 'customer-agent-backup-restore-');
+  if (!path.isAbsolute(tmpdir) || path.dirname(standard) !== tmpdir) {
+    fail('SCRATCH_INVALID', 'Unsafe scratch parent directory');
+  }
+  if (process.platform !== 'darwin') return standard;
+
+  // Darwin's 104-byte sun_path must include the terminating NUL.
+  for (const prefix of [standard, path.join(tmpdir, 'ca-restore-')]) {
+    const socketPath = path.join(
+      `${prefix}${'X'.repeat(SCRATCH_SUFFIX_LENGTH)}`,
+      RESTORE_SOCKET_DIRECTORY,
+      `.s.PGSQL.${RESTORE_PORT_LIMIT - 1}`,
+    );
+    if (Buffer.byteLength(socketPath) <= MAC_SOCKET_PATH_MAX_BYTES) return prefix;
+  }
+  fail('SCRATCH_INVALID', 'TMPDIR is too long for a PostgreSQL socket on macOS');
+}
+
+function isRestoreScratchRoot(root, prefix) {
+  const suffix = root.slice(prefix.length);
+  return path.dirname(root) === path.dirname(prefix) && root.startsWith(prefix)
+    && suffix.length === SCRATCH_SUFFIX_LENGTH && /^[A-Za-z0-9]+$/u.test(suffix);
+}
+
 function safeScratchRoot() {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'customer-agent-backup-restore-'));
-  if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith('customer-agent-backup-restore-')) {
+  const prefix = restoreScratchPrefix();
+  const root = mkdtempSync(prefix);
+  if (!isRestoreScratchRoot(root, prefix)) {
     fail('SCRATCH_INVALID', 'Unsafe scratch directory');
   }
   return root;
@@ -1691,18 +1777,22 @@ function safeScratchRoot() {
 
 function removeScratch(root) {
   if (!root) return;
-  if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith('customer-agent-backup-restore-')) {
+  if (!isRestoreScratchRoot(root, restoreScratchPrefix())) {
     fail('SCRATCH_INVALID', 'Refusing unsafe scratch cleanup');
+  }
+  // pg_ctl can time out after starting the server, before a cluster handle exists.
+  if (lstatSync(path.join(root, 'pgdata', 'postmaster.pid'), { throwIfNoEntry: false })) {
+    fail('RESTORE_CLUSTER_STOP_FAILED', 'Refusing to remove a possibly running restore cluster');
   }
   rmSync(root, { recursive: true, force: false });
 }
 
 function createScratchCluster(pgBin, root) {
   const data = path.join(root, 'pgdata');
-  const socket = path.join(root, 'socket');
+  const socket = path.join(root, RESTORE_SOCKET_DIRECTORY);
   const logFile = path.join(root, 'postgres.log');
   const owner = 'customer_agent_restore_owner';
-  const port = randomInt(49_152, 65_535);
+  const port = randomInt(49_152, RESTORE_PORT_LIMIT);
   mkdirSync(socket, { recursive: true, mode: 0o700 });
   run(path.join(pgBin, 'initdb'), [
     '--pgdata', data,
@@ -1727,6 +1817,8 @@ function createScratchCluster(pgBin, root) {
   run(path.join(pgBin, 'pg_ctl'), ['--pgdata', data, '--log', logFile, '--wait', 'start'], {
     code: 'RESTORE_CLUSTER_START_FAILED',
     timeout: 120_000,
+    // With no locale set on macOS, the postmaster can become multithreaded during startup.
+    environment: process.platform === 'darwin' ? { ...process.env, LC_ALL: 'C' } : undefined,
   });
   return {
     data,
@@ -2439,7 +2531,71 @@ export async function applyCandidateRelease(cluster, databaseName, manifest, can
   }
 }
 
-async function verifyRestoredDatabase(pgBin, cluster, databaseName, manifest, objectStore, preferApplied = false) {
+async function assertMacLoginIsolationTarget(client, cluster, databaseName) {
+  const { rows: [target] } = await client.query(`
+    SELECT current_database() AS database,
+      current_setting('data_directory') AS data_directory,
+      current_setting('unix_socket_directories') AS socket_directory,
+      current_setting('port')::int AS port,
+      current_setting('server_version_num')::int BETWEEN 150000 AND 159999
+        AND current_setting('listen_addresses') = ''
+        AND current_setting('unix_socket_permissions') = '0700'
+        AND inet_server_addr() IS NULL AND inet_server_port() IS NULL
+        AND current_setting('session_replication_role') = 'origin' AS private_pg15
+  `);
+  if (!cluster.started || !target.private_pg15 || target.database !== databaseName || target.port !== cluster.port
+    || !path.isAbsolute(target.data_directory) || !path.isAbsolute(target.socket_directory)
+    || realpathSync(target.data_directory) !== realpathSync(cluster.data)
+    || realpathSync(target.socket_directory) !== realpathSync(cluster.socket)) {
+    fail('RESTORE_LOGIN_ISOLATION_TARGET_INVALID', 'Mac login isolation requires the private PG15 restore database');
+  }
+}
+
+async function isolateRestoredMacLogins(client, cluster, databaseName) {
+  const openRequest = "status IN ('pending', 'exchanging', 'ready')";
+  const openSession = 'revoked_at IS NULL';
+  const countOpenLogins = `
+    SELECT (SELECT count(*)::text FROM backend_identity.login_requests WHERE ${openRequest}) AS requests,
+           (SELECT count(*)::text FROM backend_identity.sessions WHERE ${openSession}) AS sessions
+  `;
+  let transactionStarted = false;
+  try {
+    await client.query('BEGIN');
+    transactionStarted = true;
+    await client.query('SET LOCAL search_path = pg_catalog');
+    await client.query("SET LOCAL lock_timeout = '5s'");
+    await assertMacLoginIsolationTarget(client, cluster, databaseName);
+    await client.query('LOCK TABLE backend_identity.login_requests, backend_identity.sessions IN SHARE ROW EXCLUSIVE MODE');
+    const { rows: [before] } = await client.query(countOpenLogins);
+    const { rowCount: expiredRequests } = await client.query(`
+      UPDATE backend_identity.login_requests SET status = 'expired', binding_id = NULL WHERE ${openRequest}
+    `);
+    const { rowCount: revokedSessions } = await client.query(`
+      UPDATE backend_identity.sessions SET revoked_at = clock_timestamp() WHERE ${openSession}
+    `);
+    const { rows: [after] } = await client.query(countOpenLogins);
+    if (String(expiredRequests) !== before.requests || String(revokedSessions) !== before.sessions
+      || after.requests !== '0' || after.sessions !== '0') {
+      fail('RESTORE_LOGIN_ISOLATION_FAILED', 'Mac login isolation update counts could not be verified');
+    }
+    const committed = await client.query('COMMIT');
+    if (committed.command !== 'COMMIT') fail('RESTORE_LOGIN_ISOLATION_FAILED', 'Mac login isolation did not commit');
+    return Object.freeze({ status: 'PASS', expiredRequests, revokedSessions });
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        fail('RESTORE_LOGIN_ISOLATION_ROLLBACK_FAILED', 'Mac login isolation rollback could not be confirmed');
+      }
+    }
+    if (error instanceof BackupSetError) throw error;
+    // Database constraint and trigger diagnostics can contain identity row data.
+    fail('RESTORE_LOGIN_ISOLATION_FAILED', 'Mac login isolation could not be completed');
+  }
+}
+
+async function verifyRestoredDatabase(pgBin, cluster, databaseName, manifest, objectStore, { preferApplied, isolateMacLogins }) {
   const databaseModule = path.join(REPOSITORY_ROOT, 'packages/database/dist/index.js');
   const verifierModule = path.join(REPOSITORY_ROOT, 'packages/database/dist/verifier.js');
   const generatedModule = path.join(REPOSITORY_ROOT, 'packages/database/dist/generated/migrations.generated.js');
@@ -2548,13 +2704,21 @@ async function verifyRestoredDatabase(pgBin, cluster, databaseName, manifest, ob
     }
     if (report.status !== 'PASS') fail('MIGRATION_VERIFY_FAILED', 'Full migration verifier did not pass');
     if (report.migrationCount !== migrationCount) fail('MIGRATION_VERIFY_FAILED', 'Verifier migration count differs');
-    return Object.freeze({
+    const verification = Object.freeze({
       verifier: report,
       verifierMode,
       objectCount: restored.objects.length,
       receiptCount: restoredObjectStore.receipts.length,
       unreferencedObjectCount: restoredObjectStore.unreferencedObjectIds.length,
     });
+    if (!isolateMacLogins) return verification;
+    try {
+      const loginIsolation = await isolateRestoredMacLogins(client, cluster, databaseName);
+      return Object.freeze({ ...verification, loginIsolation });
+    } catch (error) {
+      error.sourceVerification = verification;
+      throw error;
+    }
   } finally {
     await client.end().catch(() => undefined);
   }
@@ -2568,39 +2732,47 @@ function evidenceDestination(backupId) {
   return path.join(backupRoot, 'restore-drills', `restore-${backupId}-${stamp}.json`);
 }
 
-function writeEvidence(evidence) {
+function writeEvidence(evidence, exclusive) {
   const destination = evidenceDestination(evidence.backupId);
   mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-  atomicWrite(destination, `${JSON.stringify(evidence, null, 2)}\n`);
+  atomicWrite(destination, `${JSON.stringify(evidence, null, 2)}\n`, { exclusive });
   return destination;
 }
 
-export async function restoreDrill(options = {}) {
-  const pgBin = options.pgBin ?? discoverPg15Bin();
-  const commandArguments = process.argv.slice(3);
+function cleanRestoreScratch(pgBin, cluster, scratch) {
+  try {
+    stopScratchCluster(pgBin, cluster);
+    removeScratch(scratch);
+    return { removed: true };
+  } catch (error) {
+    return { error, removed: false };
+  }
+}
+
+function restoreDrillArguments(options, commandArguments) {
+  const releaseOptionNames = new Map([
+    ['--candidate-release', 'candidateRelease'],
+    ['--rollback-release', 'rollbackRelease'],
+    ['--candidate-stack-root', 'candidateStackRoot'],
+    ['--candidate-api-env', 'candidateApiEnv'],
+    ['--controller-release', 'controllerRelease'],
+    ['--unit', 'unit'],
+  ]);
   let commandBackupSet;
-  let commandCandidateRelease;
-  let commandRollbackRelease;
-  let commandCandidateStackRoot;
-  const commandProofOptions = {};
+  let commandIsolate = false;
+  const commandReleaseOptions = {};
   for (let index = 0; index < commandArguments.length; index += 1) {
     const value = commandArguments[index];
-    if (value === '--candidate-release') {
+    const releaseOption = releaseOptionNames.get(value);
+    if (value === '--isolate-mac-logins') {
+      if (commandIsolate) fail('INVALID_ARGUMENTS', 'Pass --isolate-mac-logins once');
+      commandIsolate = true;
+    } else if (releaseOption) {
       const next = commandArguments[++index];
-      if (!next || commandCandidateRelease) fail('INVALID_ARGUMENTS', 'Pass one candidate release');
-      commandCandidateRelease = next;
-    } else if (value === '--rollback-release') {
-      const next = commandArguments[++index];
-      if (!next || commandRollbackRelease) fail('INVALID_ARGUMENTS', 'Pass one rollback release');
-      commandRollbackRelease = next;
-    } else if (value === '--candidate-stack-root') {
-      const next = commandArguments[++index];
-      if (!next || commandCandidateStackRoot) fail('INVALID_ARGUMENTS', 'Pass one candidate stack root');
-      commandCandidateStackRoot = next;
-    } else if (['--candidate-api-env', '--controller-release', '--unit'].includes(value)) {
-      const next = commandArguments[++index];
-      if (!next || commandProofOptions[value]) fail('INVALID_ARGUMENTS', 'Pass each proof option once');
-      commandProofOptions[value] = next;
+      if (!next || next.startsWith('--') || Object.hasOwn(commandReleaseOptions, releaseOption)) {
+        fail('INVALID_ARGUMENTS', 'Pass each release option once with a value');
+      }
+      commandReleaseOptions[releaseOption] = next;
     } else if (value.startsWith('--')) {
       fail('INVALID_ARGUMENTS', `Unknown restore option: ${value}`);
     } else if (commandBackupSet) {
@@ -2609,24 +2781,47 @@ export async function restoreDrill(options = {}) {
       commandBackupSet = value;
     }
   }
+  const hasIsolateOption = Object.hasOwn(options, 'isolateMacLogins');
+  if (hasIsolateOption && typeof options.isolateMacLogins !== 'boolean') {
+    fail('INVALID_ARGUMENTS', 'Mac login isolation must be a boolean');
+  }
+  const isolateMacLogins = commandIsolate || (hasIsolateOption && options.isolateMacLogins === true);
+  if (isolateMacLogins) {
+    if ([...releaseOptionNames.values(), 'readServiceStartup'].some((key) => key in options || key in commandReleaseOptions)) {
+      fail('INVALID_ARGUMENTS', 'Mac login isolation cannot be combined with a release rehearsal');
+    }
+    if (process.platform !== 'darwin') fail('INVALID_ARGUMENTS', 'Mac login isolation requires macOS');
+  }
   const requested = options.backupSet ?? commandBackupSet;
-  if (!requested) fail('BACKUP_SET_REQUIRED', 'Pass a backup set directory');
-  const candidateRelease = options.candidateRelease ?? commandCandidateRelease;
-  const rollbackRelease = options.rollbackRelease ?? commandRollbackRelease;
-  const candidateStackRoot = options.candidateStackRoot ?? commandCandidateStackRoot;
+  const candidateRelease = options.candidateRelease ?? commandReleaseOptions.candidateRelease;
+  const rollbackRelease = options.rollbackRelease ?? commandReleaseOptions.rollbackRelease;
+  const candidateStackRoot = options.candidateStackRoot ?? commandReleaseOptions.candidateStackRoot;
   if (rollbackRelease && !candidateRelease) fail('INVALID_ARGUMENTS', 'Rollback verification requires a candidate release');
   if (candidateStackRoot && !rollbackRelease) fail('INVALID_ARGUMENTS', 'Query profile verification requires candidate and rollback releases');
   if (Object.hasOwn(options, 'action')) fail('INVALID_ARGUMENTS', 'Unsupported release option');
-  const candidateApiEnv = options.candidateApiEnv ?? commandProofOptions['--candidate-api-env'];
-  const controllerRelease = options.controllerRelease ?? commandProofOptions['--controller-release'];
-  const unit = options.unit ?? commandProofOptions['--unit'] ?? 'customer-agent-stack.service';
+  const candidateApiEnv = options.candidateApiEnv ?? commandReleaseOptions.candidateApiEnv;
+  const controllerRelease = options.controllerRelease ?? commandReleaseOptions.controllerRelease;
+  const unit = options.unit ?? commandReleaseOptions.unit ?? 'customer-agent-stack.service';
   const modern = Boolean(controllerRelease) || Boolean(candidateApiEnv);
   if (modern && (!controllerRelease || !candidateStackRoot || !rollbackRelease)) {
     fail('INVALID_ARGUMENTS', 'V3 requires controller-release, candidate-stack-root and rollback-release');
   }
+  return { requested, candidateRelease, rollbackRelease, candidateStackRoot, candidateApiEnv, controllerRelease, unit, modern, isolateMacLogins };
+}
+
+export async function restoreDrill(options = {}) {
+  return executeRestoreDrill(options, []);
+}
+
+async function executeRestoreDrill(options, commandArguments) {
+  const { requested, candidateRelease, rollbackRelease, candidateStackRoot, candidateApiEnv, controllerRelease,
+    unit, modern, isolateMacLogins } = restoreDrillArguments(options, commandArguments);
+  const pgBin = options.pgBin ?? discoverPg15Bin();
+  if (!requested) fail('BACKUP_SET_REQUIRED', 'Pass a backup set directory');
   const requestedCandidateRelease = candidateRelease ? path.resolve(candidateRelease) : null;
   const verified = await verifyBackupSet(path.resolve(requested), { pgBin });
-  if (['postgres', 'template0', 'template1'].includes(verified.manifest.databaseName)) {
+  const { manifest, manifestSha256 } = verified;
+  if (['postgres', 'template0', 'template1'].includes(manifest.databaseName)) {
     fail('DATABASE_DUMP_INVALID', 'Archive database name is reserved by the scratch cluster');
   }
   const started = Date.now();
@@ -2646,6 +2841,66 @@ export async function restoreDrill(options = {}) {
   let evidence;
   let operationError;
   const keepForReview = process.env.CUSTOMER_AGENT_BACKUP_KEEP_SCRATCH_FOR_REVIEW === '1';
+
+  function restoreEvidence(status, { candidateVerification, error }) {
+    const restoreCompletedAt = utcNow();
+    const rtoMs = Date.now() - started;
+    const passed = status === 'PASS';
+    const { application, database, tooling } = manifest;
+    const restoredMigrationCount = database.migrations.length;
+    const restoredLastMigrationId = database.migrations.at(-1)?.migrationId;
+    const target = passed ? candidateVerification : {
+      candidateRelease: candidate?.root ?? requestedCandidateRelease,
+      candidateGitSha: candidate?.gitSha,
+      candidateVersion: candidate?.version,
+    };
+    const sourceVerifierStatus = passed ? sourceVerification.verifier.status : sourceVerification?.verifier.status ?? null;
+    const sourceVerifierMode = passed ? sourceVerification.verifierMode : sourceVerification?.verifierMode ?? null;
+    return Object.freeze({
+      status,
+      backupId: manifest.backupId,
+      ...(passed && { backupCompletedAt: manifest.completedAt }),
+      backupSnapshotAt: manifest.snapshotAt,
+      restoreStartedAt: startedAt,
+      restoreCompletedAt,
+      rpoSeconds: Math.max(0, Math.floor((started - Date.parse(manifest.snapshotAt)) / 1000)),
+      rtoMs,
+      manifestSha256,
+      productVersion: application.productVersion,
+      applicationGitSha: application.gitSha,
+      toolingSha256: tooling.sha256,
+      aclFingerprint: database.aclFingerprint,
+      restoredMigrationCount,
+      restoredLastMigrationId,
+      migrationCount: target?.migrationCount ?? restoredMigrationCount,
+      lastMigrationId: target?.lastMigrationId ?? restoredLastMigrationId,
+      candidateRelease: target?.candidateRelease ?? null,
+      candidateGitSha: target?.candidateGitSha ?? null,
+      candidateVersion: target?.candidateVersion ?? null,
+      appliedMigrationIds: target?.appliedMigrationIds ?? (passed ? Object.freeze([]) : []),
+      objectCount: passed ? sourceVerification.objectCount : sourceVerification?.objectCount ?? null,
+      receiptCount: passed ? sourceVerification.receiptCount : sourceVerification?.receiptCount ?? null,
+      unreferencedObjectCount: passed ? sourceVerification.unreferencedObjectCount : sourceVerification?.unreferencedObjectCount ?? null,
+      sourceVerifierStatus,
+      sourceVerifierMode,
+      ...(passed ? {
+        verifierStatus: target?.verifierStatus ?? sourceVerifierStatus,
+        verifierMode: target?.verifierMode ?? sourceVerifierMode,
+        metadataAndObjectFidelity: 'PASS',
+        deploymentChecks: target?.deploymentChecks ?? null,
+        ...(sourceVerification.loginIsolation && { loginIsolation: sourceVerification.loginIsolation }),
+      } : {
+        errorCode: error instanceof BackupSetError || error instanceof ReleaseProofError ? error.code : 'RESTORE_FAILED',
+        metadataAndObjectFidelity: sourceVerification || error?.restoreFidelityPassed === true
+          ? 'PASS'
+          : 'UNCONFIRMED',
+        verifierMode: error?.verifierMode ?? sourceVerifierMode,
+        verifierDetail: error?.cause instanceof Error ? redactDiagnostic(error.cause.message) : null,
+      }),
+      scratchCleaned: false,
+      dataClassification: 'metadata-only',
+    });
+  }
   try {
     candidate = requestedCandidateRelease
       ? readCandidateRelease(requestedCandidateRelease, { verifyRuntime: Boolean(rollbackRelease) }) : null;
@@ -2700,7 +2955,7 @@ export async function restoreDrill(options = {}) {
     await extractObjectArchive(
       path.join(verified.directory, OBJECTS_ARCHIVE_FILE),
       extractedStore,
-      verified.manifest.objects,
+      manifest.objects,
     );
     cluster = createScratchCluster(pgBin, scratch);
     run(path.join(pgBin, 'psql'), [
@@ -2710,13 +2965,13 @@ export async function restoreDrill(options = {}) {
       '--dbname', 'postgres',
       '--file', path.join(verified.directory, ROLES_FILE),
     ], { code: 'ROLE_RESTORE_FAILED', timeout: 5 * 60_000 });
-    restoredDatabase = verified.manifest.databaseName;
+    restoredDatabase = manifest.databaseName;
     run(path.join(pgBin, 'pg_restore'), [
       '--exit-on-error',
       '--create',
       '--host', cluster.socket,
       '--port', String(cluster.port),
-      '--username', verified.manifest.database.databaseOwner,
+      '--username', manifest.database.databaseOwner,
       '--dbname', 'postgres',
       path.join(verified.directory, DATABASE_DUMP_FILE),
     ], { code: 'DATABASE_RESTORE_FAILED', timeout: 30 * 60_000 });
@@ -2724,102 +2979,34 @@ export async function restoreDrill(options = {}) {
       pgBin,
       cluster,
       restoredDatabase,
-      verified.manifest,
+      manifest,
       extractedStore,
-      modern,
+      { preferApplied: modern, isolateMacLogins },
     );
     const candidateVerification = candidateRelease
       ? await applyCandidateRelease(
         cluster,
         restoredDatabase,
-        verified.manifest,
+        manifest,
         candidate,
         rollback,
         queryProfile,
         { controller, controllerArtifact, rollbackEnvironment, rollbackQueryProfile, candidateApiEnvSha256 },
       )
       : null;
-    const completedAt = utcNow();
-    const durationMs = Date.now() - started;
-    evidence = Object.freeze({
-      status: 'PASS',
-      backupId: verified.manifest.backupId,
-      backupCompletedAt: verified.manifest.completedAt,
-      backupSnapshotAt: verified.manifest.snapshotAt,
-      restoreStartedAt: startedAt,
-      restoreCompletedAt: completedAt,
-      rpoSeconds: Math.max(0, Math.floor((started - Date.parse(verified.manifest.snapshotAt)) / 1000)),
-      rtoMs: durationMs,
-      manifestSha256: verified.manifestSha256,
-      productVersion: verified.manifest.application.productVersion,
-      applicationGitSha: verified.manifest.application.gitSha,
-      toolingSha256: verified.manifest.tooling.sha256,
-      aclFingerprint: verified.manifest.database.aclFingerprint,
-      restoredMigrationCount: verified.manifest.database.migrations.length,
-      restoredLastMigrationId: verified.manifest.database.migrations.at(-1)?.migrationId,
-      migrationCount: candidateVerification?.migrationCount ?? verified.manifest.database.migrations.length,
-      lastMigrationId: candidateVerification?.lastMigrationId
-        ?? verified.manifest.database.migrations.at(-1)?.migrationId,
-      candidateRelease: candidateVerification?.candidateRelease ?? null,
-      candidateGitSha: candidateVerification?.candidateGitSha ?? null,
-      candidateVersion: candidateVerification?.candidateVersion ?? null,
-      appliedMigrationIds: candidateVerification?.appliedMigrationIds ?? Object.freeze([]),
-      objectCount: sourceVerification.objectCount,
-      receiptCount: sourceVerification.receiptCount,
-      unreferencedObjectCount: sourceVerification.unreferencedObjectCount,
-      sourceVerifierStatus: sourceVerification.verifier.status,
-      sourceVerifierMode: sourceVerification.verifierMode,
-      verifierStatus: candidateVerification?.verifierStatus ?? sourceVerification.verifier.status,
-      verifierMode: candidateVerification?.verifierMode ?? sourceVerification.verifierMode,
-      metadataAndObjectFidelity: 'PASS',
-      deploymentChecks: candidateVerification?.deploymentChecks ?? null,
-      scratchCleaned: false,
-      dataClassification: 'metadata-only',
-    });
+    evidence = restoreEvidence('PASS', { candidateVerification });
     if (evidence.deploymentChecks?.status === 'FAIL') {
       evidence = Object.freeze({ ...evidence, status: 'FAIL', errorCode: 'RELEASE_PREFLIGHT_FAILED' });
       operationError = new BackupSetError('RELEASE_PREFLIGHT_FAILED', 'Candidate runtime or rollback compatibility check failed');
     }
   } catch (error) {
     operationError = error;
-    evidence = Object.freeze({
-      status: 'FAIL',
-      backupId: verified.manifest.backupId,
-      backupSnapshotAt: verified.manifest.snapshotAt,
-      restoreStartedAt: startedAt,
-      restoreCompletedAt: utcNow(),
-      rpoSeconds: Math.max(0, Math.floor((started - Date.parse(verified.manifest.snapshotAt)) / 1000)),
-      rtoMs: Date.now() - started,
-      manifestSha256: verified.manifestSha256,
-      productVersion: verified.manifest.application.productVersion,
-      applicationGitSha: verified.manifest.application.gitSha,
-      toolingSha256: verified.manifest.tooling.sha256,
-      aclFingerprint: verified.manifest.database.aclFingerprint,
-      restoredMigrationCount: verified.manifest.database.migrations.length,
-      restoredLastMigrationId: verified.manifest.database.migrations.at(-1)?.migrationId,
-      migrationCount: verified.manifest.database.migrations.length,
-      lastMigrationId: verified.manifest.database.migrations.at(-1)?.migrationId,
-      candidateRelease: candidate?.root ?? requestedCandidateRelease,
-      candidateGitSha: candidate?.gitSha ?? null,
-      candidateVersion: candidate?.version ?? null,
-      appliedMigrationIds: [],
-      objectCount: sourceVerification?.objectCount ?? null,
-      receiptCount: sourceVerification?.receiptCount ?? null,
-      unreferencedObjectCount: sourceVerification?.unreferencedObjectCount ?? null,
-      sourceVerifierStatus: sourceVerification?.verifier.status ?? null,
-      sourceVerifierMode: sourceVerification?.verifierMode ?? null,
-      errorCode: error instanceof BackupSetError || error instanceof ReleaseProofError ? error.code : 'RESTORE_FAILED',
-      metadataAndObjectFidelity: sourceVerification || error?.restoreFidelityPassed === true
-        ? 'PASS'
-        : 'UNCONFIRMED',
-      verifierMode: error?.verifierMode ?? sourceVerification?.verifierMode ?? null,
-      verifierDetail: error?.cause instanceof Error ? redactDiagnostic(error.cause.message) : null,
-      scratchCleaned: false,
-      dataClassification: 'metadata-only',
-    });
+    sourceVerification ??= error?.sourceVerification ?? null;
+    evidence = restoreEvidence('FAIL', { error });
   } finally {
     let cleanupError;
-    const retainForReview = keepForReview && scratch && cluster?.started && restoredDatabase;
+    const retainForReview = keepForReview && scratch && cluster?.started && restoredDatabase
+      && (!isolateMacLogins || evidence?.status === 'PASS');
     if (retainForReview) {
       if (evidence) {
         evidence = Object.freeze({
@@ -2830,30 +3017,32 @@ export async function restoreDrill(options = {}) {
             socketDirectory: cluster.socket,
             port: cluster.port,
             clusterOwner: cluster.owner,
-            databaseOwner: verified.manifest.database.databaseOwner,
+            databaseOwner: manifest.database.databaseOwner,
             restoredDatabase,
           }),
         });
       }
     } else {
-      try {
-        if (cluster) stopScratchCluster(pgBin, cluster);
-      } catch (error) {
-        cleanupError = error;
-      }
-      try {
-        removeScratch(scratch);
-        scratch = null;
-        if (evidence) evidence = Object.freeze({ ...evidence, scratchCleaned: true });
-      } catch (error) {
-        cleanupError ??= error;
+      const cleanup = cleanRestoreScratch(pgBin, cluster, scratch);
+      cleanupError = cleanup.error;
+      if (evidence && cleanup.removed) evidence = Object.freeze({ ...evidence, scratchCleaned: true });
+      if (cleanupError && evidence?.status === 'PASS') {
+        const failureEvidence = { ...evidence, status: 'FAIL', errorCode: 'RESTORE_SCRATCH_CLEANUP_FAILED' };
+        delete failureEvidence.loginIsolation;
+        evidence = Object.freeze(failureEvidence);
       }
     }
     if (evidence) {
       try {
-        evidence = Object.freeze({ ...evidence, evidenceFile: writeEvidence(evidence) });
+        evidence = Object.freeze({ ...evidence, evidenceFile: writeEvidence(evidence, isolateMacLogins) });
       } catch (writeError) {
         cleanupError ??= writeError;
+        if (retainForReview) {
+          const cleanup = cleanRestoreScratch(pgBin, cluster, scratch);
+          if (cleanup.error) {
+            cleanupError = new AggregateError([writeError, cleanup.error], 'Restore evidence writing and scratch cleanup both failed');
+          }
+        }
       }
     }
     if (cleanupError) {
@@ -2899,7 +3088,7 @@ async function main() {
       return;
     }
     if (command === 'restore-drill') {
-      const result = await restoreDrill();
+      const result = await executeRestoreDrill({}, process.argv.slice(3));
       log(`restore drill passed backup_id=${result.backupId} rto_ms=${result.rtoMs} verifier=${result.verifierStatus}`);
       process.exitCode = 0;
       return;

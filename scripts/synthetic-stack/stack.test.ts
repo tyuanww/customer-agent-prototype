@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
-import os, { tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import { seedReferenceData } from './bootstrap.ts';
 import { createIdentityProvider } from './identity-provider.ts';
 import { createSeatPasswordFile } from '../../apps/api/src/content-intake/seat-password-file.ts';
@@ -23,14 +23,71 @@ import {
   PID_DIRECTORY, PREFERRED_PORTS, STACK_ROOT, apiEnvironment, loadApiStackConfig, loadContentStackConfig,
   mergeStackOverrides, parseApiEnvFile, parseContentEnvFile, parseFeishuEnvFile,
   parseStackProfile, readProfile, shouldSeedSyntheticCatalog, stackEnvironmentForRoot,
-  stackApiEnvironment, stackPortOffset, stackPortPairForRoot, validateStackDatabaseConfig,
+  stackApiEnvironment, stackPortOffset, stackPortPairForRoot, validateStackDatabaseConfig, type StackProfile,
 } from './profile.ts';
-import { RUNTIME_PORT_PAIRS, isReservedSyntheticPort } from '../../apps/desktop/src/shared/runtime-ports.ts';
+import { RUNTIME_PORT_PAIRS, isReservedSyntheticPort } from '../../packages/unified-contracts/src/runtime-ports.ts';
 import {
   forgetProcess, isAlive, isOwnedProcessLive, pidIsAlive, portInUse, processCommandLine,
   processSignature, readProcess, recordProcess, stopProcess,
 } from './process.ts';
 import { catalogReferences, isCatalogReference } from '../../apps/desktop/src/shared/synthetic-catalog.ts';
+
+function temporaryDirectory(t: TestContext, prefix: string): string {
+  const directory = mkdtempSync(path.join(tmpdir(), prefix));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function loopbackOrigin(port: number): string {
+  return `http://127.0.0.1:${String(port)}`;
+}
+
+function loopbackPair(apiPort: number, identityPort: number) {
+  return { apiPort, identityPort, apiOrigin: loopbackOrigin(apiPort), identityOrigin: loopbackOrigin(identityPort) };
+}
+
+function profileFields(stackRoot: string, apiPort: number, identityPort: number) {
+  return {
+    version: 1 as const,
+    createdAt: '2026-10-28T00:00:00.000Z',
+    stackRoot,
+    ...loopbackPair(apiPort, identityPort),
+    databaseName: 'customer_agent_synthetic',
+    pgPort: 43199,
+    pgSocketDirectory: path.join(stackRoot, 'data', 'pg15-socket'),
+    objectStoreDirectory: path.join(stackRoot, 'objects'),
+    clientId: 'desk_x',
+  };
+}
+
+function macPackagedProfile(t: TestContext) {
+  const directory = temporaryDirectory(t, 'packaged-profile-');
+  const locator = { env: { CUSTOMER_AGENT_DESKTOP_USERDATA: directory }, platform: 'darwin' as const, home: '/tmp/unused-home' };
+  const file = desktopPackagedProfilePath(locator);
+  const readText = () => readFileSync(file, 'utf8');
+  return {
+    file,
+    readText,
+    read: () => JSON.parse(readText()),
+    write: (value: object) => writeFileSync(file, JSON.stringify(value) + '\n'),
+    update: (profile: StackProfile, intake?: boolean) => writeDesktopPackagedProfile(profile, locator, intake),
+  };
+}
+
+function sourceOf(file = 'stack.ts'): string {
+  return readFileSync(new URL(file, import.meta.url), 'utf8');
+}
+
+function assertIncludes(source: string, fragments: readonly string[]): void {
+  for (const fragment of fragments) assert.ok(source.includes(fragment), fragment);
+}
+
+function between(source: string, start: string, end: string): string {
+  const first = source.indexOf(start);
+  const last = source.indexOf('\n' + end, first);
+  assert.ok(first >= 0 && last > first, start);
+  return source.slice(first, last);
+}
 
 function queryable(handler: (sql: string, params?: unknown[]) => readonly Record<string, unknown>[]) {
   return {
@@ -81,14 +138,8 @@ describe('synthetic seed content', () => {
 
 describe('synthetic stack reconciliation', () => {
   it('refuses to reuse a source whose tenant was written before actor binding', async () => {
-    const sourceTenants = new Map(SYNTHETIC_SOURCES.map(source => [source.source_version_id, 'default']));
-    const client = queryable(sql => {
-      if (sql.includes('SELECT source_version_id, tenant_id')) {
-        return [...sourceTenants].map(([source_version_id, tenant_id]) => ({ source_version_id, tenant_id }));
-      }
-      return [];
-    });
-
+    const client = queryable(sql => sql.includes('SELECT source_version_id, tenant_id')
+      ? SYNTHETIC_SOURCES.map(({ source_version_id }) => ({ source_version_id, tenant_id: 'default' })) : []);
     await assert.rejects(
       seedReferenceData(client),
       /expected tenant-menokin.+Destroy and rebuild the synthetic stack/u,
@@ -98,10 +149,7 @@ describe('synthetic stack reconciliation', () => {
   it('refuses to accept identities under a different current privacy notice', async () => {
     const client = queryable(sql => {
       if (sql.includes('SELECT source_version_id, tenant_id')) {
-        return SYNTHETIC_SOURCES.map(source => ({
-          source_version_id: source.source_version_id,
-          tenant_id: 'tenant-menokin',
-        }));
+        return SYNTHETIC_SOURCES.map(({ source_version_id }) => ({ source_version_id, tenant_id: 'tenant-menokin' }));
       }
       if (sql.includes("WHERE status = 'current'")) {
         return [{
@@ -141,13 +189,15 @@ describe('synthetic stack reconciliation', () => {
 });
 
 describe('stack profile', () => {
+  const profile: StackProfile = {
+    ...profileFields('/tmp/stack', 43100, 43101),
+    environment: 'synthetic-local',
+    databaseName: 'db',
+    pgSocketDirectory: '/tmp/socket',
+    objectStoreDirectory: '/tmp/objects',
+  };
+
   it('builds loopback-only API environment with distinct login roles', () => {
-    const profile = {
-      version: 1, environment: 'synthetic-local', createdAt: new Date().toISOString(), stackRoot: '/tmp/stack',
-      apiOrigin: 'http://127.0.0.1:43100', identityOrigin: 'http://127.0.0.1:43101',
-      apiPort: 43100, identityPort: 43101, databaseName: 'db', pgPort: 43199,
-      pgSocketDirectory: '/tmp/socket', objectStoreDirectory: '/tmp/objects', clientId: 'desk_x',
-    } as const;
     const environment = apiEnvironment(profile);
     assert.equal(environment.CUSTOMER_AGENT_PROFILE, 'formal-dev');
     assert.equal(environment.CUSTOMER_AGENT_STACK_ROOT, profile.stackRoot);
@@ -158,20 +208,15 @@ describe('stack profile', () => {
       .map((key) => new URL(String(environment[key])).username);
     assert.equal(new Set(logins).size, logins.length, 'each pool must use its own login role');
     assert.ok(logins.every((login) => login.startsWith('stack_')));
-    assert.equal(new URL(String(environment.INTAKE_BUSINESS_DATABASE_URL)).username, 'stack_intake_business');
-    assert.equal(new URL(String(environment.INTAKE_USAGE_DATABASE_URL)).username, 'stack_intake_usage');
-    assert.equal(new URL(String(environment.INTAKE_WORKER_DATABASE_URL)).username, 'stack_intake_worker');
+    for (const role of ['business', 'usage', 'worker']) {
+      const url = environment[`INTAKE_${role.toUpperCase()}_DATABASE_URL`];
+      assert.equal(new URL(String(url)).username, `stack_intake_${role}`);
+    }
     assert.notEqual(environment.IDEMPOTENCY_HMAC_KEYS, undefined);
     assert.notEqual(environment.LOG_HASH_KEY, undefined);
   });
 
   it('enables Feishu OAuth while keeping the loopback password origin', () => {
-    const profile = {
-      version: 1, environment: 'synthetic-local', createdAt: new Date().toISOString(), stackRoot: '/tmp/stack',
-      apiOrigin: 'http://127.0.0.1:43100', identityOrigin: 'http://127.0.0.1:43101',
-      apiPort: 43100, identityPort: 43101, databaseName: 'db', pgPort: 43199,
-      pgSocketDirectory: '/tmp/socket', objectStoreDirectory: '/tmp/objects', clientId: 'desk_x',
-    } as const;
     const feishu = parseFeishuEnvFile([
       'AUTH_MODE=feishu',
       'FEISHU_APP_ID=cli_aaaaaaaaaaaaaaaa',
@@ -185,246 +230,120 @@ describe('stack profile', () => {
     assert.equal(environment.FEISHU_APP_ID, 'cli_aaaaaaaaaaaaaaaa');
   });
 
-  it('writes only loopback origins to the packaged desktop profile', () => {
-    // The packaged file path is fixed by Electron's userData directory; assert
-    // the location and the exact shape without disturbing a real installation.
-    const packagedPath = desktopPackagedProfilePath();
-    assert.match(path.basename(packagedPath), /^synthetic-stack\.json$/u);
-    assert.ok(packagedPath.includes('客服话术浮窗 Demo'));
-    if (process.platform === 'darwin') {
-      assert.ok(packagedPath.includes('Library/Application Support'));
-    } else if (process.platform === 'win32') {
-      assert.ok(packagedPath.includes('AppData'));
-    } else {
-      assert.ok(packagedPath.includes('.config'));
-    }
-    const source = readFileSync(new URL('./profile.ts', import.meta.url), 'utf8');
-    const start = source.indexOf('export function writeDesktopPackagedProfile');
-    assert.notEqual(start, -1);
-    // Bound the slice at the next top-level declaration so unrelated helpers
-    // (which legitimately build DSNs) are not mistaken for profile content.
-    const rest = source.slice(start);
-    const end = rest.indexOf('\nexport function apiEnvironment');
-    const written = end === -1 ? rest : rest.slice(0, end);
-    for (const key of ['mode', 'apiOrigin', 'identityOrigin']) assert.ok(written.includes(key), `packaged profile must carry ${key}`);
-    for (const forbidden of ['access_token', 'DATABASE_URL', 'IDEMPOTENCY_HMAC', 'LOG_HASH_KEY']) {
-      assert.equal(written.includes(forbidden), false, `packaged profile must not carry ${forbidden}`);
-    }
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    const desktop = stack.slice(stack.indexOf('function commandDesktop()'));
-    assert.ok(desktop.includes('writeDesktopPackagedProfile(profile)'), 'desktop handoff must refresh the packaged profile');
-    assert.ok(stack.includes("case 'packaged-profile': commandPackagedProfile()"), 'packaged-profile must print the userData file path');
-    assert.match(stack, /<start \[--no-seed\] \[--foreground\] \[--existing-database \[--runtime-release <absolute-release>\]\]\|stop\|restart\|status\|destroy\|desktop\|packaged-profile\|migrate\|anomaly>/u);
-    assert.ok(written.includes('desktopPackagedProfilePath(locator)'), 'packaged profile path must be resolved at write time');
+  it('locates the packaged desktop profile on this platform', () => {
+    const file = desktopPackagedProfilePath();
+    assert.equal(path.basename(file), 'synthetic-stack.json');
+    assert.ok(file.includes('客服话术浮窗 Demo'));
+    const directory = process.platform === 'darwin' ? 'Library/Application Support'
+      : process.platform === 'win32' ? 'AppData' : '.config';
+    assert.ok(file.includes(directory));
   });
 
   it('bootstraps the recorded database without rewriting the desktop profile', () => {
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    const start = stack.indexOf('async function commandMigrate()');
-    assert.notEqual(start, -1);
-    const rest = stack.slice(start);
-    const end = rest.indexOf('\nasync function commandAnomaly');
-    const body = end === -1 ? rest : rest.slice(0, end);
-    assert.ok(body.includes('bootstrapDatabase('), 'migrate must bootstrap the recorded database');
-    assert.ok(body.includes('syntheticReferenceData: false'), 'migrate must not seed synthetic reference data');
-    assert.ok(body.includes('resolveProfile(undefined, { reuse: true })'), 'migrate must reuse the recorded profile');
-    assert.ok(body.includes("cluster.state() !== 'running'"), 'migrate must refuse to start postgres');
-    for (const forbidden of [
-      'writeProfile(',
-      'writeDesktopPackagedProfile(',
-      'commandStop(',
-      'startProcesses(',
-      'waitReady(',
-      'ensureRunning(',
-    ]) {
-      assert.equal(body.includes(forbidden), false, `migrate must not call ${forbidden}`);
-    }
+    const body = between(sourceOf(), 'async function commandMigrate()', 'async function commandAnomaly');
+    assertIncludes(body, [
+      'bootstrapDatabase(', 'syntheticReferenceData: false',
+      'const profile = readProfile()', "cluster.state() !== 'running'",
+    ]);
+    assert.doesNotMatch(body, /(?:writeProfile|writeDesktopPackagedProfile|commandStop|startProcesses|waitReady|ensureRunning)\(/u);
   });
 
   it('keeps synthetic reference validation out of no-seed startup', () => {
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    const bootstrap = readFileSync(new URL('./bootstrap.ts', import.meta.url), 'utf8');
-    assert.ok(
-      stack.includes('bootstrapDatabase(database, { syntheticReferenceData: !noSeed })'),
-      'startup must gate synthetic reference data on the seed decision',
-    );
+    const stack = sourceOf();
+    const bootstrap = sourceOf('bootstrap.ts');
+    assert.ok(stack.includes('bootstrapDatabase(database, { syntheticReferenceData: !noSeed })'));
     assert.match(bootstrap, /if \(syntheticReferenceData\) steps\.push\(await seedReferenceData\(client\)\)/u);
   });
 
   it('refuses production destroy before stopping any owned process', () => {
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    const start = stack.indexOf('async function commandDestroy()');
-    const end = stack.indexOf('\nfunction commandDesktop()', start);
-    const body = stack.slice(start, end);
-    assert.ok(body.indexOf('stackEnvironmentForRoot(STACK_ROOT)') < body.indexOf('stopProcess'));
+    const body = between(sourceOf(), 'async function commandDestroy()', 'async function commandDesktop(');
+    const guard = body.indexOf('stackEnvironmentForRoot(STACK_ROOT)');
+    assert.ok(guard >= 0 && guard < body.indexOf('stopProcess'));
   });
 
-  it('rejects a profile whose declared environment disagrees with its root', () => {
-    const directory = mkdtempSync(path.join(tmpdir(), 'packaged-profile-environment-'));
-    const locator = {
-      env: { CUSTOMER_AGENT_DESKTOP_USERDATA: directory },
-      platform: 'darwin' as const,
-      home: '/tmp/unused-home',
-    };
-    try {
-      assert.throws(() => writeDesktopPackagedProfile({
-        version: 1,
-        environment: 'wsl-test',
-        createdAt: '2026-10-14T00:00:00.000Z',
-        stackRoot: '/tmp/synthetic-stack',
-        apiOrigin: 'http://127.0.0.1:43110',
-        identityOrigin: 'http://127.0.0.1:43111',
-        apiPort: 43110,
-        identityPort: 43111,
-        databaseName: 'customer_agent_synthetic',
-        pgPort: 43199,
-        pgSocketDirectory: '/tmp/synthetic-stack/data/pg15-socket',
-        objectStoreDirectory: '/tmp/synthetic-stack/objects',
-        clientId: 'desk_x',
-      }, locator), /environment does not match stack root/u);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
+  it('rejects a profile whose declared environment disagrees with its root', t => {
+    const { update } = macPackagedProfile(t);
+    const fields = profileFields('/tmp/synthetic-stack', 43110, 43111);
+    assert.throws(
+      () => update({ ...fields, environment: 'wsl-test' }),
+      /environment does not match stack root/u,
+    );
+  });
+
+  it('keeps an existing faq-v2 marker only for two different loopback origins', t => {
+    const { file, readText, read, write, update } = macPackagedProfile(t);
+    const profile = { ...profileFields('/tmp/stack', 43110, 43111), environment: 'synthetic-local' } as const;
+    const existing = { mode: 'synthetic-local', apiOrigin: loopbackOrigin(43100), identityOrigin: loopbackOrigin(43101) };
+    const withIntake = { ...existing, contentIntake: 'faq-v2' };
+    write(withIntake);
+    const original = readText();
+    for (const [declared, actual] of [[43210, 43210], [43110, 43210], [43110, 43100]] as const) {
+      assert.throws(() => update({
+        ...profile, ...loopbackPair(actual, actual + 1), apiPort: declared, identityPort: declared + 1,
+      }), /non-production loopback origins/u);
+      assert.equal(readText(), original);
     }
-  });
-
-  it('keeps an existing faq-v2 marker only for two different loopback origins', () => {
-    const directory = mkdtempSync(path.join(tmpdir(), 'packaged-profile-'));
-    const locator = {
-      env: { CUSTOMER_AGENT_DESKTOP_USERDATA: directory },
-      platform: 'darwin' as const,
-      home: '/tmp/unused-home',
-    };
-    const file = desktopPackagedProfilePath(locator);
-    const profile = {
-      version: 1 as const,
-      environment: 'synthetic-local' as const,
-      createdAt: '2026-10-14T00:00:00.000Z',
-      stackRoot: '/tmp/stack',
+    assert.equal(update(profile), file);
+    assert.doesNotMatch(readText(), /access_token|DATABASE_URL|IDEMPOTENCY_HMAC|LOG_HASH_KEY/u);
+    assert.deepEqual(read(), {
+      mode: 'synthetic-local',
       apiOrigin: 'http://127.0.0.1:43110',
       identityOrigin: 'http://127.0.0.1:43111',
-      apiPort: 43110,
-      identityPort: 43111,
-      databaseName: 'customer_agent_synthetic',
-      pgPort: 43199,
-      pgSocketDirectory: '/tmp/socket',
-      objectStoreDirectory: '/tmp/objects',
-      clientId: 'desk_x',
-    };
-    try {
-      writeFileSync(file, `${JSON.stringify({
-        mode: 'synthetic-local',
-        apiOrigin: 'http://127.0.0.1:43100',
-        identityOrigin: 'http://127.0.0.1:43101',
-        contentIntake: 'faq-v2',
-      })}\n`);
-      writeDesktopPackagedProfile(profile, locator);
-      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
-        mode: 'synthetic-local',
-        apiOrigin: 'http://127.0.0.1:43110',
-        identityOrigin: 'http://127.0.0.1:43111',
-        contentIntake: 'faq-v2',
-      });
+      contentIntake: 'faq-v2',
+    });
+    update(profile, false);
+    assert.equal('contentIntake' in read(), false);
 
-      writeFileSync(file, `${JSON.stringify({
-        mode: 'synthetic-local',
-        apiOrigin: 'http://127.0.0.1:43100',
-        identityOrigin: 'http://127.0.0.1:43101',
-      })}\n`);
-      writeDesktopPackagedProfile(profile, locator);
-      assert.equal('contentIntake' in JSON.parse(readFileSync(file, 'utf8')), false);
+    write(existing);
+    update(profile);
+    assert.equal('contentIntake' in read(), false);
 
-      writeFileSync(file, `${JSON.stringify({
-        mode: 'synthetic-local',
-        apiOrigin: 'http://127.0.0.1:43100',
-        identityOrigin: 'http://127.0.0.1:43101',
-        contentIntake: 'faq-v2',
-      })}\n`);
-      assert.throws(() => writeDesktopPackagedProfile({
-        ...profile,
-        apiOrigin: 'http://127.0.0.1:43100',
-        identityOrigin: 'http://127.0.0.1:43100',
-        apiPort: 43100,
-        identityPort: 43100,
-      }, locator), /non-production loopback origins/u);
-      assert.equal('contentIntake' in JSON.parse(readFileSync(file, 'utf8')), true);
+    write(withIntake);
+    assert.throws(
+      () => update({ ...profile, ...loopbackPair(43100, 43100) }),
+      /non-production loopback origins/u,
+    );
+    assert.equal('contentIntake' in read(), true);
 
-      writeFileSync(file, `${JSON.stringify({
-        mode: 'product-remote',
-        contentIntake: 'faq-v2',
-        apiOrigin: 'https://api.example.test',
-        identityOrigin: 'https://id.example.test',
-      })}\n`);
-      assert.throws(
-        () => writeDesktopPackagedProfile(profile, locator),
-        /existing product-remote desktop profile/u,
-      );
-      assert.equal(JSON.parse(readFileSync(file, 'utf8')).mode, 'product-remote');
+    write({
+      mode: 'product-remote',
+      contentIntake: 'faq-v2',
+      apiOrigin: 'https://api.example.test',
+      identityOrigin: 'https://id.example.test',
+    });
+    assert.throws(
+      () => update(profile),
+      /existing product-remote desktop profile/u,
+    );
+    assert.equal(read().mode, 'product-remote');
 
-      rmSync(file);
-      writeDesktopPackagedProfile(profile, locator);
-      assert.equal('contentIntake' in JSON.parse(readFileSync(file, 'utf8')), false);
+    rmSync(file);
+    update(profile);
+    assert.equal('contentIntake' in read(), false);
 
-      writeFileSync(file, `${JSON.stringify({ mode: 'synthetic-offline' })}\n`);
-      writeDesktopPackagedProfile(profile, locator);
-      assert.equal(JSON.parse(readFileSync(file, 'utf8')).mode, 'synthetic-local');
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
+    write({ mode: 'synthetic-offline' });
+    update(profile);
+    assert.equal(read().mode, 'synthetic-local');
   });
 
   it('follows Electron Linux userData, including XDG_CONFIG_HOME', () => {
-    const linuxHome = '/home/operator';
-    assert.equal(
-      defaultDesktopUserDataDirectory({ platform: 'linux', home: linuxHome, env: {} }),
-      path.join(linuxHome, '.config', DESKTOP_APP_NAME),
-    );
-    assert.equal(
-      desktopPackagedProfilePath({
-        platform: 'linux',
-        home: linuxHome,
-        env: { XDG_CONFIG_HOME: '/var/xdg' },
-      }),
-      path.join('/var/xdg', DESKTOP_APP_NAME, 'synthetic-stack.json'),
-    );
-    assert.equal(
-      desktopPackagedProfilePath({
-        platform: 'linux',
-        home: linuxHome,
-        env: {
-          XDG_CONFIG_HOME: '/var/xdg',
-          CUSTOMER_AGENT_DESKTOP_USERDATA: '/tmp/explicit-userdata',
-        },
-      }),
-      path.join('/tmp/explicit-userdata', 'synthetic-stack.json'),
-    );
+    const linux = { platform: 'linux', home: '/home/operator' } as const;
+    const env = { XDG_CONFIG_HOME: '/var/xdg' };
+    const direct = '/tmp/explicit-userdata';
+    assert.equal(defaultDesktopUserDataDirectory({ ...linux, env: {} }), path.join(linux.home, '.config', DESKTOP_APP_NAME));
+    assert.equal(desktopPackagedProfilePath({ ...linux, env }), path.join('/var/xdg', DESKTOP_APP_NAME, 'synthetic-stack.json'));
+    assert.equal(desktopPackagedProfilePath({ ...linux, env: { ...env, CUSTOMER_AGENT_DESKTOP_USERDATA: direct } }),
+      path.join(direct, 'synthetic-stack.json'));
   });
 
   it('rejects a profile file that is not the current version or root', () => {
-    const base = {
-      version: 1 as const,
-      environment: 'synthetic-local' as const,
-      createdAt: '2026-09-30T00:00:00.000Z',
-      stackRoot: STACK_ROOT,
-      apiOrigin: 'http://127.0.0.1:43100',
-      identityOrigin: 'http://127.0.0.1:43101',
-      apiPort: 43100,
-      identityPort: 43101,
-      databaseName: 'customer_agent_synthetic',
-      pgPort: 43199,
-      pgSocketDirectory: path.join(STACK_ROOT, 'data', 'pg15-socket'),
-      objectStoreDirectory: path.join(STACK_ROOT, 'objects'),
-      clientId: 'desk_x',
-    };
-    assert.throws(() => parseStackProfile({ ...base, version: 2 }, STACK_ROOT), /version|malformed/u);
-    assert.throws(() => parseStackProfile({ ...base, stackRoot: '/tmp/other' }, STACK_ROOT), /root mismatch/u);
-    assert.throws(
-      () => parseStackProfile({ ...base, apiOrigin: 'http://127.0.0.1:43100/admin' }, STACK_ROOT),
-      /origins do not match/u,
-    );
-    assert.throws(
-      () => parseStackProfile({ ...base, apiOrigin: 'not-a-url' }, STACK_ROOT),
-      /apiOrigin must be a valid URL/u,
-    );
+    const base = { ...profileFields(STACK_ROOT, 43100, 43101), environment: 'synthetic-local' };
+    for (const [invalid, reason] of [
+      [{ version: 2 }, /version|malformed/u],
+      [{ stackRoot: '/tmp/other' }, /root mismatch/u],
+      [{ apiOrigin: base.apiOrigin + '/admin' }, /origins do not match/u],
+      [{ apiOrigin: 'not-a-url' }, /apiOrigin must be a valid URL/u],
+    ] as const) assert.throws(() => parseStackProfile({ ...base, ...invalid }, STACK_ROOT), reason);
   });
 });
 
@@ -445,7 +364,6 @@ describe('process ownership', () => {
   it('refuses to signal a stale record instead of killing an unrelated pid', async () => {
     // PID_DIRECTORY is resolved at import time, so this exercises the real
     // directory with a name no other test or run uses.
-    const { mkdirSync } = await import('node:fs');
     mkdirSync(PID_DIRECTORY, { recursive: true, mode: 0o700 });
     const name = `ghost-${String(process.pid)}`;
     // pid 1 exists but its signature will never match a forged record, so the
@@ -460,21 +378,13 @@ describe('process ownership', () => {
   });
 
   it('reports a free and a busy loopback port', async () => {
-    const { createServer } = await import('node:net');
-    const free = createServer();
-    await new Promise<void>((resolve) => { free.listen(0, '127.0.0.1', resolve); });
-    const freeAddress = free.address();
-    assert.ok(freeAddress !== null && typeof freeAddress === 'object');
-    const freePort = freeAddress.port;
-    await new Promise<void>((resolve) => { free.close(() => resolve()); });
-    assert.equal(await portInUse(freePort), false);
-
-    const busy = createServer();
-    await new Promise<void>((resolve) => { busy.listen(0, '127.0.0.1', resolve); });
-    const busyAddress = busy.address();
-    assert.ok(busyAddress !== null && typeof busyAddress === 'object');
-    assert.equal(await portInUse(busyAddress.port), true);
-    await new Promise<void>((resolve) => { busy.close(() => resolve()); });
+    const server = net.createServer();
+    await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', resolve); });
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    try { assert.equal(await portInUse(addr.port), true); }
+    finally { await new Promise<void>(resolve => { server.close(() => resolve()); }); }
+    assert.equal(await portInUse(addr.port), false);
   });
 
   it('rejects an unsafe process name', () => {
@@ -495,9 +405,9 @@ describe('anomaly checks', () => {
   });
 
   it('keeps rollback staleness on the desktop adapter, not raw adoption HTTP', () => {
-    const check = readFileSync(new URL('./anomaly-check.ts', import.meta.url), 'utf8');
-    const adapter = readFileSync(new URL('../../apps/desktop/tests/unit/stack-desktop-adapter.ts', import.meta.url), 'utf8');
-    const rollback = readFileSync(new URL('../../apps/desktop/tests/unit/stack-anomaly-rollback.test.ts', import.meta.url), 'utf8');
+    const check = sourceOf('anomaly-check.ts');
+    const adapter = sourceOf('../../apps/desktop/tests/unit/stack-desktop-adapter.ts');
+    const rollback = sourceOf('../../apps/desktop/tests/unit/stack-anomaly-rollback.test.ts');
     assert.match(adapter, /ProductSearch/);
     assert.match(adapter, /ProductAnnounce/);
     assert.match(check, /stack-anomaly-rollback\.test\.ts/);
@@ -505,12 +415,6 @@ describe('anomaly checks', () => {
     assert.match(rollback, /CUSTOMER_AGENT_STACK_ANOMALY/);
     assert.equal(rollback.includes("fetch(`${profile.apiOrigin}/v1/events/adoption`"), false);
     assert.equal(check.includes("search(await loginAs"), false);
-  });
-
-  it('reads the source-suspend id from argv[4]', () => {
-    const source = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    assert.match(source, /sourceVersionId = process\.argv\[4\]/);
-    assert.match(source, /case 'anomaly': await commandAnomaly\(process\.argv\[3\]\)/);
   });
 });
 
@@ -531,392 +435,298 @@ async function issuedPasswordCode(response: Response): Promise<string> {
   const issued: unknown = await response.json();
   assert.ok(issued && typeof issued === 'object');
   const code: unknown = Reflect.get(issued, 'code');
-  assert.equal(typeof code, 'string');
+  assert.ok(typeof code === 'string');
   assert.match(code, /^[0-9a-f]{64}$/);
   assert.deepEqual(issued, { code });
   return code;
 }
 
+type IdentityFactory = typeof createPasswordIdentityServer;
+type IdentityOptions = Omit<Parameters<IdentityFactory>[0], 'port' | 'accountsFile'>;
+type AccountInput = Parameters<typeof buildAccount>;
+const identityFactories = [createIdentityProvider, createPasswordIdentityServer];
+
+function identityFixture(t: TestContext) {
+  const directory = mkdtempSync(path.join(tmpdir(), 'identity-accounts-'));
+  const file = path.join(directory, 'password-accounts.json');
+  const servers: ReturnType<IdentityFactory>[] = [];
+  t.after(async () => {
+    const failures: unknown[] = [];
+    for (const server of servers) {
+      try { await server.close(); } catch (error) { failures.push(error); }
+    }
+    rmSync(directory, { recursive: true, force: true });
+    if (failures.length) throw new AggregateError(failures, 'Identity server cleanup failed');
+  });
+  async function listen(create: IdentityFactory, options: IdentityOptions = {}) {
+    const server = create({ port: await freeLoopbackPort(), accountsFile: file, ...options });
+    const origin = await server.listen();
+    servers.push(server);
+    return identityRequests(origin);
+  }
+  function writeAccounts(rows: readonly AccountInput[], mode?: number): void {
+    writeFileSync(file, JSON.stringify(rows.map(row => buildAccount(...row))), { mode });
+  }
+  return { file, listen, writeAccounts };
+}
+
+function identityRequests(origin: string) {
+  const post = (route: string, body: object) => fetch(origin + route, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const exchange = (code: string) => post('/exchange', { code });
+  const exchangeBinding = (code: string, bindingId: string) =>
+    expectIdentity(exchange(code), 200, { provider: 'synthetic', binding_id: bindingId });
+  return {
+    authorize: (redirectUri: string) => {
+      const url = new URL('/authorize', origin);
+      url.searchParams.set('state', 'synthetic-state');
+      url.searchParams.set('redirect_uri', redirectUri);
+      return fetch(url, { redirect: 'manual' });
+    },
+    origin,
+    exchangeBinding,
+    login: (username: string, password: string) => post('/password', { username, password }),
+    exchange,
+    firstChange: (username: string, currentPassword: string, newPassword: string) =>
+      post('/password/first-change', { username, currentPassword, newPassword }),
+  };
+}
+
+async function expectIdentity(request: Promise<Response>, status: number, body?: object): Promise<void> {
+  const response = await request;
+  assert.equal(response.status, status, new URL(response.url).pathname);
+  if (body !== undefined) assert.deepEqual(await response.json(), body);
+}
+
+function invalid(request: Promise<Response>, body?: object): Promise<void> {
+  return expectIdentity(request, 401, body);
+}
+
 describe('synthetic identity password', () => {
-  it('grants a seeded binding and rejects unknown credentials without enumerating', async () => {
-    const port = await freeLoopbackPort();
-    // The provider no longer has a built-in password; it reads the account file. Pass
-    // it explicitly: the module-level default is fixed at import time, so an
-    // environment variable set inside a test would have no effect.
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'identity-accounts-'));
+  it('checks both Mac business ports before reading an account file', t => {
+    const accountsFile = path.join(temporaryDirectory(t, 'identity-ports-'), 'absent.json');
+    for (const port of Object.values(RUNTIME_PORT_PAIRS.macBusiness)) {
+      for (const create of identityFactories) {
+        assert.throws(() => create({ port, accountsFile }), /identity port/u);
+      }
+    }
+  });
+
+  it('never redirects a fixture login code to a reserved Mac service', async t => {
+    const { listen, writeAccounts } = identityFixture(t);
+    writeAccounts([['synthetic_agent', 'synthetic_agent', 'fixture-only']]);
+    const { authorize } = await listen(createIdentityProvider);
+    for (const port of Object.values(RUNTIME_PORT_PAIRS.macBusiness)) {
+      const response = await authorize(`http://127.1:0${String(port)}/v1/auth/callback`);
+      assert.equal(response.status, 400);
+      assert.equal(response.headers.has('location'), false);
+      assert.deepEqual(await response.json(), { error: 'invalid_redirect' });
+    }
+  });
+
+  it('grants a seeded binding and rejects unknown credentials without enumerating', async t => {
+    const { listen, writeAccounts } = identityFixture(t);
     const password = 'probe-password-not-a-default';
-    const accountsFile = path.join(dir, 'password-accounts.json');
-    writeFileSync(accountsFile, JSON.stringify([
-      buildAccount('synthetic_agent', 'synthetic_agent', password),
-      buildAccount('synthetic_owner', 'synthetic_owner', password),
-    ]));
-    try {
-      const provider = createIdentityProvider({ port, accountsFile });
-      const origin = await provider.listen();
-      try {
-        const ok = await fetch(`${origin}/password`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username: 'synthetic_agent', password }),
-        });
-        const agentCode = await issuedPasswordCode(ok);
-        const ownerResponse = await fetch(`${origin}/password`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username: 'synthetic_owner', password }),
-        });
-        const ownerCode = await issuedPasswordCode(ownerResponse);
-        const exchange = (code: string) => fetch(`${origin}/exchange`, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }),
-        });
-        assert.deepEqual(await (await exchange(agentCode)).json(), { provider: 'synthetic', binding_id: 'synthetic_agent' });
-        assert.deepEqual(await (await exchange(ownerCode)).json(), { provider: 'synthetic', binding_id: 'synthetic_owner' });
-        const authorize = new URL('/authorize', origin);
-        authorize.searchParams.set('state', 'synthetic-state');
-        authorize.searchParams.set('redirect_uri', `${origin}/v1/auth/callback`);
-        const browser = await fetch(authorize, { redirect: 'manual' });
-        assert.equal(browser.status, 302);
-        const target = new URL(browser.headers.get('location') ?? '');
-        assert.equal(target.searchParams.get('state'), 'synthetic-state');
-        assert.equal(target.searchParams.get('code'), 'synthetic_agent');
-        assert.deepEqual(await (await exchange('synthetic_agent')).json(), { provider: 'synthetic', binding_id: 'synthetic_agent' });
-        const bad = await fetch(`${origin}/password`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username: 'synthetic_agent', password: 'wrong' }),
-        });
-        assert.equal(bad.status, 401);
-        assert.deepEqual(await bad.json(), { error: 'invalid_credentials' });
-        const unknown = await fetch(`${origin}/password`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username: 'not_a_subject', password }),
-        });
-        assert.equal(unknown.status, 401);
-        assert.deepEqual(await unknown.json(), { error: 'invalid_credentials' });
-      } finally {
-        await provider.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    writeAccounts([
+      ['synthetic_agent', 'synthetic_agent', password],
+      ['synthetic_owner', 'synthetic_owner', password],
+    ]);
+    const { authorize, origin, login, exchangeBinding } = await listen(createIdentityProvider);
+    const issued = [];
+    for (const binding of ['synthetic_agent', 'synthetic_owner']) {
+      issued.push({ binding, code: await issuedPasswordCode(await login(binding, password)) });
+    }
+    for (const { binding, code } of issued) await exchangeBinding(code, binding);
+    const browser = await authorize(origin + '/v1/auth/callback');
+    assert.equal(browser.status, 302);
+    const target = new URL(browser.headers.get('location') ?? '');
+    assert.equal(target.searchParams.get('state'), 'synthetic-state');
+    assert.equal(target.searchParams.get('code'), 'synthetic_agent');
+    await exchangeBinding('synthetic_agent', 'synthetic_agent');
+    for (const [username, secret] of [
+      ['synthetic_agent', 'wrong'], ['not_a_subject', password],
+      ['synthetic_owner', 'synthetic-password'], // Former shared default, even for the owner.
+    ] as const) {
+      await invalid(login(username, secret), { error: 'invalid_credentials' });
     }
   });
 
-  it('no longer accepts the historical hardcoded password', async () => {
-    const port = await freeLoopbackPort();
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'identity-accounts-'));
-    const accountsFile = path.join(dir, 'password-accounts.json');
-    writeFileSync(accountsFile, JSON.stringify([
-      buildAccount('synthetic_owner', 'synthetic_owner', 'a-random-one-off-password'),
-    ]));
-    try {
-      const provider = createIdentityProvider({ port, accountsFile });
-      const origin = await provider.listen();
-      try {
-        // This is the string the previous version shipped as a default for every
-        // subject, including owner. It must now be rejected.
-        const response = await fetch(`${origin}/password`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username: 'synthetic_owner', password: 'synthetic-password' }),
-        });
-        assert.equal(response.status, 401);
-      } finally {
-        await provider.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it('rejects a missing account file at startup', t => {
+    const accountsFile = path.join(temporaryDirectory(t, 'identity-accounts-'), 'absent.json');
+    assert.throws(() => createIdentityProvider({ port: 43101, accountsFile }), /identity accounts file is missing/);
   });
+});
 
-  it('uses a password written after startup and refuses a broken file', async () => {
-    const port = await freeLoopbackPort();
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'identity-accounts-'));
-    const accountsFile = path.join(dir, 'password-accounts.json');
+for (const create of identityFactories) {
+  it(`${create.name} reloads credentials and refuses broken files`, async t => {
+    const { file, listen, writeAccounts } = identityFixture(t);
+    const agent = 'synthetic_agent';
     const first = 'password-before-reload';
     const second = 'password-after-reload';
-    const postPassword = async (origin: string, username: string, password: string) => fetch(`${origin}/password`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    writeFileSync(accountsFile, JSON.stringify([
-      buildAccount('synthetic_agent', 'synthetic_agent', first),
-    ]));
-    try {
-      const provider = createIdentityProvider({ port, accountsFile });
-      const origin = await provider.listen();
-      try {
-        assert.equal((await postPassword(origin, 'synthetic_agent', first)).status, 200);
-        writeFileSync(accountsFile, JSON.stringify([
-          buildAccount('synthetic_agent', 'synthetic_agent', second),
-        ]));
-        assert.equal((await postPassword(origin, 'synthetic_agent', first)).status, 401);
-        assert.equal((await postPassword(origin, 'synthetic_agent', second)).status, 200);
-        writeFileSync(accountsFile, '{');
-        assert.equal((await postPassword(origin, 'synthetic_agent', second)).status, 503);
-        writeFileSync(accountsFile, JSON.stringify([
-          buildAccount('synthetic_agent', 'synthetic_agent', second),
-          buildAccount('seatok', 'synthetic_seatok', 'seat-password'),
-        ]));
-        assert.equal((await postPassword(origin, 'seatok', 'seat-password')).status, 401);
-        assert.equal((await postPassword(origin, 'synthetic_agent', second)).status, 200);
-        writeFileSync(accountsFile, JSON.stringify([
-          buildAccount('synthetic_agent', 'synthetic_agent', second),
-          buildAccount('alice', 'synthetic_seat_alice', 'seat-password'),
-        ]));
-        assert.equal((await postPassword(origin, 'alice', 'seat-password')).status, 401);
-      } finally {
-        await provider.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    const current: AccountInput = [agent, agent, second];
+    writeAccounts([[agent, agent, first]]);
+    const dedicated = create === createPasswordIdentityServer;
+    const { login, exchangeBinding } = await listen(create, dedicated ? {
+      bindingAllowed: async bindingId => bindingId === 'synthetic_seatok',
+    } : {});
+    await expectIdentity(login(agent, first), 200);
+    writeAccounts([current]);
+    await invalid(login(agent, first));
+    await expectIdentity(login(agent, second), 200);
+    const password = 'seat-password';
+    writeAccounts([current, ['seatok', 'synthetic_seatok', password]]);
+    const seat = await login('seatok', password);
+    if (dedicated) {
+      await exchangeBinding(await issuedPasswordCode(seat), 'synthetic_seatok');
+    } else {
+      assert.equal(seat.status, 401);
     }
+    await expectIdentity(login(agent, second), 200);
+    writeFileSync(file, '{');
+    await expectIdentity(login(agent, second), 503);
+    await expectIdentity(login('seatok', password), 503);
+    writeAccounts([current, ['alice', 'synthetic_seat_alice', password]]);
+    await invalid(login('alice', password));
   });
 
-  it('accepts an enabled seat and still refuses a disabled one, without touching the fixed list', async () => {
-    const port = await freeLoopbackPort();
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'identity-seat-'));
-    const accountsFile = path.join(dir, 'password-accounts.json');
+  it(`${create.name} checks seat access at login and exchange independently of seeded access`, async t => {
+    const { listen, writeAccounts } = identityFixture(t);
     const password = 'seat-password-enabled';
-    writeFileSync(accountsFile, JSON.stringify([
-      buildAccount('synthetic_agent', 'synthetic_agent', password),
-      buildAccount('alice', 'synthetic_seat_alice', password),
-      buildAccount('bob', 'synthetic_owner', password),
-    ]));
-    const enabled = new Set(['synthetic_seat_alice']);
-    const provider = createIdentityProvider({
-      port,
-      accountsFile,
-      seatBindingEnabled: async (bindingId) => enabled.has(bindingId),
+    const seat = 'synthetic_seat_alice';
+    const agent = 'synthetic_agent';
+    writeAccounts([[agent, agent, password], ['alice', seat, password], ['bob', 'synthetic_owner', password]]);
+    const enabled = new Set([seat]);
+    const { login, exchange, exchangeBinding } = await listen(create, {
+      seatBindingEnabled: async bindingId => enabled.has(bindingId),
     });
-    const origin = await provider.listen();
-    const post = (username: string, secret = password) => fetch(`${origin}/password`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password: secret }),
-    });
-    try {
-      const seated = await post('alice');
-      const code = await issuedPasswordCode(seated);
-      const exchanged = await fetch(`${origin}/exchange`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code }),
-      });
-      assert.equal(exchanged.status, 200);
-      assert.deepEqual(await exchanged.json(), { provider: 'synthetic', binding_id: 'synthetic_seat_alice' });
-      await issuedPasswordCode(await post('synthetic_agent'));
-      // A file row whose binding is not the seat id derived from the username.
-      assert.equal((await post('bob')).status, 401);
-      const codeBeforeDisable = await issuedPasswordCode(await post('alice'));
-      enabled.delete('synthetic_seat_alice');
-      assert.equal((await post('alice')).status, 401);
-      const afterDisable = await fetch(`${origin}/exchange`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: codeBeforeDisable }),
-      });
-      assert.equal(afterDisable.status, 401);
-    } finally {
-      await provider.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
+    await exchangeBinding(await issuedPasswordCode(await login('alice', password)), seat);
+    await issuedPasswordCode(await login(agent, password));
+    await invalid(login('bob', password));
+    const pending = await issuedPasswordCode(await login('alice', password));
+    enabled.delete(seat);
+    await invalid(login('alice', password));
+    await invalid(exchange(pending));
+    await issuedPasswordCode(await login(agent, password));
   });
+}
 
-  it('refuses to start when the account file is absent, instead of seeding a default', async () => {
-    const port = await freeLoopbackPort();
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'identity-accounts-'));
-    try {
-      assert.throws(
-        () => createIdentityProvider({ port, accountsFile: path.join(dir, 'absent.json') }),
-        /identity accounts file is missing/,
-      );
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('password identity server reload', () => {
-  it('requires an enabled seat binding and still accepts a seeded account', async () => {
-    const port = await freeLoopbackPort();
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'password-identity-seat-'));
-    const accountsFile = path.join(dir, 'password-accounts.json');
-    const password = 'password-server-seat';
-    writeFileSync(accountsFile, JSON.stringify([
-      buildAccount('synthetic_agent', 'synthetic_agent', password),
-      buildAccount('alice', 'synthetic_seat_alice', password),
-    ]));
-    const enabled = new Set(['synthetic_seat_alice']);
-    const server = createPasswordIdentityServer({
-      port,
-      accountsFile,
-      seatBindingEnabled: async (bindingId) => enabled.has(bindingId),
-    });
-    const post = (username: string) => fetch(`http://127.0.0.1:${String(port)}/password`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    try {
-      await server.listen();
-      assert.equal((await post('synthetic_agent')).status, 200);
-      const seated = await post('alice');
-      assert.equal(seated.status, 200);
-      enabled.delete('synthetic_seat_alice');
-      assert.equal((await post('alice')).status, 401);
-      assert.equal((await post('synthetic_agent')).status, 200);
-    } finally {
-      await server.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('accepts a seat password written after startup and refuses a broken file', async () => {
-    const port = await freeLoopbackPort();
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'password-identity-'));
-    const accountsFile = path.join(dir, 'password-accounts.json');
-    const first = 'server-password-before';
-    const second = 'server-password-after';
-    writeFileSync(accountsFile, JSON.stringify([
-      buildAccount('synthetic_agent', 'synthetic_agent', first),
-    ]));
-    const postPassword = (username: string, password: string) => fetch(`http://127.0.0.1:${String(port)}/password`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-    });
-    try {
-      const server = createPasswordIdentityServer({
-        port,
-        accountsFile,
-        bindingAllowed: async (bindingId) => bindingId === 'synthetic_seatok',
-      });
-      await server.listen();
-      try {
-        assert.equal((await postPassword('synthetic_agent', first)).status, 200);
-        writeFileSync(accountsFile, JSON.stringify([
-          buildAccount('synthetic_agent', 'synthetic_agent', second),
-          buildAccount('seatok', 'synthetic_seatok', 'seat-password'),
-        ]));
-        assert.equal((await postPassword('synthetic_agent', first)).status, 401);
-        const seated = await postPassword('seatok', 'seat-password');
-        assert.equal(seated.status, 200);
-        const issued = await seated.json() as { code: string };
-        const exchanged = await fetch(`http://127.0.0.1:${String(port)}/exchange`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ code: issued.code }),
-        });
-        assert.equal(exchanged.status, 200);
-        assert.deepEqual(await exchanged.json(), { provider: 'synthetic', binding_id: 'synthetic_seatok' });
-        writeFileSync(accountsFile, '{');
-        assert.equal((await postPassword('seatok', 'seat-password')).status, 503);
-      } finally {
-        await server.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-for (const [name, createIdentity] of [
-  ['default synthetic identity', createIdentityProvider],
-  ['dedicated password identity', createPasswordIdentityServer],
-] as const) {
+for (const { name, create, registeredOnly } of [
+  { name: 'default synthetic identity', create: createIdentityProvider },
+  { name: 'dedicated password identity', create: createPasswordIdentityServer },
+  { name: 'registered pilot', create: createPasswordIdentityServer, registeredOnly: true },
+]) {
   describe(name, () => {
-    it('holds codes until first change and binds them to the active credential revision', async () => {
-      const dir = mkdtempSync(path.join(os.tmpdir(), 'password-initial-change-'));
-      const accountsFile = path.join(dir, 'password-accounts.json');
+    it('holds codes until first change and binds them to the active credential revision', async t => {
+      const { file: accountsFile, listen, writeAccounts } = identityFixture(t);
+      const aliceBinding = 'synthetic_seat_alice';
+      const legacyBinding = 'synthetic_seat_legacy';
+      const agentBinding = 'synthetic_seat_synthetic_agent';
       const oldPassword = 'old';
       const temporary = ' synthetic-temporary ';
       const reset = ' synthetic-temporary-reset ';
       const replacement = ' synthetic-replacement ';
-      writeFileSync(accountsFile, JSON.stringify([
-        buildAccount('legacy', 'synthetic_seat_legacy', oldPassword),
-        buildAccount('seeded-alias', 'synthetic_owner', temporary),
-      ]));
+      writeAccounts([
+        ['legacy', legacyBinding, oldPassword],
+        ['seeded-alias', 'synthetic_owner', temporary],
+      ], 0o600);
       const file = createSeatPasswordFile(accountsFile);
-      const enrolled = { requireInitialChangeIfMissing: true } as const;
-      const enabled = new Set(['synthetic_seat_legacy', 'synthetic_seat_alice', 'synthetic_seat_limited']);
-      const bindingAllowed = async (binding: string) => enabled.has(binding);
-      const server = createIdentity({ port: await freeLoopbackPort(), accountsFile, bindingAllowed });
-      try {
-        const origin = await server.listen();
-        const post = (route: string, body: object) => fetch(`${origin}${route}`, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-        });
-        const login = (username: string, password: string) => post('/password', { username, password });
-        const firstChange = (username: string, currentPassword: string, newPassword: string) =>
-          post('/password/first-change', { username, currentPassword, newPassword });
-        const invalid = (response: Response) => assert.equal(response.status, 401);
-        const exchange = async (reply: Response, binding: string) => {
-          const code = await issuedPasswordCode(reply);
-          const session = await post('/exchange', { code });
-          assert.equal(session.status, 200);
-          assert.deepEqual(await session.json(), { provider: 'synthetic', binding_id: binding });
-          invalid(await post('/exchange', { code }));
+      const enabled = new Set([legacyBinding, aliceBinding, 'synthetic_seat_limited']);
+      let expose = false;
+      let offline = false;
+      const bindingAllowed = async (binding: string) => {
+        if (offline) throw new Error('database unavailable');
+        if (expose) chmodSync(accountsFile, 0o644);
+        return enabled.has(binding);
+      };
+      const { login, firstChange, exchange, exchangeBinding } = await listen(create, {
+        bindingAllowed, registeredOnly: registeredOnly ?? false,
+      });
+      function seat(username: string, binding: string) {
+        return {
+          enroll: (password: string) => file.upsert(username, binding, password, { requireInitialChangeIfMissing: true }),
+          login: (password: string) => login(username, password),
+          firstChange: (current: string, next: string) => firstChange(username, current, next),
+          async exchangeOnce(password: string) {
+            const code = await issuedPasswordCode(await login(username, password));
+            await exchangeBinding(code, binding);
+            await invalid(exchange(code));
+          },
         };
-        invalid(await login('legacy', ''));
-        await exchange(await login('legacy', oldPassword), 'synthetic_seat_legacy');
-        invalid(await firstChange('legacy', oldPassword, replacement));
-        invalid(await login('unconfigured', temporary));
-        invalid(await login('seeded-alias', temporary));
-        await file.upsert('alice', 'synthetic_seat_alice', temporary, enrolled);
-        await file.upsert('alice', 'synthetic_seat_alice', reset, enrolled);
-        invalid(await login('alice', temporary));
-        const firstLogin = await login('alice', reset);
-        assert.equal(firstLogin.status, 409);
-        assert.deepEqual(await firstLogin.json(), { error: 'password_change_required' });
-        await file.upsert('synthetic_agent', 'synthetic_seat_synthetic_agent', temporary, enrolled);
-        enabled.add('synthetic_seat_synthetic_agent');
-        assert.equal((await login('synthetic_agent', temporary)).status, 409);
-        assert.equal((await firstChange('synthetic_agent', temporary, replacement)).status, 204);
-        await exchange(await login('synthetic_agent', replacement), 'synthetic_seat_synthetic_agent');
-        enabled.delete('synthetic_seat_alice');
-        invalid(await login('alice', reset));
-        const beforeDeniedChange = readFileSync(accountsFile, 'utf8');
-        invalid(await firstChange('alice', reset, replacement));
-        assert.equal(readFileSync(accountsFile, 'utf8'), beforeDeniedChange);
-        enabled.add('synthetic_seat_alice');
-        invalid(await firstChange('alice', temporary, replacement));
-        const invalidNew = await firstChange('alice', reset, 'invalid-new\npassword');
-        assert.equal(invalidNew.status, 400);
-        assert.deepEqual(await invalidNew.json(), { error: 'invalid_new_password' });
-        const changed = await firstChange('alice', reset, replacement);
-        assert.equal(changed.status, 204);
-        assert.equal(await changed.text(), '');
-        invalid(await login('alice', reset));
-        await exchange(await login('alice', replacement), 'synthetic_seat_alice');
-        const oldRevisionCode = await issuedPasswordCode(await login('alice', replacement));
-        // A reset to the same plaintext still creates a new credential revision.
-        await file.upsert('alice', 'synthetic_seat_alice', replacement, enrolled);
-        invalid(await post('/exchange', { code: oldRevisionCode }));
-        await exchange(await login('alice', replacement), 'synthetic_seat_alice');
-        const codeBeforeSelfChange = await issuedPasswordCode(await login('alice', replacement));
-        const selfReplacement = 'synthetic-updated-password';
-        assert.equal(await file.change({
-          kind: 'signed-in', username: 'alice', currentPassword: replacement,
-          newPassword: selfReplacement, receipt: 'a'.repeat(64), authorizeReplace: replace => replace(),
-        }), 'changed');
-        invalid(await post('/exchange', { code: codeBeforeSelfChange }));
-        await exchange(await login('alice', selfReplacement), 'synthetic_seat_alice');
-        await file.upsert('alice', 'synthetic_seat_alice', reset, enrolled);
-        await exchange(await login('alice', reset), 'synthetic_seat_alice');
-        assert.equal(readFileSync(accountsFile, 'utf8').includes(reset), false);
-
-        await file.upsert('limited', 'synthetic_seat_limited', temporary, enrolled);
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-          invalid(await firstChange('limited', 'wrong-password', replacement));
-        }
-        invalid(await firstChange('limited', temporary, replacement));
-        invalid(await login('limited', temporary));
-      } finally {
-        await server.close();
-        rmSync(dir, { recursive: true, force: true });
       }
+      const legacy = seat('legacy', legacyBinding);
+      const alice = seat('alice', aliceBinding);
+      const agent = seat('synthetic_agent', agentBinding);
+      const limited = seat('limited', 'synthetic_seat_limited');
+      await invalid(legacy.login(''));
+      await legacy.exchangeOnce(oldPassword);
+      await invalid(legacy.firstChange(oldPassword, replacement));
+      await invalid(login('unconfigured', temporary));
+      await invalid(login('seeded-alias', temporary));
+      await alice.enroll(temporary);
+      await alice.enroll(reset);
+      await invalid(alice.login(temporary));
+      const outstanding = await issuedPasswordCode(await legacy.login(oldPassword));
+      const before = readFileSync(accountsFile);
+      offline = true;
+      await expectIdentity(legacy.login(oldPassword), 503);
+      await expectIdentity(exchange(outstanding), 503);
+      await expectIdentity(alice.firstChange(reset, replacement), 503, { error: 'not_written' });
+      assert.deepEqual(readFileSync(accountsFile), before);
+      offline = false;
+      await invalid(exchange(outstanding));
+      await legacy.exchangeOnce(oldPassword);
+      await expectIdentity(alice.login(reset), 409, { error: 'password_change_required' });
+      await agent.enroll(temporary);
+      enabled.add(agentBinding);
+      await expectIdentity(agent.login(temporary), 409);
+      await expectIdentity(agent.firstChange(temporary, replacement), 204);
+      await agent.exchangeOnce(replacement);
+      enabled.delete(aliceBinding);
+      await invalid(alice.login(reset));
+      const beforeDeniedChange = readFileSync(accountsFile, 'utf8');
+      await invalid(alice.firstChange(reset, replacement));
+      assert.equal(readFileSync(accountsFile, 'utf8'), beforeDeniedChange);
+      enabled.add(aliceBinding);
+      await invalid(alice.firstChange(temporary, replacement));
+      await expectIdentity(alice.firstChange(reset, 'invalid-new\npassword'), 400, { error: 'invalid_new_password' });
+      if (registeredOnly) {
+        expose = true;
+        await expectIdentity(alice.firstChange(reset, replacement), 503);
+        expose = false;
+        chmodSync(accountsFile, 0o600);
+        assert.equal(readFileSync(accountsFile, 'utf8'), beforeDeniedChange);
+      }
+      const changed = await alice.firstChange(reset, replacement);
+      assert.equal(changed.status, 204);
+      assert.equal(await changed.text(), '');
+      await invalid(alice.login(reset));
+      await alice.exchangeOnce(replacement);
+      const oldRevisionCode = await issuedPasswordCode(await alice.login(replacement));
+      // A reset to the same plaintext still creates a new credential revision.
+      await alice.enroll(replacement);
+      await invalid(exchange(oldRevisionCode));
+      await alice.exchangeOnce(replacement);
+      const codeBeforeSelfChange = await issuedPasswordCode(await alice.login(replacement));
+      const selfReplacement = 'synthetic-updated-password';
+      assert.equal(await file.change({
+        kind: 'signed-in', username: 'alice', currentPassword: replacement,
+        newPassword: selfReplacement, receipt: 'a'.repeat(64), authorizeReplace: replace => replace(),
+      }), 'changed');
+      await invalid(exchange(codeBeforeSelfChange));
+      await alice.exchangeOnce(selfReplacement);
+      await alice.enroll(reset);
+      await alice.exchangeOnce(reset);
+      assert.equal(readFileSync(accountsFile, 'utf8').includes(reset), false);
+
+      await limited.enroll(temporary);
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await invalid(limited.firstChange('wrong-password', replacement));
+      }
+      await invalid(limited.firstChange(temporary, replacement));
+      await invalid(limited.login(temporary));
     });
   });
 }
@@ -926,12 +736,9 @@ describe('identity admission', () => {
     for (const host of ['127.0.0.1', '127.0.0.1:43101', 'localhost:43101', '[::1]:43101']) {
       assert.equal(isAdmittedHost(host), true, `${host} should be admitted`);
     }
-    // The tunnel forwards the public hostname; this is the request the old
-    // remoteAddress-only check let straight through.
-    assert.equal(isAdmittedHost('agent-pass.jianghua.site'), false);
-    assert.equal(isAdmittedHost('agent-pass.jianghua.site:443'), false);
-    assert.equal(isAdmittedHost(undefined), false);
-    assert.equal(isAdmittedHost(''), false);
+    for (const host of ['agent-pass.jianghua.site', 'agent-pass.jianghua.site:443', undefined, '']) {
+      assert.equal(isAdmittedHost(host), false);
+    }
   });
 
   it('permits an extra hostname only when explicitly configured', () => {
@@ -942,80 +749,41 @@ describe('identity admission', () => {
   });
 
   it('forwards an explicit identity host into the password process environment', () => {
-    const plain = identityProcessEnvironment({ PATH: '/bin' }, '/srv/customer-agent/stack');
-    assert.equal(plain.CUSTOMER_AGENT_STACK_ROOT, '/srv/customer-agent/stack');
-    assert.equal(plain.CUSTOMER_AGENT_IDENTITY_ALLOWED_HOSTS, undefined);
-    const named = identityProcessEnvironment({
-      PATH: '/bin',
-      CUSTOMER_AGENT_IDENTITY_ALLOWED_HOSTS: 'agent-pass.jianghua.site',
-    }, '/srv/customer-agent/stack');
-    assert.equal(named.CUSTOMER_AGENT_IDENTITY_ALLOWED_HOSTS, 'agent-pass.jianghua.site');
-  });
-
-  it('refuses to load accounts from a missing file instead of seeding a default', () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'identity-accounts-'));
-    try {
-      assert.throws(
-        () => loadPasswordAccounts(path.join(dir, 'absent.json')),
-        /identity accounts file is missing/,
-      );
-      const empty = path.join(dir, 'empty.json');
-      writeFileSync(empty, '[]');
-      assert.throws(() => loadPasswordAccounts(empty), /contains no usable account/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    for (const host of [undefined, 'agent-pass.jianghua.site']) {
+      const env = identityProcessEnvironment({ PATH: '/bin', CUSTOMER_AGENT_IDENTITY_ALLOWED_HOSTS: host }, PRODUCTION_STACK_ROOT);
+      assert.equal(env.CUSTOMER_AGENT_STACK_ROOT, PRODUCTION_STACK_ROOT);
+      assert.equal(env.CUSTOMER_AGENT_IDENTITY_ALLOWED_HOSTS, host);
     }
   });
 
-  it('keeps legacy synthetic entry closed to private administrator bindings', async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'identity-private-admin-'));
-    const accountsFile = path.join(dir, 'password-accounts.json');
+  it('refuses to load accounts from a missing file instead of seeding a default', t => {
+    const dir = temporaryDirectory(t, 'identity-accounts-');
+    assert.throws(
+      () => loadPasswordAccounts(path.join(dir, 'absent.json')),
+      /identity accounts file is missing/,
+    );
+    const empty = path.join(dir, 'empty.json');
+    writeFileSync(empty, '[]');
+    assert.throws(() => loadPasswordAccounts(empty), /contains no usable account/);
+  });
+
+  it('keeps legacy synthetic entry closed to private administrator bindings', async t => {
+    const { listen, writeAccounts } = identityFixture(t);
     const password = 'private-admin-password';
-    writeFileSync(accountsFile, JSON.stringify([
-      buildAccount('a', 'synthetic_seat_a', password),
-      buildAccount('master', 'binding-private-admin', password),
-    ]));
-    const legacyPort = await freeLoopbackPort();
-    const productPort = await freeLoopbackPort();
-    const legacy = createIdentityProvider({
-      port: legacyPort,
-      accountsFile,
-      bindingAllowed: async (bindingId) =>
-        bindingId === 'binding-private-admin' || bindingId === 'synthetic_seat_a',
+    writeAccounts([
+      ['a', 'synthetic_seat_a', password],
+      ['master', 'binding-private-admin', password],
+    ]);
+    const legacy = await listen(createIdentityProvider, {
+      bindingAllowed: async bindingId => bindingId === 'binding-private-admin' || bindingId === 'synthetic_seat_a',
     });
-    const product = createPasswordIdentityServer({
-      port: productPort,
-      accountsFile,
-      bindingAllowed: async (bindingId) => bindingId === 'binding-private-admin',
+    const product = await listen(createPasswordIdentityServer, {
+      bindingAllowed: async bindingId => bindingId === 'binding-private-admin',
     });
-    try {
-      const legacyOrigin = await legacy.listen();
-      await product.listen();
-      const post = (origin: string, username: string) => fetch(`${origin}/password`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-      assert.equal((await post(legacyOrigin, 'master')).status, 401);
-      assert.equal((await post(legacyOrigin, 'a')).status, 200);
-      const issued = await post(`http://127.0.0.1:${String(productPort)}`, 'master');
-      assert.equal(issued.status, 200);
-      const code = await issuedPasswordCode(issued);
-      const exchanged = await fetch(`http://127.0.0.1:${String(productPort)}/exchange`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code }),
-      });
-      assert.equal(exchanged.status, 200);
-      assert.deepEqual(await exchanged.json(), {
-        provider: 'synthetic',
-        binding_id: 'binding-private-admin',
-      });
-    } finally {
-      await legacy.close();
-      await product.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
+    await invalid(legacy.login('master', password));
+    await expectIdentity(legacy.login('a', password), 200);
+    const code = await issuedPasswordCode(await product.login('master', password));
+    await product.exchangeBinding(code, 'binding-private-admin');
   });
 });
 
@@ -1037,8 +805,8 @@ describe('stack content env', () => {
     assert.equal(loadContentStackConfig(path.join(tmpdir(), 'no-such-stack-content.env')), undefined);
   });
 
-  it('fails closed on a present but invalid file rather than falling back', () => {
-    const directory = mkdtempSync(path.join(tmpdir(), 'stack-content-env-'));
+  it('fails closed on a present but invalid file rather than falling back', t => {
+    const directory = temporaryDirectory(t, 'stack-content-env-');
     const file = path.join(directory, 'content.env');
     writeFileSync(file, 'DATABASE_NAME=customer_agent_formal\nCONTENT_INTENT_TAXONOMY_VERSION=\n');
     // A quiet fallback would leave the stack filing reviews under `synthetic_coach`.
@@ -1048,54 +816,39 @@ describe('stack content env', () => {
     );
   });
 
-  it('rejects a misspelled key instead of ignoring it', () => {
-    assert.throws(
-      () => parseContentEnvFile('DATABASE_NAM=customer_agent_formal'),
-      /content\.env: unknown key DATABASE_NAM/u,
-    );
+  for (const [input, reason] of [
+    ['DATABASE_NAM=customer_agent_formal', /content\.env: unknown key DATABASE_NAM/u],
+    ['CONTENT_INTENT_ID=a\nCONTENT_INTENT_ID=b', /content\.env: duplicate CONTENT_INTENT_ID/u],
+    ['DATABASE_NAME=Customer-Agent', /content\.env: DATABASE_NAME must be a lower-case SQL identifier/u],
+  ] as const) it(`rejects invalid content.env: ${input.split('=')[0]}`, () => {
+    assert.throws(() => parseContentEnvFile(input), reason);
   });
 
-  it('rejects duplicate keys and a non-identifier database name', () => {
-    assert.throws(
-      () => parseContentEnvFile('CONTENT_INTENT_ID=a\nCONTENT_INTENT_ID=b'),
-      /content\.env: duplicate CONTENT_INTENT_ID/u,
-    );
-    assert.throws(
-      () => parseContentEnvFile('DATABASE_NAME=Customer-Agent'),
-      /content\.env: DATABASE_NAME must be a lower-case SQL identifier/u,
-    );
+  it('keeps ports stable through mkdir under an alias', t => {
+    const root = temporaryDirectory(t, 'ports-');
+    const alias = path.join(root, 'alias');
+    symlinkSync(root, alias, 'dir');
+    const fresh = path.join(alias, 'new');
+    const ports = stackPortPairForRoot(fresh);
+    mkdirSync(fresh);
+    assert.deepEqual(stackPortPairForRoot(realpathSync(fresh)), ports);
   });
 
-  it('keeps two stacks off each other\'s ports, not merely on different offsets', () => {
-    // The same offset is added to every preferred port and those ports are one
-    // apart, so an offset that is not a multiple of the span interleaves two
-    // stacks. Offsets 75 and 76 - which `/tmp/stack-0` and `/tmp/stack-1` used to
-    // produce - put one stack's `identity` port and the next stack's `api` port
-    // on 43176. The old test only asserted that the offset was stable and in
-    // range, which is exactly what made it pass while the collision was real.
+  it('keeps shifted port pairs disjoint across roots', () => {
+    // Adjacent offsets used to collide at 43176. Check whole pairs, including across roots.
     assert.equal(stackPortOffset(DEFAULT_STACK_ROOT), 0, 'the default root keeps the ports it has always used');
-    // A root has to resolve to the same ports before profile.json exists and
-    // after it is deleted, so the offset cannot be random.
-    assert.equal(stackPortOffset('/tmp/second-stack'), stackPortOffset('/tmp/second-stack'));
-
     const span = Math.max(...Object.values(PREFERRED_PORTS)) - Math.min(...Object.values(PREFERRED_PORTS)) + 1;
     const offsets = new Set<number>();
     for (let i = 0; i < 400; i++) offsets.add(stackPortOffset(`/tmp/stack-${String(i)}`));
     assert.ok(offsets.size > 10, `expected several distinct offsets, got ${String(offsets.size)}`);
+    const claimed = new Set<number>();
     for (const offset of offsets) {
-      assert.equal(offset % span, 0, `offset ${String(offset)} must be a multiple of the ${String(span)}-port span`);
-    }
-    const claimed = new Map<number, number>();
-    for (const offset of offsets) {
-      for (const port of Object.values(PREFERRED_PORTS)) {
-        assert.equal(isReservedSyntheticPort(port + offset), false, `${String(port + offset)} is reserved`);
-        const previous = claimed.get(port + offset);
-        assert.equal(
-          previous,
-          undefined,
-          `port ${String(port + offset)} is claimed by both offset ${String(previous)} and offset ${String(offset)}`,
-        );
-        claimed.set(port + offset, offset);
+      assert.equal(offset % span, 0);
+      for (const preferred of Object.values(PREFERRED_PORTS)) {
+        const port = preferred + offset;
+        assert.equal(isReservedSyntheticPort(port), false, `reserved port ${String(port)}`);
+        assert.ok(!claimed.has(port), `duplicate port ${String(port)}`);
+        claimed.add(port);
       }
     }
   });
@@ -1114,6 +867,10 @@ describe('stack content env', () => {
 });
 
 describe('stack production env', () => {
+  function rejectApiEnv(contents: string, reason: RegExp): void {
+    assert.throws(() => parseApiEnvFile(contents), reason);
+  }
+
   it('reads the portable secrets a production stack cannot invent', () => {
     const config = parseApiEnvFile([
       'CUSTOMER_AGENT_PROFILE=production',
@@ -1131,10 +888,6 @@ describe('stack production env', () => {
   });
 
   it('refuses every value the stack root can derive instead of merging it', () => {
-    // Carrying another machine's api.env over is the deploy step most likely to
-    // happen, and the damage is uneven: a wrong socket directory fails loudly,
-    // but a stale object store directory keeps accepting uploads somewhere
-    // nobody looks. Each of these must be a start-time error naming the key.
     const derived = [
       'PATH=/usr/bin',
       'CUSTOMER_AGENT_STACK_ROOT=/tmp/other-stack',
@@ -1155,45 +908,39 @@ describe('stack production env', () => {
       'NODE_EXTRA_CA_CERTS=/etc/ssl/cert.pem',
     ];
     for (const line of derived) {
-      const key = line.slice(0, line.indexOf('='));
-      assert.throws(
-        () => parseApiEnvFile(line),
-        new RegExp(`api\\.env: ${key} is derived from the stack root`, 'u'),
-        `${key} must be refused`,
-      );
+      const key = line.split('=')[0];
+      rejectApiEnv(line, new RegExp(`api\\.env: ${key} is derived from the stack root`, 'u'));
     }
   });
 
   it('fails closed on an empty value and a malformed profile name', () => {
-    assert.throws(() => parseApiEnvFile('LOG_HASH_KEY='), /api\.env: LOG_HASH_KEY must not be empty/u);
-    assert.throws(
-      () => parseApiEnvFile('CUSTOMER_AGENT_PROFILE=Production'),
-      /api\.env: CUSTOMER_AGENT_PROFILE must be a lower-case profile name/u,
-    );
-    assert.throws(
-      () => parseApiEnvFile('LOG_HASH_KEY=a\nLOG_HASH_KEY=b'),
-      /api\.env: duplicate LOG_HASH_KEY/u,
-    );
+    rejectApiEnv('LOG_HASH_KEY=', /api\.env: LOG_HASH_KEY must not be empty/u);
+    rejectApiEnv('CUSTOMER_AGENT_PROFILE=Production', /api\.env: CUSTOMER_AGENT_PROFILE must be a lower-case profile name/u);
+    rejectApiEnv('LOG_HASH_KEY=a\nLOG_HASH_KEY=b', /api\.env: duplicate LOG_HASH_KEY/u);
   });
 
   it('lets a portable key replace the synthetic constant', () => {
-    // The synthetic defaults are non-secret local material. A production stack
-    // that silently kept them would write idempotency and log-hash rows under
-    // keys the migrated data was not hashed with.
+    // Production HMAC keys must follow the migrated data.
     const profile = {
-      version: 1 as const, environment: 'production' as const, createdAt: '2026-09-29T00:00:00.000Z', stackRoot: PRODUCTION_STACK_ROOT,
-      apiOrigin: `http://127.0.0.1:${String(RUNTIME_PORT_PAIRS.production.api)}`,
-      identityOrigin: `http://127.0.0.1:${String(RUNTIME_PORT_PAIRS.production.identity)}`,
-      apiPort: RUNTIME_PORT_PAIRS.production.api, identityPort: RUNTIME_PORT_PAIRS.production.identity,
-      databaseName: 'customer_agent_formal', pgPort: 43199,
-      pgSocketDirectory: path.join(PRODUCTION_STACK_ROOT, 'data', 'pg15-socket'),
-      objectStoreDirectory: path.join(PRODUCTION_STACK_ROOT, 'objects'), clientId: 'desk_x',
-    };
+      ...profileFields(PRODUCTION_STACK_ROOT, RUNTIME_PORT_PAIRS.production.api, RUNTIME_PORT_PAIRS.production.identity),
+      environment: 'production',
+      databaseName: 'customer_agent_formal',
+    } as const;
     const environment = apiEnvironment(profile, parseApiEnvFile('LOG_HASH_KEY=real-material'));
     assert.equal(environment.LOG_HASH_KEY, 'real-material');
     assert.equal(environment.INTAKE_BUSINESS_DATABASE_URL, undefined);
     // The DSN still comes from the profile, never from the file.
     assert.match(String(environment.DATABASE_URL), /host=%2Fsrv%2Fcustomer-agent%2Fstack%2Fdata%2Fpg15-socket&port=43199/u);
+  });
+
+  it('rejects unavailable profiles, reserved review ports and a misplaced launcher selector', () => {
+    for (const profile of ['demo', 'single-host', 'multi-instance', 'unknown']) {
+      rejectApiEnv(`CUSTOMER_AGENT_PROFILE=${profile}`, /CUSTOMER_AGENT_PROFILE/u);
+    }
+    for (const port of ['43210', '043211']) {
+      rejectApiEnv(`CUSTOMER_AGENT_REVIEW_LOGIN_PORT=${port}`, /CUSTOMER_AGENT_REVIEW_LOGIN_PORT/u);
+    }
+    rejectApiEnv('CUSTOMER_AGENT_PILOT_IDENTITY_MODE=password', /CUSTOMER_AGENT_PILOT_IDENTITY_MODE/u);
   });
 
   it('refuses a key set in both api.env and content.env', () => {
@@ -1211,21 +958,15 @@ describe('stack API environment composition', () => {
   function profileFor(stackRoot: string, databaseName: string) {
     const ports = stackPortPairForRoot(stackRoot);
     return parseStackProfile({
-      version: 1, createdAt: '2026-11-12T00:00:00Z', stackRoot, databaseName,
-      apiOrigin: `http://127.0.0.1:${String(ports.api)}`,
-      identityOrigin: `http://127.0.0.1:${String(ports.identity)}`,
-      apiPort: ports.api, identityPort: ports.identity, pgPort: 43199,
-      pgSocketDirectory: path.join(stackRoot, 'data', 'pg15-socket'),
-      objectStoreDirectory: path.join(stackRoot, 'objects'), clientId: 'synthetic-client',
+      ...profileFields(stackRoot, ports.api, ports.identity), databaseName, clientId: 'synthetic-client',
     }, stackRoot);
   }
 
-  const inputs = {
-    profile: profileFor(path.join(tmpdir(), 'stack-api-env-fixture'), 'synthetic_recorded'),
-    content: undefined,
-    feishu: undefined,
-    apiConfig: undefined,
-  };
+  const stackRoot = path.join(realpathSync(tmpdir()), 'stack-api-env-fixture');
+  const profile = profileFor(stackRoot, 'synthetic_recorded');
+  function environmentWith(overrides: Partial<Parameters<typeof stackApiEnvironment>[0]> = {}) {
+    return stackApiEnvironment({ profile, content: undefined, feishu: undefined, apiConfig: undefined, ...overrides });
+  }
   const feishu = parseFeishuEnvFile([
     'AUTH_MODE=feishu',
     'FEISHU_APP_ID=cli_synthetic0001',
@@ -1235,7 +976,7 @@ describe('stack API environment composition', () => {
   ].join('\n'));
 
   it('preserves the complete synthetic defaults and recorded database when optional files are absent', () => {
-    assert.deepEqual(stackApiEnvironment(inputs), apiEnvironment(inputs.profile, {
+    assert.deepEqual(environmentWith(), apiEnvironment(profile, {
       CONTENT_INTENT_TAXONOMY_VERSION: 'itax_synthetic_stack_v1',
       CONTENT_INTENT_ID: 'intent_synthetic_stack_shipping',
       CONTENT_REVIEW_LEAD_SUBJECT: 'synthetic_coach',
@@ -1243,40 +984,35 @@ describe('stack API environment composition', () => {
       CONTENT_REVIEW_EVIDENCE_ID: 'EVD-STACK-REVIEW-001',
     }));
     const content = parseContentEnvFile('CONTENT_INTENT_ID=intent_synthetic_custom');
-    const environment = stackApiEnvironment({ ...inputs, content });
+    const environment = environmentWith({ content });
     assert.equal(environment.CONTENT_INTENT_ID, 'intent_synthetic_custom');
     assert.equal(new URL(environment.DATABASE_URL ?? '').pathname, '/synthetic_recorded');
   });
 
   it('preserves content reviewer precedence, Feishu identity and portable API overrides', () => {
-    const content = parseContentEnvFile([
-      'DATABASE_NAME=synthetic_recorded',
-      'CONTENT_INTENT_TAXONOMY_VERSION=itax_synthetic_custom',
-      'CONTENT_INTENT_ID=intent_synthetic_custom',
-      'CONTENT_REVIEW_LEAD_SUBJECT=ou_syntheticlead',
-      'CONTENT_REVIEW_MANAGER_SUBJECT=ou_syntheticmanager',
-      'CONTENT_REVIEW_EVIDENCE_ID=EVD-SYNTHETIC-CUSTOM',
-    ].join('\n'));
-    const apiConfig = parseApiEnvFile('LOG_HASH_KEY=synthetic-portable-material-00000001');
-    const environment = stackApiEnvironment({ ...inputs, content, feishu, apiConfig });
-    assert.deepEqual(environment, apiEnvironment(inputs.profile, {
+    const fields = {
       CONTENT_INTENT_TAXONOMY_VERSION: 'itax_synthetic_custom',
       CONTENT_INTENT_ID: 'intent_synthetic_custom',
       CONTENT_REVIEW_LEAD_SUBJECT: 'ou_syntheticlead',
       CONTENT_REVIEW_MANAGER_SUBJECT: 'ou_syntheticmanager',
       CONTENT_REVIEW_EVIDENCE_ID: 'EVD-SYNTHETIC-CUSTOM',
-      LOG_HASH_KEY: 'synthetic-portable-material-00000001',
-    }, feishu));
+    };
+    const overrides = { LOG_HASH_KEY: 'synthetic-portable-material-00000001' };
+    const encode = (env: Record<string, string>) => Object.entries(env).map(pair => pair.join('=')).join('\n');
+    const content = parseContentEnvFile(encode({ DATABASE_NAME: 'synthetic_recorded', ...fields }));
+    const apiConfig = parseApiEnvFile(encode(overrides));
+    assert.deepEqual(environmentWith({ content, feishu, apiConfig }),
+      apiEnvironment(profile, { ...fields, ...overrides }, feishu));
   });
 
   it('uses the Feishu owner fallback and leaves an omitted manager available to api.env', () => {
-    const environment = stackApiEnvironment({ ...inputs, feishu });
+    const environment = environmentWith({ feishu });
     assert.equal(environment.CONTENT_REVIEW_LEAD_SUBJECT, 'ou_syntheticowner');
     assert.equal(environment.CONTENT_REVIEW_MANAGER_SUBJECT, undefined);
     const apiConfig = parseApiEnvFile('CONTENT_REVIEW_MANAGER_SUBJECT=ou_syntheticmanager');
-    assert.equal(stackApiEnvironment({ ...inputs, feishu, apiConfig }).CONTENT_REVIEW_MANAGER_SUBJECT, 'ou_syntheticmanager');
+    assert.equal(environmentWith({ feishu, apiConfig }).CONTENT_REVIEW_MANAGER_SUBJECT, 'ou_syntheticmanager');
     const content = parseContentEnvFile('CONTENT_REVIEW_LEAD_SUBJECT=ou_syntheticlead');
-    const withContent = stackApiEnvironment({ ...inputs, feishu, content });
+    const withContent = environmentWith({ feishu, content });
     assert.equal(withContent.CONTENT_REVIEW_LEAD_SUBJECT, 'ou_syntheticlead');
     assert.equal(withContent.CONTENT_REVIEW_MANAGER_SUBJECT, 'ou_syntheticowner');
   });
@@ -1285,7 +1021,7 @@ describe('stack API environment composition', () => {
     const apiConfig = parseApiEnvFile('CONTENT_INTENT_ID=intent_synthetic_stack_shipping');
     for (const content of [undefined, parseContentEnvFile('CONTENT_INTENT_ID=intent_synthetic_stack_shipping')]) {
       assert.throws(
-        () => stackApiEnvironment({ ...inputs, content, apiConfig }),
+        () => environmentWith({ content, apiConfig }),
         /api\.env and content\.env both set CONTENT_INTENT_ID/u,
       );
     }
@@ -1294,7 +1030,7 @@ describe('stack API environment composition', () => {
   it('rejects a content database conflicting with the recorded profile', () => {
     const content = parseContentEnvFile('DATABASE_NAME=synthetic_other');
     assert.throws(
-      () => stackApiEnvironment({ ...inputs, content }),
+      () => environmentWith({ content }),
       /Recorded profile database synthetic_recorded does not match content\.env synthetic_other/u,
     );
   });
@@ -1305,100 +1041,63 @@ describe('stack API environment composition', () => {
       { stackRoot: WSL_TEST_STACK_ROOT, databaseName: 'synthetic_test', label: 'test' },
     ];
     for (const { stackRoot, databaseName, label } of managedProfiles) {
-      const profile = profileFor(stackRoot, databaseName);
+      const managedProfile = profileFor(stackRoot, databaseName);
       for (const content of [undefined, parseContentEnvFile('CONTENT_INTENT_ID=intent_synthetic_partial')]) {
         assert.throws(
-          () => stackApiEnvironment({ ...inputs, profile, content }),
+          () => environmentWith({ profile: managedProfile, content }),
           new RegExp(`${label} stack requires content\\.env with DATABASE_NAME`, 'u'),
         );
       }
       const content = parseContentEnvFile(`DATABASE_NAME=${databaseName}`);
-      const environment = stackApiEnvironment({ ...inputs, profile, content });
+      const environment = environmentWith({ profile: managedProfile, content });
       assert.equal(new URL(environment.DATABASE_URL ?? '').pathname, `/${databaseName}`);
       assert.equal(environment.CONTENT_INTENT_ID, 'intent_synthetic_stack_shipping');
     }
   });
 
   it('retains database-source rules before a profile exists', () => {
-    validateStackDatabaseConfig({ stackRoot: inputs.profile.stackRoot, content: undefined, profile: undefined });
-    validateStackDatabaseConfig({
-      stackRoot: WSL_TEST_STACK_ROOT, content: parseContentEnvFile('DATABASE_NAME=synthetic_test'), profile: undefined,
-    });
-    assert.throws(
-      () => validateStackDatabaseConfig({
-        stackRoot: PRODUCTION_STACK_ROOT, content: parseContentEnvFile('DATABASE_NAME=customer_agent_formal'), profile: undefined,
-      }),
-      /Production stack profile is missing/u,
-    );
-    assert.throws(
-      () => validateStackDatabaseConfig({
-        stackRoot: PRODUCTION_STACK_ROOT, content: parseContentEnvFile('DATABASE_NAME=synthetic_other'), profile: undefined,
-      }),
-      /Production stack content\.env must declare customer_agent_formal/u,
-    );
-    assert.throws(
-      () => validateStackDatabaseConfig({
-        stackRoot: WSL_TEST_STACK_ROOT, content: parseContentEnvFile('DATABASE_NAME=customer_agent_formal'), profile: undefined,
-      }),
-      /Test stack content\.env must not declare customer_agent_formal/u,
-    );
+    function validate(stackRoot: string, name?: string) {
+      const content = name ? parseContentEnvFile(`DATABASE_NAME=${name}`) : undefined;
+      validateStackDatabaseConfig({ stackRoot, content, profile: undefined });
+    }
+    validate(stackRoot);
+    validate(WSL_TEST_STACK_ROOT, 'synthetic_test');
+    const formal = 'customer_agent_formal';
+    assert.throws(() => validate(PRODUCTION_STACK_ROOT, formal), /Production stack profile is missing/u);
+    assert.throws(() => validate(PRODUCTION_STACK_ROOT, 'synthetic_other'), /Production stack content\.env must declare customer_agent_formal/u);
+    assert.throws(() => validate(WSL_TEST_STACK_ROOT, formal), /Test stack content\.env must not declare customer_agent_formal/u);
   });
 });
 
 describe('stack profile reuse', () => {
-  const freshFile = (): string => path.join(mkdtempSync(path.join(tmpdir(), 'stack-profile-')), 'profile.json');
-  const wellFormed = {
-    version: 1 as const,
-    environment: 'synthetic-local' as const,
-    createdAt: '2026-09-30T00:00:00.000Z',
-    stackRoot: STACK_ROOT,
-    apiOrigin: 'http://127.0.0.1:43100',
-    identityOrigin: 'http://127.0.0.1:43101',
-    apiPort: 43100,
-    identityPort: 43101,
-    databaseName: 'customer_agent_synthetic',
-    pgPort: 43199,
-    pgSocketDirectory: path.join(STACK_ROOT, 'data', 'pg15-socket'),
-    objectStoreDirectory: path.join(STACK_ROOT, 'objects'),
-    clientId: 'desk_x',
-  };
+  const ports = stackPortPairForRoot(STACK_ROOT);
+  const local = { ...profileFields(STACK_ROOT, ports.api, ports.identity), environment: 'synthetic-local' };
 
-  it('adopts a profile it can use', () => {
-    const file = freshFile();
-    writeFileSync(file, JSON.stringify(wellFormed));
-    assert.equal(readProfile(file)?.databaseName, 'customer_agent_synthetic');
+  it('requires a Mac local profile to opt into password identity', () => {
+    const pilot = { ...local, version: 2, identityMode: 'password' };
+    for (const change of [{ version: 1 }, { identityMode: undefined }, { environment: 'wsl-test' }]) {
+      assert.throws(() => parseStackProfile({ ...pilot, ...change }, STACK_ROOT), /Invalid stack profile/u);
+    }
+    const read = () => parseStackProfile(pilot, STACK_ROOT);
+    if (process.platform === 'darwin') assert.deepEqual(read(), pilot);
+    else assert.throws(read, /Invalid stack profile/u);
   });
 
-  it('refuses a profile whose database name would reach CREATE DATABASE', () => {
-    // Only the first `start` builds a profile; every one after it reuses this
-    // file. The name is interpolated into `CREATE DATABASE` and concatenated
-    // into five DSNs, and the same name IS validated when it comes from
-    // content.env - so leaving this path unchecked put the guard on the
-    // one-time entrance instead of the one that runs every day.
+  it('validates the recorded database before building DSNs or CREATE DATABASE', t => {
+    const file = path.join(temporaryDirectory(t, 'stack-profile-'), 'profile.json');
+    writeFileSync(file, JSON.stringify(local));
+    assert.equal(readProfile(file)?.databaseName, 'customer_agent_synthetic');
     for (const databaseName of [undefined, '', 'Customer-Agent', 'x; DROP DATABASE y', 42]) {
-      const profile: Record<string, unknown> = { ...wellFormed };
-      if (databaseName === undefined) delete profile.databaseName;
-      else profile.databaseName = databaseName;
-      const file = freshFile();
-      writeFileSync(file, JSON.stringify(profile));
-      assert.throws(() => readProfile(file), /profile/u, `must refuse databaseName ${JSON.stringify(databaseName)}`);
+      writeFileSync(file, JSON.stringify({ ...local, databaseName }));
+      assert.throws(() => readProfile(file), typeof databaseName === 'string'
+        ? /database name is invalid/u : /missing or malformed fields/u);
     }
   });
 
   it('accepts the legacy untyped production profile only at the production root', () => {
     const profile = parseStackProfile({
-      version: 1,
-      createdAt: '2026-10-28T00:00:00.000Z',
-      stackRoot: PRODUCTION_STACK_ROOT,
-      apiOrigin: 'http://127.0.0.1:43115',
-      identityOrigin: 'http://127.0.0.1:43116',
-      apiPort: 43115,
-      identityPort: 43116,
+      ...profileFields(PRODUCTION_STACK_ROOT, 43115, 43116),
       databaseName: 'customer_agent_formal',
-      pgPort: 43199,
-      pgSocketDirectory: path.join(PRODUCTION_STACK_ROOT, 'data', 'pg15-socket'),
-      objectStoreDirectory: path.join(PRODUCTION_STACK_ROOT, 'objects'),
-      clientId: 'desk_x',
     }, PRODUCTION_STACK_ROOT);
     assert.equal(profile.environment, 'production');
     assert.throws(
@@ -1409,18 +1108,8 @@ describe('stack profile reuse', () => {
 
   it('accepts the legacy test profile and rejects cross-wired ports or databases', () => {
     const legacyTest = {
-      version: 1,
-      createdAt: '2026-10-28T00:00:00.000Z',
-      stackRoot: WSL_TEST_STACK_ROOT,
-      apiOrigin: 'http://127.0.0.1:43180',
-      identityOrigin: 'http://127.0.0.1:43181',
-      apiPort: 43180,
-      identityPort: 43181,
+      ...profileFields(WSL_TEST_STACK_ROOT, 43180, 43181),
       databaseName: 'customer_agent_intake_test',
-      pgPort: 43199,
-      pgSocketDirectory: path.join(WSL_TEST_STACK_ROOT, 'data', 'pg15-socket'),
-      objectStoreDirectory: path.join(WSL_TEST_STACK_ROOT, 'objects'),
-      clientId: 'desk_x',
     };
     assert.equal(parseStackProfile(legacyTest, WSL_TEST_STACK_ROOT).environment, 'wsl-test');
     assert.throws(
@@ -1436,179 +1125,124 @@ describe('stack profile reuse', () => {
 
 describe('stack seed policy', () => {
   it('never seeds a stack that declares its own database', () => {
-    // `--no-seed` describes the stack, not the invocation. The systemd unit
-    // passes it, but a person repairing the stack types `restart` - and the
-    // import publishes the demo catalog as the live one when the database has
-    // nothing published yet.
     assert.equal(shouldSeedSyntheticCatalog([], undefined), true, 'a plain synthetic stack still seeds');
     assert.equal(shouldSeedSyntheticCatalog(['start', '--no-seed'], undefined), false);
-    assert.equal(shouldSeedSyntheticCatalog(['start'], 'customer_agent_formal'), false);
-    assert.equal(shouldSeedSyntheticCatalog(['restart'], 'customer_agent_formal'), false);
+    for (const op of ['start', 'restart']) assert.equal(shouldSeedSyntheticCatalog([op], 'customer_agent_formal'), false);
   });
 });
 
-describe('stack database wiring', () => {
-  it('never falls back to the module constant for the database name', () => {
-    // connect() used to default to DATABASE_NAME, so a stack whose content.env
-    // set DATABASE_NAME created one database and then connected to another.
-    // Rehearsing on the Mac could not see it: there the two names are equal, and
-    // only a real override exposes it. Nothing in scripts/ is typechecked, so a
-    // missing argument would not have been caught either.
-    const postgres = readFileSync(new URL('./postgres.ts', import.meta.url), 'utf8');
-    assert.equal(/connect\(database = DATABASE_NAME/u.test(postgres), false, 'connect must not default to the constant');
-    assert.equal(
-      /export async function ensureDatabase\(cluster: SyntheticCluster, database = /u.test(postgres),
-      false,
-      'ensureDatabase must not default to the constant',
-    );
-
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    assert.equal(/cluster\.connect\(\)/u.test(stack), false, 'every connection must name its database');
-    assert.ok(
-      stack.includes('ensureLoginRoles(cluster, profile.databaseName)'),
-      'the role bootstrap must use the resolved name too',
-    );
+describe('stack database and environment wiring', () => {
+  it('uses the recorded database, even when defaults differ', () => {
+    const postgres = sourceOf('postgres.ts');
+    assert.doesNotMatch(postgres, /connect\(database = DATABASE_NAME/u);
+    assert.doesNotMatch(postgres, /export async function ensureDatabase\(cluster: SyntheticCluster, database = /u);
+    assert.doesNotMatch(sourceOf(), /cluster\.connect\(\)/u);
+    assert.ok(sourceOf().includes('ensureLoginRoles(cluster, profile.databaseName)'));
   });
-});
 
-describe('stack production wiring', () => {
-  it('applies api.env, because stack.ts is the production entry point', () => {
-    // R2 made stack.ts the production entry and retired formal-dev-up.mjs, which
-    // was the only reader of api.env. Without this the stack can only ever come
-    // up on AUTH_MODE=mock with the synthetic HMAC material - which looks like a
-    // working stack and hashes production rows under keys nothing else shares.
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    assert.ok(stack.includes('loadApiStackConfig()'), 'start must read api.env');
-    assert.ok(
-      stack.includes('const environment = stackApiEnvironment({ profile, content, feishu, apiConfig })'),
-      'startup must use the shared API environment owner',
-    );
-    assert.ok(
-      stack.includes('validateStackDatabaseConfig({ stackRoot: STACK_ROOT, content, profile: existing })'),
-      'profile resolution must reuse the database-source checks',
-    );
-    // content.env is read once and threaded through: two reads could disagree if
-    // the file changed between them, leaving the profile naming one catalog and
-    // the overrides coming from another.
-    assert.equal(
-      (stack.match(/loadContentStackConfig\(\)/gu) ?? []).length,
-      1,
-      'content.env must be read exactly once per run',
-    );
-    assert.ok(
-      stack.includes('shouldSeedSyntheticCatalog(process.argv, content?.databaseName)'),
-      'the seed decision must come from the stack, not only from the flag',
-    );
+  it('shares one content.env snapshot with profile resolution, API and the seed decision', () => {
+    const stack = sourceOf();
+    assert.equal(stack.match(/loadContentStackConfig\(\)/gu)?.length, 1);
+    assertIncludes(stack, [
+      'loadApiStackConfig()',
+      'const environment = stackApiEnvironment({ profile, content, feishu, apiConfig })',
+      'validateStackDatabaseConfig({ stackRoot: STACK_ROOT, content, profile: existingProfile })',
+      'shouldSeedSyntheticCatalog(process.argv, content?.databaseName)',
+    ]);
   });
 });
 
 describe('stack start modes', () => {
-  it('rejects invalid existing-database and runtime-release combinations before changing the stack', () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'stack-invalid-start-'));
+  const existingStart = ['start', '--existing-database'];
+  const releaseStart = [...existingStart, '--runtime-release'];
+
+  function run(root: string, ...args: string[]) {
+    return spawnSync(process.execPath, [new URL('./stack.ts', import.meta.url).pathname, ...args], {
+      env: { PATH: process.env.PATH, HOME: root, CUSTOMER_AGENT_STACK_ROOT: root },
+      encoding: 'utf8', timeout: 15_000,
+    });
+  }
+
+  it('excludes Mac writers through aliases and permits status', { skip: process.platform !== 'darwin' }, t => {
+    const root = temporaryDirectory(t, 'stack-owner-');
+    const alias = path.join(root, 'alias');
+    symlinkSync(root, alias);
+    const owner = openSync(root, constants.O_DIRECTORY | constants.O_NONBLOCK | 0x20); // Darwin O_EXLOCK
     try {
       for (const args of [
-        ['restart', '--existing-database'],
-        ['start', '--runtime-release', '/absent'],
-        ['stop', '--runtime-release', '/absent'],
-        ['start', '--existing-database', '--runtime-release'],
-        ['start', '--existing-database', '--runtime-release', '--foreground'],
-        ['start', '--existing-database', '--runtime-release', '/absent', '--runtime-release', '/other'],
-        ['start', '--existing-database', '--runtime-release', 'relative'],
-        ['start', '--existing-database', '--unknown'],
+        ['stop'], existingStart, ['restart', '--existing-database'],
+        ['destroy'], ['migrate'], ['desktop'], ['packaged-profile'],
+        ['anomaly', 'source-suspend', 'fixture'], ['anomaly', 'session-revoke'],
       ]) {
-        const result = spawnSync(process.execPath, [new URL('./stack.ts', import.meta.url).pathname, ...args], {
-          env: { ...process.env, CUSTOMER_AGENT_STACK_ROOT: root }, encoding: 'utf8', timeout: 15_000,
-        });
-        assert.equal(result.status, 1, `${args.join(' ')}\n${result.stderr}`);
-        assert.match(result.stderr, /\[stack\] FAILED/u);
-        assert.equal(existsSync(path.join(root, 'profile.json')), false);
-        assert.equal(existsSync(path.join(root, 'data')), false);
+        const result = run(alias, ...args);
+        assert.equal(result.status, 1, args.join(' '));
+        assert.match(result.stderr, /busy|in progress/iu);
       }
-    } finally { rmSync(root, { recursive: true, force: true }); }
+      assert.equal(run(alias, 'status').status, 0);
+      assert.equal(existsSync(path.join(root, 'profile.json')), false);
+    } finally { closeSync(owner); }
+    const retry = run(alias, ...existingStart);
+    assert.equal(retry.status, 1);
+    assert.match(retry.stderr, /no profile/u);
   });
 
-  it('refuses a missing existing profile through the normal CLI', () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'stack-missing-profile-'));
-    try {
-      const result = spawnSync(process.execPath, [new URL('./stack.ts', import.meta.url).pathname, 'start', '--existing-database'], {
-        env: { ...process.env, CUSTOMER_AGENT_STACK_ROOT: root }, encoding: 'utf8', timeout: 15_000,
-      });
-      assert.equal(result.status, 1, result.stderr);
-      assert.match(result.stderr, /existing-database requires a provisioned stack/u);
-      assert.equal(existsSync(path.join(root, 'profile.json')), false);
-      assert.equal(existsSync(path.join(root, 'data')), false);
-    } finally { rmSync(root, { recursive: true, force: true }); }
+  function rejectedStart(t: TestContext, args: string[], reason = /\[stack\] FAILED/u) {
+    const root = temporaryDirectory(t, 'stack-invalid-start-');
+    const result = run(root, ...args);
+    assert.equal(result.status, 1, `${args.join(' ')}\n${result.stderr}`);
+    assert.match(result.stderr, reason);
+    assert.equal(existsSync(path.join(root, 'profile.json')), false);
+    assert.equal(existsSync(path.join(root, 'data')), false);
+  }
+
+  it('rejects invalid existing-database and runtime-release combinations before changing the stack', t => {
+    for (const args of [
+      ['restart', '--existing-database'],
+      ['start', '--runtime-release', '/absent'],
+      ['stop', '--runtime-release', '/absent'],
+      releaseStart,
+      [...releaseStart, '--foreground'],
+      [...releaseStart, '/absent', '--runtime-release', '/other'],
+      [...releaseStart, 'relative'],
+      [...existingStart, '--unknown'],
+    ]) rejectedStart(t, args);
+    rejectedStart(t, ['unknown'], /<start \[--no-seed\] \[--foreground\] \[--existing-database \[--runtime-release <absolute-release>\]\]\|stop\|restart \[--existing-database \[--runtime-release <absolute-release>\]\]\|status\|destroy\|desktop\|packaged-profile\|migrate\|anomaly>/u);
+    rejectedStart(t, ['anomaly', 'source-suspend'], /source-suspend <source_version_id>/u);
+    rejectedStart(t, ['anomaly', 'source-suspend', 'fixture'], /no profile/u);
+  });
+
+  it('refuses a missing existing profile through the normal CLI', t => {
+    rejectedStart(t, existingStart, /existing-database requires a provisioned stack/u);
   });
 
   it('can start without importing the synthetic catalog', () => {
-    // Serving a real catalog must not import the demo CSV: on a freshly prepared
-    // database the "already published" probe finds nothing, so the seed would
-    // publish synthetic scripts as the live catalog. stack.ts runs main() at
-    // import time, so this asserts on its source rather than calling it.
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    assert.ok(stack.includes('--no-seed'), 'start must accept --no-seed');
-    assert.ok(stack.includes('seed: skipped'), 'the skip must be visible in the start log');
-    assert.ok(
-      stack.includes('search self-check skipped'),
-      'the search self-check asserts the seeded catalog, so it has to be skipped too',
-    );
+    assertIncludes(sourceOf(), ['--no-seed', 'seed: skipped', 'search self-check skipped']);
   });
 
   it('keeps production children attached for systemd supervision', () => {
-    const stack = readFileSync(new URL('./stack.ts', import.meta.url), 'utf8');
-    assert.ok(stack.includes("detached: mode === 'detached'"), 'foreground mode must not detach children');
-    assert.ok(stack.includes("if (mode === 'detached') child.unref()"), 'only the local mode may unref children');
-    assert.ok(stack.includes("process.argv.includes('--foreground')"), 'production mode must be an explicit flag');
-    assert.ok(stack.includes('superviseForegroundProcesses(processes.children)'), 'foreground mode must wait on child exits');
-    assert.ok(stack.includes('foreground start cannot adopt existing processes'), 'foreground mode must fail closed on an already running stack');
-    assert.ok(stack.includes("const FOREGROUND_PROCESS_NAME = 'stack-foreground'"), 'foreground mode must publish an ownership record');
-    assert.ok(stack.includes('processCommandLine(process.pid)'), 'foreground ownership must survive a clock correction via the real command line');
-    assert.ok(stack.includes('foreground supervisor already running; leaving child ownership to systemd'), 'detached repair must not race a foreground restart');
+    assertIncludes(sourceOf(), [
+      "detached: mode === 'detached'", "if (mode === 'detached') child.unref()",
+      "process.argv.includes('--foreground')", 'superviseForegroundProcesses(processes.children)',
+      'foreground start cannot adopt existing processes', "const FOREGROUND_PROCESS_NAME = 'stack-foreground'",
+      'processCommandLine(process.pid)', 'foreground supervisor already running; leaving child ownership to systemd',
+    ]);
   });
 });
 
 describe('process identity survives a clock correction', () => {
-  // Reproduces the failure measured on the deploy host: lstart is recomputed on
-  // every call, so once NTP steps the clock the recorded signature never matches
-  // again (43 minutes apart there). stop then removed the pid file WITHOUT
-  // signalling, leaving the old process running and making the next start trip the
-  // port guard. The command line does not drift, so it is the fallback identity.
+  // NTP moved lstart by 43 minutes on the deploy host. The unchanged command
+  // identifies the live child so a restart does not abandon its listener.
   it('treats a record as live when the signature drifted but the command line matches', () => {
-    const name = `drift-${String(process.pid)}`;
-    const live = processCommandLine(process.pid);
-    assert.ok(live !== undefined, 'the test process must have a readable command line');
-    const record = Object.freeze({
-      name,
-      pid: process.pid,
-      // A signature that can never match, standing in for the post-clock-step value.
-      signature: 'Tue Sep 29 23:48:15 2026   99999',
-      startedAt: '',
-      command: live,
-    });
-    assert.equal(isOwnedProcessLive(record), true);
-    assert.equal(pidIsAlive(record), true);
+    const command = processCommandLine(process.pid);
+    assert.ok(command);
+    const record = { name: 'drift', pid: process.pid, signature: 'never-matches', startedAt: '', command };
+    assert.ok(isOwnedProcessLive(record) && pidIsAlive(record));
   });
 
-  it('still refuses a record whose pid belongs to a different command', () => {
-    // pid 1 exists but never runs our command, so this must stay false. This is the
-    // property the signature check existed for: a reused pid must not be ours.
-    const record = Object.freeze({
-      name: 'foreign',
-      pid: 1,
-      signature: 'Tue Sep 29 23:48:15 2026   1',
-      startedAt: '',
-      command: '/usr/bin/definitely-not-this-process --x',
-    });
-    assert.equal(isAlive(1), true);
-    assert.equal(pidIsAlive(record), false);
-  });
-
-  it('does not claim ownership when the record carries no command line', () => {
-    // An older record without a usable command must not be adopted by the fallback:
-    // with no way to verify, the conservative answer is "not ours".
-    const record = Object.freeze({
-      name: 'no-command', pid: 1, signature: 'never-matches', startedAt: '', command: '',
-    });
-    assert.equal(pidIsAlive(record), false);
+  it('refuses reused PIDs and legacy records without a command', () => {
+    assert.ok(isAlive(1));
+    for (const command of ['/usr/bin/definitely-not-this-process --x', '']) {
+      assert.equal(pidIsAlive({ name: 'foreign', pid: 1, signature: 'never-matches', startedAt: '', command }), false);
+    }
   });
 });

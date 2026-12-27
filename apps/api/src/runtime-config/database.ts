@@ -28,8 +28,17 @@ export const DEFAULT_POLICY_ADMIN_DB_POOL_MAX = 2;
 export const MAX_TOTAL_DB_POOL_CONNECTIONS = 20;
 
 const POSTGRES_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
+const DEFAULT_POSTGRES_PORT = '5432';
 const DEFAULT_DB_CONNECTION_TIMEOUT_MS = 2_000;
 const DEFAULT_DB_READINESS_TIMEOUT_MS = 2_000;
+
+type PostgresConnection = Readonly<{
+  connectionString: string;
+  login: string;
+  host: string;
+  port: string;
+  database: string;
+}>;
 
 type DatabaseConfigFields = Readonly<{
   connectionString: string;
@@ -58,14 +67,18 @@ function parseBoundedPositiveInteger(
   return parsed;
 }
 
-function isPostgresConnectionString(value: string): boolean {
+function parsePostgresConnection(value: string): PostgresConnection | undefined {
   try {
+    // pg reparses raw spaces and malformed percent escapes. Reject them at
+    // admission so they cannot change the meaning of an otherwise valid URL.
+    if (/[\s\p{Cc}#]/u.test(value) || decodeURI(value).includes('\0')) return undefined;
     const parsed = new URL(value);
     if ((parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:')
       || parsed.pathname.length <= 1
-      || parsed.hash.length > 0
+      || !parsed.username
+      || parsed.port === '0'
       || !POSTGRES_LOOPBACK_HOSTS.has(parsed.hostname)) {
-      return false;
+      return undefined;
     }
 
     // node-postgres lets URI query parameters override explicit Pool options.
@@ -73,43 +86,41 @@ function isPostgresConnectionString(value: string): boolean {
     // exception is the Unix-socket host/port pair used by the isolated PG15
     // integration harness; deployment/TLS DSNs remain a later profile concern.
     const keys = [...parsed.searchParams.keys()];
-    if (keys.some((key) => key !== 'host' && key !== 'port')) return false;
+    if (keys.some((key) => key !== 'host' && key !== 'port')) return undefined;
     const hosts = parsed.searchParams.getAll('host');
     const ports = parsed.searchParams.getAll('port');
-    if (hosts.length === 0 && ports.length === 0) return true;
-    if (hosts.length !== 1 || ports.length > 1) return false;
-    const socketHost = hosts[0];
-    if (!socketHost?.startsWith('/') || socketHost.includes('\0')) return false;
-    if (ports.length === 0) return true;
-    return /^[1-9][0-9]*$/.test(ports[0] ?? '')
-      && Number(ports[0]) <= 65_535;
+    if (hosts.length > 1 || ports.length > 1) return undefined;
+    const [socketHost] = hosts;
+    const [socketPort] = ports;
+    if (socketHost !== undefined && !socketHost.startsWith('/')) return undefined;
+    if (socketPort !== undefined && (socketHost === undefined
+      || !/^[1-9][0-9]*$/.test(socketPort) || Number(socketPort) > 65_535)) return undefined;
+
+    const port = socketPort ?? (parsed.port || DEFAULT_POSTGRES_PORT);
+    // An omitted port would make pg consult PGPORT at client construction.
+    if (socketPort === undefined && !parsed.port) parsed.port = port;
+    return {
+      connectionString: parsed.href,
+      login: decodeURIComponent(parsed.username),
+      host: socketHost ?? parsed.hostname,
+      port,
+      database: decodeURI(parsed.pathname.slice(1)),
+    };
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 export function postgresLoginName(value: string): string | undefined {
-  try {
-    const username = new URL(value).username;
-    return username.length > 0 ? decodeURIComponent(username) : undefined;
-  } catch {
-    return undefined;
-  }
+  return parsePostgresConnection(value)?.login;
 }
 
 export function postgresDatabaseTarget(value: string): string | undefined {
-  try {
-    const parsed = new URL(value);
-    const socketHost = parsed.searchParams.get('host');
-    const socketPort = parsed.searchParams.get('port');
-    return JSON.stringify({
-      host: socketHost ?? parsed.hostname,
-      port: socketPort ?? (parsed.port || '5432'),
-      database: parsed.pathname,
-    });
-  } catch {
-    return undefined;
-  }
+  const connection = parsePostgresConnection(value);
+  if (!connection) return undefined;
+  const { host, port, database } = connection;
+  // Release preflight fingerprints the target using the existing URI path shape.
+  return JSON.stringify({ host, port, database: `/${database}` });
 }
 
 export function parseDatabaseConfig(
@@ -118,10 +129,10 @@ export function parseDatabaseConfig(
   issues: ApiConfigIssue[],
 ): ApiDatabaseBootstrapConfig | undefined {
   const connectionString = exactEnvironmentValue(environment, fields.connectionString, issues);
+  const connection = connectionString === undefined ? undefined : parsePostgresConnection(connectionString);
   if (connectionString === undefined && environment[fields.connectionString] === undefined) {
     issues.push(issue(fields.connectionString, 'missing'));
-  } else if (connectionString !== undefined
-    && (!isPostgresConnectionString(connectionString) || postgresLoginName(connectionString) === undefined)) {
+  } else if (connectionString !== undefined && !connection) {
     issues.push(issue(fields.connectionString, 'invalid'));
   }
 
@@ -149,8 +160,8 @@ export function parseDatabaseConfig(
     issues,
   );
 
-  return connectionString === undefined ? undefined : Object.freeze({
-    connectionString,
+  return connection === undefined ? undefined : Object.freeze({
+    connectionString: connection.connectionString,
     poolMax,
     connectionTimeoutMs,
     readinessTimeoutMs,

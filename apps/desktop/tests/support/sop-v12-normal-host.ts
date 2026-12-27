@@ -3,6 +3,7 @@ import { CONTRACT_PROVENANCE, parseContractSchema, type components } from '@cust
 import { SOP_RESOURCE_FORMAT, SOP_TASK_STRUCTURE_SHA256 } from '@customer-agent/content-intake';
 import type { Client } from 'pg';
 import { createIntakeSyntheticHost, type DesktopSyntheticIdentity } from '../../../api/tests/support/intake-synthetic-host.ts';
+import { interceptQuery } from '../../../api/tests/support/intercept-query.ts';
 import { graphFor } from '../../../api/dist/content-intake/sop-graph.js';
 import { canonical } from '../../../api/dist/content-intake/material.js';
 import { parseContractSchema as parseMaterial, withIntakeView } from '../../../api/dist/content-intake/contract-view.js';
@@ -24,22 +25,16 @@ export async function createSopV12NormalHost({ includeSopCandidates = false } = 
     connect: async () => {
       const client = await pool.connect();
       let completed = false;
-      return new Proxy(client, {
-        get(target, key) {
-          if (key === 'query') return async (sql: string, values?: unknown[]) => {
-            const result = await target.query(sql, values);
-            if (lostResponse === 'query' && sql.startsWith('SELECT content_intake.complete_sop_unified_query')) completed = true;
-            if (lostResponse === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) completed = true;
-            if (lostResponse === 'close' && sql.startsWith('SELECT content_intake.close_sop_active_use')) completed = true;
-            if (sql === 'COMMIT' && completed && lostResponse !== null) {
-              lostResponse = null;
-              throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_REAL_COMMIT');
-            }
-            return result;
-          };
-          const value: unknown = Reflect.get(target, key);
-          return typeof value === 'function' ? value.bind(target) : value;
-        },
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (lostResponse === 'query' && sql.startsWith('SELECT content_intake.complete_sop_unified_query')) completed = true;
+        if (lostResponse === 'open' && sql.startsWith('SELECT content_intake.open_sop_active_use')) completed = true;
+        if (lostResponse === 'close' && sql.startsWith('SELECT content_intake.close_sop_active_use')) completed = true;
+        if (sql === 'COMMIT' && completed && lostResponse !== null) {
+          lostResponse = null;
+          throw new Error('SYNTHETIC_RESPONSE_LOST_AFTER_REAL_COMMIT');
+        }
+        return result;
       });
     },
   });

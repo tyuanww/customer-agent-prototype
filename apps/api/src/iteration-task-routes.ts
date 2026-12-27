@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import {
   parseContractSchema,
   validateContractSchema,
@@ -6,9 +6,11 @@ import {
 } from '@customer-agent/contracts';
 import type { AuthService } from './auth-service.js';
 import { requestActor } from './access/context.js';
+import { idempotencyKey } from './request-boundary.js';
 import {
   sendForbiddenOrPolicyDenied,
   sendOverloaded,
+  sendRateLimited,
   sendUnauthorized,
   sendValidationError,
 } from './contract-http-errors.js';
@@ -33,15 +35,6 @@ const MAX_LIMIT = 200;
 
 function isCoachOrOwner(role: string): boolean {
   return role === 'coach' || role === 'owner';
-}
-
-function headerValue(value: string | readonly string[] | undefined): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
-function idempotencyKey(value: string | readonly string[] | undefined): string | null {
-  if (typeof value !== 'string' || value.length > 255 || value.trim().length === 0) return null;
-  return value;
 }
 
 function isTaskId(value: unknown): value is string {
@@ -74,18 +67,6 @@ function decodeCursor(cursor: string): { createdAt: string; taskId: string } | n
   const taskId = decoded.slice(separator + 1);
   if (!isTaskId(taskId) || !Number.isFinite(Date.parse(createdAt))) return null;
   return { createdAt, taskId };
-}
-
-function sendRateLimited(reply: FastifyReply): FastifyReply {
-  reply.header('cache-control', 'no-store');
-  reply.header('retry-after', '1');
-  return reply.code(429).send(parseContractSchema('RateLimitedErrorEnvelope', {
-    error: {
-      code: 'RATE_LIMITED',
-      message: '请求过于频繁，请稍后重试',
-      details: { retry_after_sec: 1 },
-    },
-  }));
 }
 
 function startBody(taskId: string, expectedVersion: number): CanonicalJsonValue {
@@ -178,7 +159,7 @@ export function registerIterationTaskRoutes(
     if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
     const taskId = (request.params as { task_id?: unknown }).task_id;
     if (!isTaskId(taskId)) return sendValidationError(reply);
-    const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+    const key = idempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const contract = validateContractSchema('IterationTaskStartRequest', request.body);
     if (!contract.ok) return sendValidationError(reply);
@@ -206,7 +187,7 @@ export function registerIterationTaskRoutes(
     if (!allowUnscopedLegacyOps) return sendOverloaded(reply);
     const taskId = (request.params as { task_id?: unknown }).task_id;
     if (!isTaskId(taskId)) return sendValidationError(reply);
-    const key = idempotencyKey(headerValue(request.headers['idempotency-key']));
+    const key = idempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const contract = validateContractSchema('IterationTaskCloseRequest', request.body);
     if (!contract.ok) return sendValidationError(reply);

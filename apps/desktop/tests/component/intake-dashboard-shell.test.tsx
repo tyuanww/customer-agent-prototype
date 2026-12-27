@@ -1,14 +1,16 @@
 import { readFileSync } from 'node:fs';
+import { StrictMode } from 'react';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DashboardApp } from '../../src/renderer/DashboardApp';
-import { intakeDestinationsExcludeAnnounce, readIntakePreviewPage } from '../../src/renderer/features/dashboard/intake-destinations';
+import { readIntakePreviewPage } from '../../src/renderer/features/dashboard/intake-destinations';
 import { ContentIntakePermissions } from '../../src/main/content-intake-permissions';
 import { intakePermissionsData } from '../fixtures/intake-permissions-data';
 import { DASHBOARD_WINDOW_TITLE } from '../../src/shared/dashboard-window';
+import type { PageUseSnapshot } from '../../src/shared/page-use';
 import { observeSessionJob } from '../../src/shared/product-session';
 import type { SeatSelfPasswordApi, SeatSelfPasswordReply } from '../../src/shared/seat-self-password';
 
@@ -91,6 +93,40 @@ function showPermissionsNav() {
 }
 
 afterEach(cleanupDashboardWithWindowBridges);
+
+it('reads startup access, session and mode once in StrictMode', async () => {
+  allowGrant();
+  showPermissionsNav();
+  const read = vi.spyOn(window.dashboardPageUse!, 'current');
+  const session = vi.spyOn(window.dashboardContent!, 'session');
+  const mode = vi.fn(async () => ({ ok: true, kind: 'faq-v2', manualSopEntry: false } as const));
+  window.dashboardWorkbench = { mode };
+  try {
+    render(<StrictMode><DashboardApp /></StrictMode>);
+    await screen.findByTestId('nav-settings');
+    expect([read.mock.calls.length, session.mock.calls.length, mode.mock.calls.length]).toEqual([1, 1, 1]);
+  } finally {
+    delete window.dashboardWorkbench;
+  }
+});
+
+it('never reopens account settings from an initial read that finishes after revocation', async () => {
+  allowGrant();
+  showPermissionsNav();
+  const initial = await window.dashboardPageUse!.current();
+  let finish!: (value: PageUseSnapshot) => void;
+  const pending = new Promise<PageUseSnapshot>(resolve => { finish = resolve; });
+  let change: (snapshot: PageUseSnapshot) => void = () => undefined;
+  window.dashboardPageUse = {
+    current: () => pending,
+    onChanged: listener => { change = listener; return () => undefined; },
+  };
+  render(<DashboardApp />);
+  await screen.findByTestId('nav-overview');
+  act(() => change({ phase: 'signed-out' }));
+  await act(async () => { finish(initial); });
+  expect(screen.queryByTestId('nav-settings')).not.toBeInTheDocument();
+});
 
 it('reuses workspace chrome and theme without mounting legacy modules or calling their session API', async () => {
   const user = userEvent.setup();
@@ -299,8 +335,8 @@ it.each(['light', 'dark'] as const)('keeps add, grant and seat dialog keyboard f
     expect(content.scrollWidth).toBeLessThanOrEqual(Math.max(content.clientWidth, 980));
 
     await user.click(screen.getByTestId('nav-wording'));
-    const refresh = await screen.findByRole('button', { name: '刷新可用资料' });
-    await tabUntil(user, refresh);
+    const retry = await screen.findByRole('button', { name: '重试' });
+    await tabUntil(user, retry);
     expect(screen.getByRole('region', { name: '可用话术目录' })).toBeInTheDocument();
     expect(content.scrollWidth).toBeLessThanOrEqual(Math.max(content.clientWidth, 980));
     await user.click(screen.getByTestId('nav-settings'));
@@ -341,7 +377,6 @@ it.each(['light', 'dark'] as const)('keeps add, grant and seat dialog keyboard f
 }, 60000);
 
 it('opens 话术库 for page=announce and leaves that URL alone', () => {
-  expect(intakeDestinationsExcludeAnnounce).toBe(true);
   const location = { hostname: '127.0.0.1', search: '?preview=intake&page=announce' };
   expect(readIntakePreviewPage(location, true)).toBe('wording');
   expect(readIntakePreviewPage(location, false)).toBe('wording');
@@ -364,9 +399,64 @@ it('opens 话术库 for page=announce and leaves that URL alone', () => {
   }
 });
 
+it('does not jump to a preview page on a normal settings update', async () => {
+  allowGrant();
+  window.dashboardPageUse = {
+    current: async () => ({
+      phase: 'ready', epoch: 1, sop: { state: 'closed' },
+      settings: { accessRevision: 1, expiresAt: null, grants: { state: 'open', body: null }, accounts: 'closed' },
+    }),
+    onChanged: () => () => undefined,
+  };
+  window.history.replaceState({}, '', '/?page=settings');
+  try {
+    render(<DashboardApp />);
+    expect(await screen.findByRole('tab', { name: '设置' })).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByRole('tabpanel', { name: '工作台' })).toBeVisible();
+  } finally {
+    window.history.replaceState({}, '', '/');
+  }
+});
+
+it('removes the selected settings page on revocation and opens only the account tab when authorized', async () => {
+  type Ready = Extract<PageUseSnapshot, { phase: 'ready' }>;
+  const initial: Ready = {
+    phase: 'ready', epoch: 1, sop: { state: 'closed' },
+    settings: {
+      accessRevision: 1, expiresAt: null, grants: { state: 'open', body: null }, accounts: 'closed',
+    },
+  };
+  let changed: (snapshot: PageUseSnapshot) => void = () => undefined;
+  allowGrant();
+  window.dashboardPageUse = {
+    current: async () => initial,
+    onChanged: listener => { changed = listener; return () => undefined; },
+  };
+  window.history.replaceState({}, '', '/?preview=intake&page=permissions');
+  try {
+    render(<DashboardApp />);
+    expect(await screen.findByRole('tab', { name: '权限' })).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '账号' })).not.toBeInTheDocument();
+
+    const closed = { ...initial.settings, grants: { state: 'closed', recovery: '联系管理员。' } } as const;
+    act(() => changed({ ...initial, settings: closed }));
+    expect(screen.queryByRole('tab', { name: '设置' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('设置分类')).not.toBeInTheDocument();
+    expect(screen.getByRole('tabpanel', { name: '工作台' })).toBeVisible();
+
+    act(() => changed({ ...initial, settings: { ...closed, accounts: 'open' } }));
+    expect(await screen.findByRole('tab', { name: '账号' })).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '权限' })).not.toBeInTheDocument();
+    expect(screen.getByRole('tabpanel', { name: '设置' })).toBeVisible();
+  } finally {
+    window.history.replaceState({}, '', '/');
+  }
+});
+
 it('shows the signed-in account at the bottom of the sidebar and logs out through the dashboard bridge', async () => {
   const user = userEvent.setup();
   allowGrant();
+  showPermissionsNav();
   let signedIn = true;
   const changed: { notify: (() => void) | null } = { notify: null };
   const base = window.dashboardContent!;
@@ -381,6 +471,9 @@ it('shows the signed-in account at the bottom of the sidebar and logs out throug
   const account = await screen.findByRole('button', { name: '账号信息' });
   await waitFor(() => expect(account).toHaveTextContent('合成管理员'));
   expect(account).toHaveTextContent('客服总监');
+  await user.click(await screen.findByTestId('nav-wording'));
+  expect(await screen.findByRole('region', { name: '可用话术目录' })).toBeVisible();
+  expect(screen.getByTestId('nav-settings')).toBeVisible();
   await user.click(account);
   await user.click(await screen.findByRole('menuitem', { name: /退出登录/ }));
   expect(logout).toHaveBeenCalledWith();
@@ -389,6 +482,9 @@ it('shows the signed-in account at the bottom of the sidebar and logs out throug
   changed.notify?.();
   expect(await screen.findByText('未登录')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '账号信息' })).not.toBeInTheDocument();
+  expect(screen.queryByTestId('nav-settings')).not.toBeInTheDocument();
+  expect(screen.queryByRole('region', { name: '可用话术目录' })).not.toBeInTheDocument();
+  expect(screen.getByTestId('module-signed-out')).toBeVisible();
 });
 
 

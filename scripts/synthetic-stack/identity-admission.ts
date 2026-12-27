@@ -1,22 +1,5 @@
-/**
- * Shared admission and credential rules for the two loopback identity servers.
- *
- * Why this exists: both servers used to decide "is this request local?" from the
- * socket's remote address. Behind a same-host cloudflared ingress that check is
- * tautological — the tunnel connects from 127.0.0.1, so a request carrying a public
- * Host still looks local. Both servers now decide from the Host header instead, and
- * one of them no longer ships a default password.
- *
- * Rules, in order of how much they matter:
- *
- *  1. Admission is by Host. The remote address is kept only as a second signal, never
- *     as the sole one.
- *  2. A missing account file fails the process, it does not seed a default password.
- *     A generated fallback is how the previous version ended up accepting a
- *     hardcoded password for `synthetic_owner` on a public hostname.
- *  3. Credentials are verified with scrypt + timingSafeEqual. No plaintext compare.
- */
-import { existsSync, readFileSync } from 'node:fs';
+/** Both listeners require an admitted Host even on loopback (a local proxy can forward public traffic). */
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { passwordAccountsForLogin, type PasswordAccount } from '../../apps/api/src/content-intake/seat-password-file.ts';
 export { isSeatBindingId, seatBindingIdFor, type PasswordAccount } from '../../apps/api/src/content-intake/seat-password-file.ts';
@@ -25,11 +8,6 @@ export { isSeatBindingId, seatBindingIdFor, type PasswordAccount } from '../../a
 const LOOPBACK_HOSTNAMES = Object.freeze(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const ALLOWED_HOSTS_ENV = 'CUSTOMER_AGENT_IDENTITY_ALLOWED_HOSTS';
 
-/**
- * Hostnames the identity servers will answer. Defaults to loopback only; set
- * CUSTOMER_AGENT_IDENTITY_ALLOWED_HOSTS (comma separated) to add one deliberately,
- * e.g. a temporary probe hostname. It must never contain the production hostname.
- */
 /**
  * Environment for the password identity child. The parent may name one extra
  * Host, such as the public identity origin the desktop posts to. The child
@@ -87,42 +65,35 @@ export function isAdmittedHost(
   return allowedIdentityHostnames(environment).includes(hostname);
 }
 
-/**
- * Reads the account file. Throws when it is missing or yields no usable account.
- * Deliberately does NOT fall back to a generated password: that fallback is the
- * vulnerability, and a silent one is worse than a refused start.
- */
-export function loadPasswordAccounts(file: string): Map<string, PasswordAccount> {
-  if (!existsSync(file)) {
-    throw new Error(
-      `identity accounts file is missing: ${file}. `
-      + 'Create one with `pnpm identity:accounts:init` (generates a random password). '
-      + 'This process will not start without it; it will not fall back to a default password.',
-    );
-  }
+// Check the opened file, not a path that can change between stat and read.
+function privateAccounts(file: string): string {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600) {
+      throw new Error('Expected a private account file');
+    }
+    return readFileSync(fd, 'utf8');
+  } finally { closeSync(fd); }
+}
+
+export function loadPasswordAccounts(file: string, privateFile = false): Map<string, PasswordAccount> {
+  if (!existsSync(file)) throw new Error('identity accounts file is missing');
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(file, 'utf8'));
-  } catch (error) {
-    throw new Error(`identity accounts file is not valid JSON: ${file} (${String(error)})`);
+    raw = JSON.parse(privateFile ? privateAccounts(file) : readFileSync(file, 'utf8'));
+  } catch {
+    // JSON parser errors may include account fields.
+    throw new Error('identity accounts file is unreadable or invalid');
   }
   const accounts = passwordAccountsForLogin(raw);
-  if (accounts.size === 0) {
-    throw new Error(`identity accounts file contains no usable account: ${file}`);
-  }
+  if (!accounts.size) throw new Error('identity accounts file contains no usable account');
   return accounts;
 }
 
-/**
- * Reads the account file for one password check. A missing or broken file refuses
- * this attempt. Callers must not keep a previous map and use it as a fallback.
- */
-export function reloadPasswordAccounts(file: string): Map<string, PasswordAccount> | null {
-  try {
-    return loadPasswordAccounts(file);
-  } catch {
-    return null;
-  }
+export function reloadPasswordAccounts(file: string, privateFile = false): Map<string, PasswordAccount> | null {
+  try { return loadPasswordAccounts(file, privateFile); }
+  catch { return null; } // Never reuse a stale credential.
 }
 
 /** scrypt + constant-time compare. Never compares the submitted password as text. */
@@ -132,7 +103,7 @@ export function passwordMatches(account: PasswordAccount, password: string): boo
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-/** Database decision for a non-built-in password binding. A throw is treated as no. */
+/** False denies the binding. Rejection means the check is unavailable. */
 export type PasswordBindingAllowed = (bindingId: string) => Promise<boolean>;
 export type SeatBindingEnabled = PasswordBindingAllowed;
 

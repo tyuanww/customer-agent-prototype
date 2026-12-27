@@ -151,7 +151,7 @@ function openAuth(
       },
       {
         authorizeUrl: (state) => `http://127.0.0.1:45000/authorize?state=${state}`,
-        exchange: async (code) => code,
+        exchange: async code => code === OPEN_ID ? { openId: code } : code,
         close: () => undefined,
       },
       'mock',

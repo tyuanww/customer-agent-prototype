@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GENERATED_HEADER, renderUpgradeMigration, renderRepairMigration, renderReadinessMigration, renderSopUnifiedMigration, renderSopLifecycleMigration, SOP_LIFECYCLE_SOURCE, renderSopQueryMigration, SOP_QUERY_SOURCE, renderSopContinuationMigration, SOP_CONTINUATION_SOURCE, renderSopResourceMigration, SOP_RESOURCE_SOURCE, SEAT_DISPLAY_SOURCE, SOP_OWNER_REVIEW_SOURCE, SOP_ENTRY_STOP_BATCH_SOURCE, PRODUCTION_ADMIN_QUERY_POLICY_SOURCE } from './migration-artifact.mjs';
+import { GENERATED_HEADER, renderUpgradeMigration, renderRepairMigration, renderReadinessMigration, renderSopUnifiedMigration, renderSopLifecycleMigration, SOP_LIFECYCLE_SOURCE, renderSopQueryMigration, SOP_QUERY_SOURCE, renderSopContinuationMigration, SOP_CONTINUATION_SOURCE, renderSopResourceMigration, SOP_RESOURCE_SOURCE, PRODUCT_OVERLAYS } from './migration-artifact.mjs';
 import { verifyIngestedCorrectedSopUnifiedContractSet, verifyCurrentSopResourceDisableContractSet, withVerifiedContractSetSnapshot } from '../../../scripts/customer-agent-contract-set.mjs';
 
 const GENERATOR_SCHEMA = 'customer-agent-database-migrations/v2';
@@ -941,30 +941,22 @@ export function buildDatabaseMigrationOutputs(snapshot, { projectRoot = DEFAULT_
   }
   const resource = snapshot.sopResource ? renderSopResourceMigration(snapshot.sopResource,
     readFileSync(path.join(projectRoot, SOP_RESOURCE_SOURCE.file), 'utf8')) : null;
-  const seatDisplay = resource ? renderIntakeOverlay(projectRoot, snapshot, SEAT_DISPLAY_SOURCE.position, SEAT_DISPLAY_SOURCE.id) : null;
-  if (seatDisplay && (sha256(readFileSync(path.join(projectRoot, SEAT_DISPLAY_SOURCE.file), 'utf8')) !== SEAT_DISPLAY_SOURCE.sha256
-    || seatDisplay.sha256 !== SEAT_DISPLAY_SOURCE.migrationSha256)) throw new Error('Seat display projection source drifted');
-  const ownerReview = resource ? renderIntakeOverlay(projectRoot, snapshot, SOP_OWNER_REVIEW_SOURCE.position, SOP_OWNER_REVIEW_SOURCE.id) : null;
-  if (ownerReview && (sha256(readFileSync(path.join(projectRoot, SOP_OWNER_REVIEW_SOURCE.file), 'utf8')) !== SOP_OWNER_REVIEW_SOURCE.sha256
-    || ownerReview.sha256 !== SOP_OWNER_REVIEW_SOURCE.migrationSha256)) throw new Error('Owner-reviewed SOP facts source drifted');
-  const productPrefix = resource ? [...prefix, resource, seatDisplay, ownerReview] : prefix;
-  const entryStopBatch = resource
-    ? renderIntakeOverlay(projectRoot, snapshot, SOP_ENTRY_STOP_BATCH_SOURCE.position, SOP_ENTRY_STOP_BATCH_SOURCE.id) : null;
-  if (entryStopBatch && sha256(JSON.stringify(productPrefix.map(({ sql: _sql, ...entry }) => entry)))
-    !== SOP_ENTRY_STOP_BATCH_SOURCE.predecessorSha256) {
-    throw new Error('SOP entry stop batching requires the immutable 90-migration predecessor');
+  const migrations = [...prefix];
+  if (resource) {
+    migrations.push(resource);
+    for (const descriptor of PRODUCT_OVERLAYS) {
+      const { name, position, id, file } = descriptor;
+      const predecessors = migrations.map(({ sql: _sql, ...entry }) => entry);
+      if (position !== migrations.length + 1 || sha256(JSON.stringify(predecessors)) !== descriptor.predecessorSha256) {
+        throw new Error(`${name} requires the immutable ${position - 1}-migration predecessor`);
+      }
+      const overlay = renderIntakeOverlay(projectRoot, snapshot, position, id);
+      if (sha256(readFileSync(path.join(projectRoot, file), 'utf8')) !== descriptor.sha256
+        || overlay.sha256 !== descriptor.migrationSha256) throw new Error(`${name} source drifted`);
+      migrations.push(overlay);
+    }
   }
-  if (entryStopBatch && (sha256(readFileSync(path.join(projectRoot, SOP_ENTRY_STOP_BATCH_SOURCE.file), 'utf8')) !== SOP_ENTRY_STOP_BATCH_SOURCE.sha256
-    || entryStopBatch.sha256 !== SOP_ENTRY_STOP_BATCH_SOURCE.migrationSha256)) throw new Error('SOP entry stop batching source drifted');
-  const stopBatchPrefix = entryStopBatch ? [...productPrefix, entryStopBatch] : productPrefix;
-  const queryPolicySource = PRODUCTION_ADMIN_QUERY_POLICY_SOURCE;
-  const queryPolicy = entryStopBatch ? renderIntakeOverlay(projectRoot, snapshot, queryPolicySource.position, queryPolicySource.id) : null;
-  if (queryPolicy && sha256(JSON.stringify(stopBatchPrefix.map(({ sql: _sql, ...entry }) => entry))) !== queryPolicySource.predecessorSha256) {
-    throw new Error('Production admin query policy requires the immutable 91-migration predecessor');
-  }
-  if (queryPolicy && (sha256(readFileSync(path.join(projectRoot, queryPolicySource.file), 'utf8')) !== queryPolicySource.sha256
-    || queryPolicy.sha256 !== queryPolicySource.migrationSha256)) throw new Error('Production admin query policy source drifted');
-  const migrations = Object.freeze(queryPolicy ? [...stopBatchPrefix, queryPolicy] : stopBatchPrefix);
+  Object.freeze(migrations);
   const manifest = Object.freeze({ ...prior.manifest,
     compatibility: Object.freeze({ ...prior.manifest.compatibility,
       ...(resource ? { sop_resource_overlay: Object.freeze({ contract_set_id: resource.contract_set_id,
@@ -989,15 +981,9 @@ export function buildDatabaseMigrationOutputs(snapshot, { projectRoot = DEFAULT_
     sourceSchemaSha256: entry.source_schema_sha256, migrationCount: entry.migration_count,
   }));
   const outputs = new Map(prior.outputs);
-  outputs.set(`packages/database/migrations/${migration.file}`, migration.sql);
-  outputs.set(`packages/database/migrations/${lifecycle.file}`, lifecycle.sql);
-  outputs.set(`packages/database/migrations/${query.file}`, query.sql);
-  outputs.set(`packages/database/migrations/${continuation.file}`, continuation.sql);
-  if (resource) outputs.set(`packages/database/migrations/${resource.file}`, resource.sql);
-  if (seatDisplay) outputs.set(`packages/database/migrations/${seatDisplay.file}`, seatDisplay.sql);
-  if (ownerReview) outputs.set(`packages/database/migrations/${ownerReview.file}`, ownerReview.sql);
-  if (entryStopBatch) outputs.set(`packages/database/migrations/${entryStopBatch.file}`, entryStopBatch.sql);
-  if (queryPolicy) outputs.set(`packages/database/migrations/${queryPolicy.file}`, queryPolicy.sql);
+  for (const entry of migrations.slice(prior.migrations.length)) {
+    outputs.set(`packages/database/migrations/${entry.file}`, entry.sql);
+  }
   outputs.set(MANIFEST_PATH, `${JSON.stringify(manifest, null, 2)}\n`);
   outputs.set(CATALOGUE_PATH, renderCatalogue(manifest, migrations, compatibleUpgrades));
   return Object.freeze({ manifest, migrations, outputs });

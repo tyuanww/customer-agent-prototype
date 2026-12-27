@@ -16,12 +16,18 @@ beforeEach(() => {
   const file = process.env.CUSTOMER_AGENT_RETRIEVAL_PREFERENCE;
   if (file && existsSync(file)) unlinkSync(file);
 });
-it('rejects Fox, unknown windows, subframes, extra arguments and unsigned Query', async () => {
+
+function registerUnsignedQuery() {
   const frame = { parent: null };
   const query = { id: 1, isDestroyed: () => false, getURL: () => 'http://127.0.0.1:5173/?role=query', mainFrame: frame } as unknown as WebContents;
   const fox = { ...query, id: 2 } as WebContents;
   registerProductSearchIpc(null, null, () => [query, fox], wc => wc.id === 1 ? 'query' : 'fox', () => 'http://127.0.0.1:5173/');
   const event = (sender: WebContents, senderFrame: unknown = frame) => ({ sender, senderFrame }) as IpcMainInvokeEvent;
+  return { query, fox, event };
+}
+
+it('rejects Fox, unknown windows, subframes, extra arguments and unsigned Query', async () => {
+  const { query, fox, event } = registerUnsignedQuery();
   for (const channel of [IPC_CHANNELS.PRODUCT_SEARCH, IPC_CHANNELS.PRODUCT_COPY_ADOPT, IPC_CHANNELS.PRODUCT_CANCEL_SEARCH,
     IPC_CHANNELS.PRODUCT_ESCALATE, IPC_CHANNELS.PRODUCT_RECORD_TERMINAL, IPC_CHANNELS.PRODUCT_INACCURACY_REPORT]) {
     const invoke = handlers.get(channel)!;
@@ -34,11 +40,7 @@ it('rejects Fox, unknown windows, subframes, extra arguments and unsigned Query'
 });
 
 it('defaults retrieval preference for Fox senders and refuses invalid writes', async () => {
-  const frame = { parent: null };
-  const query = { id: 1, isDestroyed: () => false, getURL: () => 'http://127.0.0.1:5173/?role=query', mainFrame: frame } as unknown as WebContents;
-  const fox = { ...query, id: 2 } as WebContents;
-  registerProductSearchIpc(null, null, () => [query, fox], wc => wc.id === 1 ? 'query' : 'fox', () => 'http://127.0.0.1:5173/');
-  const event = (sender: WebContents, senderFrame: unknown = frame) => ({ sender, senderFrame }) as IpcMainInvokeEvent;
+  const { query, fox, event } = registerUnsignedQuery();
   const get = handlers.get(IPC_CHANNELS.PRODUCT_RETRIEVAL_PREFERENCE_GET)!;
   const set = handlers.get(IPC_CHANNELS.PRODUCT_RETRIEVAL_PREFERENCE_SET)!;
   expect(await get(event(fox))).toEqual(DEFAULT_RETRIEVAL_PREFERENCE);
@@ -52,11 +54,7 @@ it('defaults retrieval preference for Fox senders and refuses invalid writes', a
 });
 
 it('guards inaccuracy IPC senders the same as other query channels', async () => {
-  const frame = { parent: null };
-  const query = { id: 1, isDestroyed: () => false, getURL: () => 'http://127.0.0.1:5173/?role=query', mainFrame: frame } as unknown as WebContents;
-  const fox = { ...query, id: 2 } as WebContents;
-  registerProductSearchIpc(null, null, () => [query, fox], wc => wc.id === 1 ? 'query' : 'fox', () => 'http://127.0.0.1:5173/');
-  const event = (sender: WebContents, senderFrame: unknown = frame) => ({ sender, senderFrame }) as IpcMainInvokeEvent;
+  const { query, fox, event } = registerUnsignedQuery();
   const invoke = handlers.get(IPC_CHANNELS.PRODUCT_INACCURACY_REPORT)!;
   const uuid = {
     sessionEpoch: 1, generation: 1, queryId: '11111111-1111-4111-8111-111111111111', scriptId: 'script-synthetic-001',

@@ -8,8 +8,77 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { Pool } from 'pg';
+import { createContentWorker } from '../dist/content-worker.js';
+import { createContentReviewService } from '../dist/content-review-service.js';
+import { createContentReleaseService } from '../dist/content-release-service.js';
 
 const apiDirectory = fileURLToPath(new URL('..', import.meta.url));
+
+const apiEnvironment = {
+  CUSTOMER_AGENT_API_PORT: '0',
+  DATABASE_URL: 'postgresql://w5_main@127.0.0.1:1/w5_main',
+};
+const privateEnvironment = {
+  IDEMPOTENCY_HMAC_KEYS: JSON.stringify({
+    'hmac-idempotency-v1': 'synthetic-idempotency-material-main',
+  }),
+  IDEMPOTENCY_HMAC_CURRENT_VERSION: 'hmac-idempotency-v1',
+  LOG_HASH_KEY: 'synthetic-log-hash-material-main-01',
+  LOG_HASH_KEY_VERSION: 'hmac-log-v1',
+};
+
+function spawnCompiled(args, environment) {
+  const child = spawn(process.execPath, args, {
+    cwd: apiDirectory,
+    env: {
+      PATH: process.env.PATH,
+      CUSTOMER_AGENT_PROFILE: 'test',
+      AUTH_MODE: 'mock',
+      ...environment,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const output = { stdout: '', stderr: '' };
+  for (const stream of ['stdout', 'stderr']) {
+    child[stream].setEncoding('utf8');
+    child[stream].on('data', (chunk) => { output[stream] += chunk; });
+  }
+  return { child, output };
+}
+
+function spawnApi(overrides = {}) {
+  return spawnCompiled(['dist/main.js'], { ...apiEnvironment, ...overrides });
+}
+
+const apiPrivateEnvironment = {
+  ...privateEnvironment,
+  CONTENT_ADMIN_DATABASE_URL: 'postgresql://w1b_admin@127.0.0.1:1/w5_main',
+};
+
+test('owned content pools handle idle disconnects without exposing driver messages', async (t) => {
+  const config = { connectionString: apiEnvironment.DATABASE_URL, poolMax: 1, connectionTimeoutMs: 100 };
+  const log = t.mock.method(console, 'error', () => {});
+  const end = Pool.prototype.end;
+  // Use the last point at which each real pool is still live, without needing a database.
+  t.mock.method(Pool.prototype, 'end', function () {
+    const failure = Object.assign(new Error('private-driver-detail'), { code: '57P01' });
+    this.emit('error', failure);
+    return end.call(this);
+  });
+  for (const service of [
+    createContentWorker(config, {}, { intentTaxonomyVersion: 'v1', intentId: 'test' }),
+    createContentReviewService(config),
+    createContentReleaseService(config, {}, {}),
+  ]) {
+    const before = log.mock.callCount();
+    await service.close();
+    assert.equal(log.mock.callCount(), before + 1);
+    const message = log.mock.calls[before].arguments.join(' ');
+    assert.match(message, /DATABASE_IDLE_CLIENT_FAILED database_code=57P01/);
+    assert.doesNotMatch(message, /private-driver-detail/);
+  }
+});
 
 function waitForListeningAddress(child, output, timeoutMs = 5_000) {
   return new Promise((resolve, reject) => {
@@ -51,6 +120,13 @@ async function waitWithin(promise, label, timeoutMs = 5_000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function exitWithinSignalGrace(exited) {
+  return Promise.race([
+    exited.then(([code, signal]) => ({ code, signal })),
+    new Promise((resolve) => setTimeout(() => resolve(null), 500)),
+  ]);
 }
 
 async function waitForListenerClose(address, {
@@ -133,32 +209,12 @@ test('listener close probe rejects unexpected errors', async () => {
 });
 
 test('compiled main entry starts, serves both probes, and closes on SIGINT', async () => {
-  const output = { stdout: '', stderr: '' };
-  const child = spawn(process.execPath, ['dist/main.js'], {
-    cwd: apiDirectory,
-    env: {
-      PATH: process.env.PATH,
-      CUSTOMER_AGENT_PROFILE: 'test',
-      AUTH_MODE: 'mock',
-      CUSTOMER_AGENT_API_PORT: '0',
-      CUSTOMER_AGENT_BUILD_VERSION: '0.3.0-m1-main',
-      DATABASE_URL: 'postgresql://w5_main@127.0.0.1:1/w5_main',
-      CONTENT_ADMIN_DATABASE_URL: 'postgresql://w1b_admin@127.0.0.1:1/w5_main',
-      IDEMPOTENCY_HMAC_KEYS: JSON.stringify({
-        'hmac-idempotency-v1': 'synthetic-idempotency-material-main',
-      }),
-      IDEMPOTENCY_HMAC_CURRENT_VERSION: 'hmac-idempotency-v1',
-      LOG_HASH_KEY: 'synthetic-log-hash-material-main-01',
-      LOG_HASH_KEY_VERSION: 'hmac-log-v1',
-      DB_CONNECTION_TIMEOUT_MS: '100',
-      DB_READINESS_TIMEOUT_MS: '100',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { child, output } = spawnApi({
+    ...apiPrivateEnvironment,
+    CUSTOMER_AGENT_BUILD_VERSION: '0.3.0-m1-main',
+    DB_CONNECTION_TIMEOUT_MS: '100',
+    DB_READINESS_TIMEOUT_MS: '100',
   });
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => { output.stdout += chunk; });
-  child.stderr.on('data', (chunk) => { output.stderr += chunk; });
 
   try {
     const address = await waitForListeningAddress(child, output);
@@ -201,22 +257,7 @@ test('compiled main entry starts, serves both probes, and closes on SIGINT', asy
 });
 
 test('compiled main rejects missing private capability configuration before listening', async () => {
-  const output = { stdout: '', stderr: '' };
-  const child = spawn(process.execPath, ['dist/main.js'], {
-    cwd: apiDirectory,
-    env: {
-      PATH: process.env.PATH,
-      CUSTOMER_AGENT_PROFILE: 'test',
-      AUTH_MODE: 'mock',
-      CUSTOMER_AGENT_API_PORT: '0',
-      DATABASE_URL: 'postgresql://w5_main@127.0.0.1:1/w5_main',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => { output.stdout += chunk; });
-  child.stderr.on('data', (chunk) => { output.stderr += chunk; });
+  const { child, output } = spawnApi();
 
   const [code, signal] = await once(child, 'exit');
   assert.equal(code, 1);
@@ -234,27 +275,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     timeout: 35_000,
     skip: process.platform === 'win32' ? 'Windows does not deliver Unix signals to child processes' : false,
   }, async () => {
-    const output = { stdout: '', stderr: '' };
-    const child = spawn(process.execPath, ['dist/main.js'], {
-      cwd: apiDirectory,
-      env: {
-        PATH: process.env.PATH,
-        CUSTOMER_AGENT_PROFILE: 'test',
-        AUTH_MODE: 'mock',
-        CUSTOMER_AGENT_API_PORT: '0',
-        DATABASE_URL: 'postgresql://w5_main@127.0.0.1:1/w5_main',
-        CONTENT_ADMIN_DATABASE_URL: 'postgresql://w1b_admin@127.0.0.1:1/w5_main',
-        IDEMPOTENCY_HMAC_KEYS: JSON.stringify({ 'hmac-idempotency-v1': 'synthetic-idempotency-material-main' }),
-        IDEMPOTENCY_HMAC_CURRENT_VERSION: 'hmac-idempotency-v1',
-        LOG_HASH_KEY: 'synthetic-log-hash-material-main-01',
-        LOG_HASH_KEY_VERSION: 'hmac-log-v1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { output.stdout += chunk; });
-    child.stderr.on('data', (chunk) => { output.stderr += chunk; });
+    const { child, output } = spawnApi(apiPrivateEnvironment);
     const exited = once(child, 'exit');
     let request;
     try {
@@ -281,10 +302,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
       assert.equal(child.exitCode, null);
       assert.equal(child.signalCode, null);
       child.kill(signal);
-      const earlyExit = await Promise.race([
-        exited.then(([code, exitSignal]) => ({ code, signal: exitSignal })),
-        new Promise((resolve) => setTimeout(() => resolve(null), 500)),
-      ]);
+      const earlyExit = await exitWithinSignalGrace(exited);
       assert.equal(earlyExit, null, 'repeated shutdown signal interrupted the active request');
       request.end(body.slice(12));
       assert.deepEqual(await waitWithin(settledResponse, 'active request'), { status: 200 });
@@ -323,48 +341,30 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
       const serverFailure = new Promise((resolve) => server.once('error', resolve));
       const port = server.address().port;
       const db = (user) => `postgresql://${user}@127.0.0.1:${port}/synthetic`;
-      child = spawn(process.execPath, ['--import', observer, 'dist/content-worker-main.js'], {
-        cwd: apiDirectory,
-        env: {
-          PATH: process.env.PATH,
-          CUSTOMER_AGENT_PROFILE: 'test',
-          AUTH_MODE: 'mock',
-          DATABASE_URL: db('runtime'),
-          CONTENT_ADMIN_DATABASE_URL: db('admin'),
-          CONTENT_WORKER_DATABASE_URL: db('worker'),
-          CONTENT_OBJECT_STORE_DIR: directory,
-          DB_CONNECTION_TIMEOUT_MS: '10000',
-          IDEMPOTENCY_HMAC_KEYS: JSON.stringify({ 'hmac-idempotency-v1': 'synthetic-idempotency-material-main' }),
-          IDEMPOTENCY_HMAC_CURRENT_VERSION: 'hmac-idempotency-v1',
-          LOG_HASH_KEY: 'synthetic-log-hash-material-main-01',
-          LOG_HASH_KEY_VERSION: 'hmac-log-v1',
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
+      const worker = spawnCompiled(['--import', observer, 'dist/content-worker-main.js'], {
+        ...privateEnvironment,
+        DATABASE_URL: db('runtime'),
+        CONTENT_ADMIN_DATABASE_URL: db('admin'),
+        CONTENT_WORKER_DATABASE_URL: db('worker'),
+        CONTENT_OBJECT_STORE_DIR: directory,
+        DB_CONNECTION_TIMEOUT_MS: '10000',
       });
-      let output = '';
-      let errors = '';
-      child.stdout.setEncoding('utf8');
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk) => { errors += chunk; });
+      child = worker.child;
       const observed = new Promise((resolve) => {
-        child.stdout.on('data', (chunk) => {
-          output += chunk;
-          if (output.includes('signal-observed\n')) resolve();
+        child.stdout.on('data', () => {
+          if (worker.output.stdout.includes('signal-observed\n')) resolve();
         });
       });
       exited = once(child, 'exit');
       const earlyFailure = exited.then(([code, exitSignal]) => {
-        throw new Error(`Worker exited early: code=${String(code)} signal=${String(exitSignal)} stderr=${errors}`);
+        throw new Error(`Worker exited early: code=${String(code)} signal=${String(exitSignal)} stderr=${worker.output.stderr}`);
       });
       const failedServer = serverFailure.then((error) => { throw error; });
       [socket] = await waitWithin(Promise.race([connected, earlyFailure, failedServer]), 'worker connection', 15_000);
       assert.equal(child.kill(signal), true);
       await waitWithin(Promise.race([observed, earlyFailure, failedServer]), 'first signal', 15_000);
       assert.equal(child.kill(signal), true);
-      const earlyExit = await Promise.race([
-        exited.then(([code, exitSignal]) => ({ code, signal: exitSignal })),
-        new Promise((resolve) => setTimeout(() => resolve(null), 500)),
-      ]);
+      const earlyExit = await exitWithinSignalGrace(exited);
       assert.equal(earlyExit, null, 'repeated signal interrupted the worker');
       socket.destroy();
       const [code, exitSignal] = await waitWithin(exited, 'worker exit', 15_000);

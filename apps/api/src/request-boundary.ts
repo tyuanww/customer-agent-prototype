@@ -36,3 +36,21 @@ export function redactQueryText(value: string): RedactedQueryText {
     policyVersion: REDACTION_POLICY_VERSION,
   });
 }
+
+export function hasExactKeys(value: unknown, expected: readonly string[]): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const keys = Object.keys(value).sort();
+  const sortedExpected = [...expected].sort();
+  return keys.length === sortedExpected.length
+    && keys.every((key, index) => key === sortedExpected[index]);
+}
+
+export function idempotencyKey(value: string | readonly string[] | undefined): string | null {
+  if (typeof value !== 'string' || value.length > 255 || value.trim().length === 0) return null;
+  return value;
+}
+
+export function contentIdempotencyKey(value: string | readonly string[] | undefined): string | null {
+  const key = idempotencyKey(value);
+  return key !== null && key.trim() === key ? key : null;
+}

@@ -12,6 +12,7 @@ function fixture(options: {
   respond?: (path: string) => Response | Promise<Response>;
   respondJob?: () => Response;
   identity?: { user_id: string; role: string; auth_mode: string };
+  displayNameFor?: (userId: string) => string | null;
   jobSnapshotFor?: (userId: string) => JobSnapshot | null;
 } = {}) {
   const stored = { access_token: token, expires_at: new Date(Date.now() + 899_000).toISOString() };
@@ -32,11 +33,78 @@ function fixture(options: {
     return Response.json(options.identity ?? user);
   }) as unknown as typeof fetch;
   const window = { open: vi.fn<LoginWindow['open']>(async (_operation, authorize) => { await authorize(); }) };
-  const session = new ProductSession(new ProductHttp('http://127.0.0.1:4100', transport), store, window, undefined, options.jobSnapshotFor);
+  const session = new ProductSession(new ProductHttp('http://127.0.0.1:4100', transport), store, window,
+    options.displayNameFor ?? (() => null), options.jobSnapshotFor);
   return { session, store, requests, stored, window };
 }
 const one = (name: string) => [{ name, enabled: true }];
 afterEach(() => vi.useRealTimers());
+
+describe('authenticated product requests', () => {
+  it('avoids resolving a display name while completing a request', async () => {
+    const displayNameFor = vi.fn<(userId: string) => string | null>(() => '合成坐席');
+    const f = fixture({ displayNameFor });
+    const login = await f.session.login();
+    expect(login).toMatchObject({ signedIn: true, displayName: '合成坐席' });
+    displayNameFor.mockClear();
+
+    await expect(f.session.request(login.sessionEpoch, '/v1/access/settings')).resolves.toMatchObject({ status: 200 });
+    expect(f.requests).toContainEqual(expect.objectContaining({ path: '/v1/access/settings' }));
+    expect(displayNameFor).not.toHaveBeenCalled();
+
+    displayNameFor.mockReturnValueOnce('更新后的合成姓名').mockReturnValueOnce(null);
+    expect(f.session.view().displayName).toBe('更新后的合成姓名');
+    expect(f.session.view().displayName).toBe('坐席');
+  });
+
+  it('refuses a delayed response after switching accounts', async () => {
+    const identity = { ...user };
+    const f = fixture({ identity });
+    const first = await f.session.login();
+    let releaseResponse!: () => void;
+    vi.spyOn(f.session.http, 'request').mockImplementationOnce(() => new Promise(resolve => {
+      releaseResponse = () => resolve({ status: 200, value: { for: 'first account' } });
+    }));
+    const pending = f.session.request(first.sessionEpoch, '/v1/access/settings');
+    await f.session.logout();
+    identity.user_id = 'usr_synthetic_second';
+    const second = await f.session.login();
+    expect(second).toMatchObject({ signedIn: true, userId: identity.user_id });
+    releaseResponse();
+
+    await expect(pending).rejects.toMatchObject({ code: 'STALE' });
+    await expect(f.session.request(first.sessionEpoch, '/v1/access/settings')).rejects.toMatchObject({ code: 'STALE' });
+    expect(f.session.view()).toEqual(second);
+  });
+
+  it('refuses to dispatch after the session expires before its timer runs', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const login = await f.session.login();
+    vi.setSystemTime(new Date(f.stored.expires_at));
+
+    await expect(f.session.request(login.sessionEpoch, '/v1/access/settings')).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(f.requests.some(request => request.path === '/v1/access/settings')).toBe(false);
+    expect(f.session.view()).toMatchObject({ signedIn: false });
+  });
+
+  it('refuses a successful response after the session expires before its timer runs', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const login = await f.session.login();
+    let releaseResponse!: () => void;
+    vi.spyOn(f.session.http, 'request').mockImplementationOnce(() => new Promise(resolve => {
+      releaseResponse = () => resolve({ status: 200, value: {} });
+    }));
+    const pending = f.session.request(login.sessionEpoch, '/v1/access/settings');
+    vi.setSystemTime(new Date(f.stored.expires_at));
+    releaseResponse();
+
+    await expect(pending).rejects.toMatchObject({ code: 'STALE' });
+    expect(f.session.view()).toMatchObject({ signedIn: false });
+  });
+});
+
 describe('product session lifetime', () => {
   it('uses PKCE without projecting credentials and revokes repeat logout safely', async () => {
     const f = fixture(); const login = await f.session.login();

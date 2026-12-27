@@ -15,6 +15,7 @@ const config = Object.freeze({
   clientSecret: 'test-feishu-secret-material-0001',
   redirectUri: 'https://oauth.test.invalid/v1/auth/callback',
 });
+const tokenReceipt = { code: 0, token_type: 'Bearer', access_token: 'user-access-token' };
 const openId = 'ou_8f5c2a0000000001';
 
 function jsonResponse(body: unknown, url: string, status = 200) {
@@ -67,7 +68,7 @@ describe('feishu identity provider', () => {
           code: 'one-time-code',
           redirect_uri: config.redirectUri,
         });
-        return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+        return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       }
       if (url === FEISHU_USER_INFO_URL) {
         expect(init?.redirect).toBe('manual');
@@ -77,7 +78,7 @@ describe('feishu identity provider', () => {
       throw new Error(`unexpected ${url}`);
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider(config, fetchImpl);
-    expect(await provider.exchange('one-time-code')).toBe(openId);
+    expect(await provider.exchange('one-time-code')).toEqual({ openId });
     expect(persistOperatorDisplayName).toHaveBeenCalledWith(`usr_${openId}`, '合成姓名');
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     provider.close();
@@ -91,7 +92,7 @@ describe('feishu identity provider', () => {
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url === FEISHU_TOKEN_URL) {
-        return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+        return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       }
       if (url === FEISHU_USER_INFO_URL) {
         return jsonResponse({ code: 0, data: { open_id: openId, name: '合成姓名' } }, FEISHU_USER_INFO_URL);
@@ -100,7 +101,7 @@ describe('feishu identity provider', () => {
       throw new Error(`unexpected ${url}`);
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider({ ...config, observeJob: true }, fetchImpl);
-    expect(await provider.exchange('one-time-code')).toBe(openId);
+    expect(await provider.exchange('one-time-code')).toEqual({ openId });
     expect(jobForToken(token)).toBeNull();
     provider.close();
   });
@@ -110,18 +111,18 @@ describe('feishu identity provider', () => {
     bindSessionSubject(token, subjectHash(openId));
     const fetchFor = (title: string) => vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
-      if (url === FEISHU_TOKEN_URL) return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+      if (url === FEISHU_TOKEN_URL) return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       if (url === FEISHU_USER_INFO_URL) return jsonResponse({ code: 0, data: { open_id: openId, name: '合成姓名' } }, FEISHU_USER_INFO_URL);
       if (url.includes('tenant_access_token')) return jsonResponse({ code: 0, tenant_access_token: 'tenant-token' }, url);
       if (url.includes('/contact/v3/users/')) return jsonResponse({ code: 0, data: { user: { job_title: title } } }, url);
       throw new Error(`unexpected ${url}`);
     }) as unknown as typeof fetch;
     const matched = createFeishuIdentityProvider({ ...config, observeJob: true }, fetchFor('客服经理'));
-    expect(await matched.exchange('one-time-code')).toBe(openId);
+    expect(await matched.exchange('one-time-code')).toEqual({ openId });
     expect(jobForToken(token)?.title).toBe('客服经理');
     matched.close();
     const unknown = createFeishuIdentityProvider({ ...config, observeJob: true }, fetchFor('服务赋能师'));
-    expect(await unknown.exchange('one-time-code')).toBe(openId);
+    expect(await unknown.exchange('one-time-code')).toEqual({ openId });
     expect(jobForToken(token)?.title).toBe('服务赋能师');
     unknown.close();
   });
@@ -151,7 +152,7 @@ describe('feishu identity provider', () => {
   ])('fails closed when user_info does not yield a Feishu open_id', async (body) => {
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       if (String(input) === FEISHU_TOKEN_URL) {
-        return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+        return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       }
       return jsonResponse(body, FEISHU_USER_INFO_URL);
     }) as unknown as typeof fetch;
@@ -175,17 +176,19 @@ describe('feishu identity provider', () => {
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider(config, fetchImpl);
     try {
-      expect(await provider.exchange('one-time-code')).toBe(openId);
+      expect(await provider.exchange('one-time-code')).toEqual({ openId });
     } finally {
       provider.close();
     }
   });
 
-  it('rejects a Feishu response that settles on a non-Feishu host', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(
-      { code: 0, token_type: 'Bearer', access_token: 'user-access-token' },
-      'https://example.com/stolen',
-    )) as unknown as typeof fetch;
+  it.each([
+    'https://example.com/stolen',
+    'not a url',
+    '',
+    'http://open.feishu.cn/open-apis/authen/v2/oauth/token',
+  ])('rejects a token receipt with an invalid final URL %j', async url => {
+    const fetchImpl = vi.fn(async () => jsonResponse(tokenReceipt, url));
     const provider = createFeishuIdentityProvider(config, fetchImpl);
     try {
       await expect(provider.exchange('code')).rejects.toMatchObject({ reason: 'DEPENDENCY_UNAVAILABLE' });
@@ -197,7 +200,7 @@ describe('feishu identity provider', () => {
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       if (String(input) === FEISHU_TOKEN_URL) {
         return jsonResponse(
-          { code: 0, token_type: 'Bearer', access_token: 'user-access-token' },
+          tokenReceipt,
           'https://accounts.feishu.cn/open-apis/authen/v2/oauth/token',
         );
       }
@@ -205,40 +208,7 @@ describe('feishu identity provider', () => {
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider(config, fetchImpl);
     try {
-      expect(await provider.exchange('one-time-code')).toBe(openId);
-    } finally { provider.close(); }
-  });
-
-  it('rejects a Feishu response whose final URL cannot be parsed', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(
-      { code: 0, token_type: 'Bearer', access_token: 'user-access-token' },
-      'not a url',
-    )) as unknown as typeof fetch;
-    const provider = createFeishuIdentityProvider(config, fetchImpl);
-    try {
-      await expect(provider.exchange('code')).rejects.toMatchObject({ reason: 'DEPENDENCY_UNAVAILABLE' });
-    } finally { provider.close(); }
-  });
-
-  it('rejects a Feishu response with an empty URL', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(
-      { code: 0, token_type: 'Bearer', access_token: 'user-access-token' },
-      '',
-    )) as unknown as typeof fetch;
-    const provider = createFeishuIdentityProvider(config, fetchImpl);
-    try {
-      await expect(provider.exchange('code')).rejects.toMatchObject({ reason: 'DEPENDENCY_UNAVAILABLE' });
-    } finally { provider.close(); }
-  });
-
-  it('rejects a Feishu response that settles on http', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(
-      { code: 0, token_type: 'Bearer', access_token: 'user-access-token' },
-      'http://open.feishu.cn/open-apis/authen/v2/oauth/token',
-    )) as unknown as typeof fetch;
-    const provider = createFeishuIdentityProvider(config, fetchImpl);
-    try {
-      await expect(provider.exchange('code')).rejects.toMatchObject({ reason: 'DEPENDENCY_UNAVAILABLE' });
+      expect(await provider.exchange('one-time-code')).toEqual({ openId });
     } finally { provider.close(); }
   });
 
@@ -247,7 +217,7 @@ describe('feishu identity provider', () => {
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url === FEISHU_TOKEN_URL) {
-        return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+        return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       }
       if (url === FEISHU_USER_INFO_URL) {
         expect(init?.redirect).toBe('manual');
@@ -262,7 +232,7 @@ describe('feishu identity provider', () => {
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider(config, fetchImpl);
     try {
-      expect(await provider.exchange('one-time-code')).toBe(openId);
+      expect(await provider.exchange('one-time-code')).toEqual({ openId });
       expect(fetchImpl).toHaveBeenCalledTimes(3);
     } finally { provider.close(); }
   });
@@ -270,7 +240,7 @@ describe('feishu identity provider', () => {
   it('does not follow a user_info hop off Feishu', async () => {
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       if (String(input) === FEISHU_TOKEN_URL) {
-        return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+        return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       }
       return redirectResponse('https://example.com/stolen', FEISHU_USER_INFO_URL);
     }) as unknown as typeof fetch;
@@ -303,7 +273,7 @@ describe('feishu identity provider', () => {
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider(config, fetchImpl);
     try {
-      expect(await provider.exchange('one-time-code')).toBe(openId);
+      expect(await provider.exchange('one-time-code')).toEqual({ openId });
     } finally { provider.close(); }
   });
 
@@ -311,7 +281,7 @@ describe('feishu identity provider', () => {
     let userInfoCalls = 0;
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       if (String(input) === FEISHU_TOKEN_URL) {
-        return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+        return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       }
       userInfoCalls += 1;
       if (userInfoCalls === 1) {
@@ -323,7 +293,7 @@ describe('feishu identity provider', () => {
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider(config, fetchImpl);
     try {
-      expect(await provider.exchange('one-time-code')).toBe(openId);
+      expect(await provider.exchange('one-time-code')).toEqual({ openId });
       expect(userInfoCalls).toBe(2);
     } finally { provider.close(); }
   });
@@ -334,13 +304,13 @@ describe('feishu identity provider', () => {
     });
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       if (String(input) === FEISHU_TOKEN_URL) {
-        return jsonResponse({ code: 0, token_type: 'Bearer', access_token: 'user-access-token' }, FEISHU_TOKEN_URL);
+        return jsonResponse(tokenReceipt, FEISHU_TOKEN_URL);
       }
       return jsonResponse({ code: 0, data: { open_id: openId, name: '合成姓名' } }, FEISHU_USER_INFO_URL);
     }) as unknown as typeof fetch;
     const provider = createFeishuIdentityProvider(config, fetchImpl);
     try {
-      expect(await provider.exchange('one-time-code')).toBe(openId);
+      expect(await provider.exchange('one-time-code')).toEqual({ openId });
     } finally {
       persistOperatorDisplayName.mockReset();
       provider.close();

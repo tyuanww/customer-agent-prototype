@@ -1,6 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
 import {
   answerContentHash,
   matchingDenseRows,
@@ -14,7 +12,8 @@ import {
   type DenseVectorRow,
 } from '../shared/dense-retrieve.ts';
 import type { RetrievalScript } from '../shared/hybrid-retrieve.ts';
-import { assertOffRepoIndexPath, type RetrievalSnapshotItem } from './retrieval-index-store.ts';
+import { assertOffRepoIndexPath, desktopRepoRoot, writeIndexAtomically } from './retrieval-file.ts';
+import type { RetrievalSnapshotItem } from './retrieval-index-store.ts';
 import { EMBED_BATCH, minimaxEmbed, type EmbedKind } from './minimax-embed.ts';
 import { minimaxConfigured, type MinimaxChatOptions } from './minimax-chat.ts';
 import {
@@ -39,13 +38,6 @@ export type EmbedCatalogResult = Readonly<{
   wrote: boolean;
   dim: number | null;
 }>;
-
-function writeAtomic(path: string, body: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tempPath = `${path}.${process.pid}.tmp`;
-  writeFileSync(tempPath, body);
-  renameSync(tempPath, path);
-}
 
 export function loadDenseCatalog(
   path = runtimeStackReadPath('CUSTOMER_AGENT_EMBEDDING_INDEX', 'retrieval-embeddings.json'),
@@ -74,10 +66,6 @@ export function createDenseQueryRanker(
       return ranks.length > 0 ? ranks : null;
     },
   });
-}
-
-function desktopRepoRoot(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 }
 
 /** Re-reads the off-repo catalog so a background embed is visible on the next query. */
@@ -224,7 +212,7 @@ export async function embedRetrievalIndex(options: Readonly<{
         dim,
         rows: Object.freeze([...rows.values()]),
       });
-      writeAtomic(catalogPath, serializeDenseCatalog(catalog));
+      writeIndexAtomically(catalogPath, serializeDenseCatalog(catalog));
     }
     options.onBatch?.(Math.min(offset + batch.length, targets.length), targets.length, updated);
   }

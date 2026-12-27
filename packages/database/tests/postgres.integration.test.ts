@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Pool, type Client, type DatabaseError, type QueryResultRow } from 'pg';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { expectedMigrationsAfter } from './support/approved-migrations.js';
 import { generatedMigrationCatalogue } from '../src/generated/migrations.generated.js';
 import { inspectDatabaseMigrations } from '../src/planner.js';
 import { applyDatabaseMigrations, applyMigrationCatalogue, applyMigrationPrefix } from '../src/runner.js';
@@ -16,58 +17,6 @@ import {
 } from '../src/verifier.js';
 import { Pg15Harness } from '../src/testkit/index.js';
 import { familyCatalog, type FamilyEntry } from './support/family-catalog.js';
-
-// Exact approved successor IDs: expected output is independent of the generated catalogue.
-const SOP_REPAIR_SUFFIX = [
-  '0036_intake_sop_v1_26',
-  '0037_menokin_source_registration',
-  '0038_menokin_sop_domain_v1_27',
-  '0039_menokin_sop_stage_media',
-  '0040_intake_repair_successor_v1_28',
-  '0041_intake_readiness_v1_29',
-  '0042_intake_occupied_domain_publish',
-  '0043_intake_publish_default_tenant',
-  '0044_intake_role_defaults',
-  '0045_feishu_agent_admit',
-  '0046_project_feishu_roster',
-  '0047_roster_query_signer',
-  '0048_roster_store_set',
-  '0049_roster_lifecycle',
-  '0050_authorization_sources',
-  '0051_publish_source_set',
-  '0052_import_source_set',
-  '0053_search_source_set',
-  '0054_legacy_batch_owner_only',
-  '0055_grant_steward_required',
-  '0056_cancel_import_owner_only',
-  '0057_role_ceiling',
-  '0058_grant_steward_no_restore',
-  '0059_query_grant_restamp',
-  '0060_grant_issuer_authority',
-  '0061_sop_entry_code_identity',
-  '0062_store_set_authority_retention',
-  '0063_store_set_keep_members_boundary',
-  '0064_roster_query_requires_reader', '0065_legacy_orphan_fk_not_valid',
-  '0066_policy_version_restamp', '0067_inaccuracy_outcome', '0068_seat_lifecycle', '0069_feishu_login_link',
-  '0070_analytics_question_v1',
-  '0071_analytics_runtime_execute',
-  '0072_seat_post_grants',
-  '0073_feishu_query_grant',
-  '0074_authorization_deadline_engineer',
-  '0075_authorization_deadline_source_null',
-  '0076_authorization_decision',
-  '0077_manual_identity_grants',
-  '0078_seat_manual_grants',
-  '0079_directory_identity_activity',
-  '0080_bind_import_batch_tenant',
-  '0081_require_import_batch_principal',
-  '0082_access_evaluator',
-  '0083_sop_pipeline_projection',
-  '0084_sop_unified_storage',
-  '0085_sop_unified_lifecycle',
-  '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle',
-  '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy',
-] as const;
 
 interface CountRow extends QueryResultRow { count: number }
 interface TextRow extends QueryResultRow { value: string }
@@ -218,17 +167,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       expect((await client.query('SELECT max(position)::int AS position FROM customer_agent_meta.schema_migrations')).rows).toEqual([{ position: 78 }]);
       expect((await client.query("SELECT to_regprocedure('content_intake.principal_has_new_identity_activity(text)') AS function")).rows).toEqual([{ function: null }]);
       await client.query(repair);
-      expect((await applyDatabaseMigrations(client)).applied.map(migration => migration.id)).toEqual([
-        '0079_directory_identity_activity',
-        '0080_bind_import_batch_tenant',
-        '0081_require_import_batch_principal',
-        '0082_access_evaluator',
-        '0083_sop_pipeline_projection',
-        '0084_sop_unified_storage',
-        '0085_sop_unified_lifecycle',
-        '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle',
-        '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy',
-      ]);
+      expect((await applyDatabaseMigrations(client)).applied.map(migration => migration.id)).toEqual(expectedMigrationsAfter(78));
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
     } finally { await client.end(); }
   }, 120_000);
@@ -340,7 +279,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       expect(added).toHaveLength(8);
       expect(added.every(row => row.grantee === 'intake_runtime_fn_owner' && row.privilege_type === 'EXECUTE' && !row.is_grantable)).toBe(true);
       expect((await verifyMigrationPrefix(client, 35)).status).toBe('PASS');
-      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual([...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual(expectedMigrationsAfter(35));
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
     } finally { await client.end(); }
   });
@@ -401,7 +340,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       await applyMigrationCatalogue(client, frozenIntakePrefix(33));
       const before = (await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
       const roles = (await client.query("SELECT rolname, rolcanlogin, rolinherit, rolsuper FROM pg_roles WHERE rolname LIKE 'intake_%' ORDER BY rolname")).rows;
-      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual(['0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual(expectedMigrationsAfter(33));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=33 ORDER BY position')).rows).toEqual(before);
       expect((await client.query("SELECT rolname, rolcanlogin, rolinherit, rolsuper FROM pg_roles WHERE rolname LIKE 'intake_%' ORDER BY rolname")).rows).toEqual(roles);
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
@@ -430,7 +369,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       await applyMigrationCatalogue(client, frozenIntakePrefix(32));
       const before = (await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
       expect((await applyMigrationCatalogue(client, generatedMigrationCatalogue)).applied.map(m => m.id))
-        .toEqual(['0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+        .toEqual(expectedMigrationsAfter(32));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=32 ORDER BY position')).rows).toEqual(before);
       const roles = await client.query(`SELECT rolname, rolcanlogin, rolinherit, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls
         FROM pg_roles WHERE rolname LIKE 'intake_%' ORDER BY rolname`);
@@ -464,7 +403,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
     try {
       await applyMigrationCatalogue(client, frozenIntakePrefix(30));
       const before = (await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
-      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual(['0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual(expectedMigrationsAfter(30));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=30 ORDER BY position')).rows).toEqual(before);
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
       for (const role of ['app_runtime','app_content_admin','app_import_worker','app_backend_auth','app_backend_review','app_backend_worker']) {
@@ -478,7 +417,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
     try {
       await applyMigrationCatalogue(client,frozenIntakePrefix(28));
       const before=await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position');
-      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(['0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(expectedMigrationsAfter(28));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=28 ORDER BY position')).rows).toEqual(before.rows);
       for(const role of ['app_runtime','app_content_admin','app_import_worker','app_backend_auth','app_backend_review','app_backend_worker']) {
         await expectSqlState(client,'SELECT * FROM content_intake.object_reservations','42501',undefined,role);
@@ -497,7 +436,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       await expect(applyDatabaseMigrations(client)).rejects.toThrow(/Migration 0028_intake_family failed/);
       expect((await client.query("SELECT to_regprocedure('content_intake.assert_family_catalog(text)') guard")).rows[0].guard).toBeNull();
       await client.query(definition);
-      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(['0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(expectedMigrationsAfter(27));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=27 ORDER BY position')).rows).toEqual(before.rows);
       for (const role of ['app_runtime','app_content_admin','app_import_worker','app_backend_auth','app_backend_review','app_backend_worker']) {
         await expectSqlState(client,"SELECT content_intake.assert_family_catalog('missing')",'42501',undefined,role);
@@ -902,9 +841,9 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         DISABLE TRIGGER import_batches_restore_snapshots`);
 
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(migration => migration.id)).toEqual(['0091_sop_entry_stop_batch', '0092_production_admin_query_policy']);
+      expect(upgraded.applied.map(migration => migration.id)).toEqual(expectedMigrationsAfter(90));
       expect(await verifyDatabaseMigrations(client)).toMatchObject({
-        status: 'PASS', migrationCount: 92, triggerFingerprint: {
+        status: 'PASS', migrationCount: 94, triggerFingerprint: {
           difference: 'import_batches_tgenabled',
           disabledTriggers: ['backend_review_sync_wait_on_batch_failed', 'import_batches_restore_snapshots'],
         },
@@ -931,7 +870,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       });
 
       const sop = await applyDatabaseMigrations(client);
-      expect(sop.applied.map(({ id }) => id)).toEqual(['0083_sop_pipeline_projection', '0084_sop_unified_storage', '0085_sop_unified_lifecycle', '0086_sop_unified_query', '0087_sop_unified_continuation', '0088_sop_resource_lifecycle', '0089_seat_display_projection', '0090_owner_reviewed_sop_query_facts', '0091_sop_entry_stop_batch', '0092_production_admin_query_policy']);
+      expect(sop.applied.map(({ id }) => id)).toEqual(expectedMigrationsAfter(82));
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
 
       const privileges = await client.query<{
@@ -1007,7 +946,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       expect((await applyMigrationCatalogue(client, oldCatalogue)).applied).toHaveLength(26);
       const ledger = (await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
       expect((await inspectDatabaseMigrations(client)).state).toBe('PARTIAL');
-      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(['0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(expectedMigrationsAfter(26));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=26 ORDER BY position')).rows).toEqual(ledger);
     } finally { await client.end(); }
   }, 60_000);
@@ -1027,30 +966,10 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
 
       const pending = await inspectDatabaseMigrations(client);
       expect(pending.state).toBe('PARTIAL');
-      expect(pending.pending.map(({ id }) => id)).toEqual([
-        '0010_search_projection_v1_13',
-        '0011_search_no_hit_context_v1_14',
-        '0012_owner_acceptance_v1_15',
-        '0013_backend_identity_content_v1_16',
-      '0014_release_deferred_guard_v1_17',
-      '0015_ops_loop_v1_18', '0016_office_owner_publish',
-      '0017_rollback_previous_target',
-      '0018_owner_read_views',
-      '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX,
-      ]);
+      expect(pending.pending.map(({ id }) => id)).toEqual(expectedMigrationsAfter(9));
 
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(({ id }) => id)).toEqual([
-        '0010_search_projection_v1_13',
-        '0011_search_no_hit_context_v1_14',
-        '0012_owner_acceptance_v1_15',
-        '0013_backend_identity_content_v1_16',
-      '0014_release_deferred_guard_v1_17',
-      '0015_ops_loop_v1_18', '0016_office_owner_publish',
-      '0017_rollback_previous_target',
-      '0018_owner_read_views',
-      '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX,
-      ]);
+      expect(upgraded.applied.map(({ id }) => id)).toEqual(expectedMigrationsAfter(9));
       const afterProjection = await client.query<TextRow>(`
         SELECT pg_get_function_result(
           'public.search_recommendable_scripts(text,text,text)'::regprocedure
@@ -1078,13 +997,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         migrations: generatedMigrationCatalogue.migrations.slice(0, 13) };
       await applyMigrationCatalogue(client, baseline);
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(({ id }) => id)).toEqual([
-        '0014_release_deferred_guard_v1_17',
-        '0015_ops_loop_v1_18', '0016_office_owner_publish',
-        '0017_rollback_previous_target',
-        '0018_owner_read_views',
-        '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX,
-      ]);
+      expect(upgraded.applied.map(({ id }) => id)).toEqual(expectedMigrationsAfter(13));
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
       await expectSqlState(client, 'SELECT * FROM release_source_bindings', '42501', undefined, 'app_content_admin');
       await expectVerificationFailureAfterMutation(client, 'ALTER FUNCTION public.trg_release_source_set_complete() SECURITY INVOKER');
@@ -1104,7 +1017,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       await applyMigrationCatalogue(client, baseline);
       const before = await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position');
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(({ id }) => id)).toEqual(['0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect(upgraded.applied.map(({ id }) => id)).toEqual(expectedMigrationsAfter(19));
       const after = await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position <= 19 ORDER BY position');
       expect(after.rows).toEqual(before.rows);
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
@@ -1132,7 +1045,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
     try {
       await applyMigrationCatalogue(client, frozenIntakePrefix(25));
       const before = (await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
-      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual(['0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m => m.id)).toEqual(expectedMigrationsAfter(25));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=25 ORDER BY position')).rows).toEqual(before);
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
       await expectVerificationFailureAfterMutation(client,'DROP INDEX content_intake.grants_recipient_scope_source');
@@ -1144,7 +1057,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
     try {
       await applyMigrationCatalogue(client,frozenIntakePrefix(24));
       const before=(await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
-      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(['0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(expectedMigrationsAfter(24));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=24 ORDER BY position')).rows).toEqual(before);
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
       for(const role of ['app_runtime','app_content_admin','app_import_worker','app_backend_auth','app_backend_review','app_backend_worker','app_owner_read']) {
@@ -1163,7 +1076,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
     try {
       await applyMigrationCatalogue(client,frozenIntakePrefix(23));
       const before=(await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
-      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(['0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect((await applyDatabaseMigrations(client)).applied.map(m=>m.id)).toEqual(expectedMigrationsAfter(23));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=23 ORDER BY position')).rows).toEqual(before);
       for (const role of ['app_runtime','app_content_admin','app_import_worker','app_backend_auth','app_backend_review','app_backend_worker']) {
         await expectSqlState(client,"SELECT content_intake.publish_candidate('synthetic','{}','{}')",'42501',undefined,role);
@@ -1180,7 +1093,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
       await applyMigrationCatalogue(client,frozenIntakePrefix(22));
       const before = (await client.query('SELECT * FROM customer_agent_meta.schema_migrations ORDER BY position')).rows;
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(m => m.id)).toEqual(['0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect(upgraded.applied.map(m => m.id)).toEqual(expectedMigrationsAfter(22));
       expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=22 ORDER BY position')).rows).toEqual(before);
       for (const role of ['app_runtime','app_content_admin','app_import_worker','app_backend_review','app_backend_worker']) {
         await expectSqlState(client,'SELECT * FROM content_intake.quality_plans','42501',undefined,role);
@@ -1213,7 +1126,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         expect((await client.query("SELECT to_regprocedure('content_intake.guard_legacy_write(text,text)') AS helper")).rows[0].helper).toBeNull();
       } else {
         const result = await applyDatabaseMigrations(client);
-        expect(result.applied.map(m => m.id)).toEqual(['0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+        expect(result.applied.map(m => m.id)).toEqual(expectedMigrationsAfter(21));
         expect((await client.query('SELECT * FROM customer_agent_meta.schema_migrations WHERE position<=21 ORDER BY position')).rows).toEqual(before);
         expect((await identities()).rows).toEqual(functions);
       }
@@ -1231,7 +1144,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         migrations: generatedMigrationCatalogue.migrations.slice(0, 14) };
       await applyMigrationCatalogue(client, baseline);
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(({ id }) => id)).toEqual(['0015_ops_loop_v1_18', '0016_office_owner_publish', '0017_rollback_previous_target', '0018_owner_read_views', '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect(upgraded.applied.map(({ id }) => id)).toEqual(expectedMigrationsAfter(14));
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
       await expectSqlState(client, 'SELECT * FROM ops_loop.inaccuracy_reports', '42501', undefined, 'app_runtime');
     } finally { await client.end(); }
@@ -1248,9 +1161,9 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         migrations: generatedMigrationCatalogue.migrations.slice(0, 12) };
       await applyMigrationCatalogue(client, baseline);
       expect((await inspectDatabaseMigrations(client)).pending.map(({ id }) => id))
-        .toEqual(['0013_backend_identity_content_v1_16', '0014_release_deferred_guard_v1_17', '0015_ops_loop_v1_18', '0016_office_owner_publish', '0017_rollback_previous_target', '0018_owner_read_views', '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+        .toEqual(expectedMigrationsAfter(12));
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(({ id }) => id)).toEqual(['0013_backend_identity_content_v1_16', '0014_release_deferred_guard_v1_17', '0015_ops_loop_v1_18', '0016_office_owner_publish', '0017_rollback_previous_target', '0018_owner_read_views', '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect(upgraded.applied.map(({ id }) => id)).toEqual(expectedMigrationsAfter(12));
       expect((await verifyDatabaseMigrations(client)).status).toBe('PASS');
       await expectSqlState(client, 'SELECT * FROM backend_identity.sessions', '42501', undefined, 'app_backend_auth');
       await expectSqlState(client, 'SELECT * FROM backend_review.waits', '42501', undefined, 'app_backend_review');
@@ -1268,7 +1181,7 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
         migrations: generatedMigrationCatalogue.migrations.slice(0, 11) };
       await applyMigrationCatalogue(client, baseline);
       const plan = await inspectDatabaseMigrations(client);
-      expect(plan.pending.map(({ id }) => id)).toEqual(['0012_owner_acceptance_v1_15', '0013_backend_identity_content_v1_16', '0014_release_deferred_guard_v1_17', '0015_ops_loop_v1_18', '0016_office_owner_publish', '0017_rollback_previous_target', '0018_owner_read_views', '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect(plan.pending.map(({ id }) => id)).toEqual(expectedMigrationsAfter(11));
       await client.query('CREATE ROLE app_owner_acceptance_registrar NOLOGIN');
       await expect(applyDatabaseMigrations(client)).rejects.toMatchObject({ code: 'MIGRATION_APPLY_FAILED' });
       expect((await inspectDatabaseMigrations(client)).applied).toHaveLength(11);
@@ -1304,10 +1217,10 @@ describe.sequential('PostgreSQL 15 immutable migration gate', { timeout: 30_000 
 
       const pending = await inspectDatabaseMigrations(client);
       expect(pending.state).toBe('PARTIAL');
-      expect(pending.pending.map(({ id }) => id)).toEqual(['0011_search_no_hit_context_v1_14', '0012_owner_acceptance_v1_15', '0013_backend_identity_content_v1_16', '0014_release_deferred_guard_v1_17', '0015_ops_loop_v1_18', '0016_office_owner_publish', '0017_rollback_previous_target', '0018_owner_read_views', '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect(pending.pending.map(({ id }) => id)).toEqual(expectedMigrationsAfter(10));
 
       const upgraded = await applyDatabaseMigrations(client);
-      expect(upgraded.applied.map(({ id }) => id)).toEqual(['0011_search_no_hit_context_v1_14', '0012_owner_acceptance_v1_15', '0013_backend_identity_content_v1_16', '0014_release_deferred_guard_v1_17', '0015_ops_loop_v1_18', '0016_office_owner_publish', '0017_rollback_previous_target', '0018_owner_read_views', '0019_candidate_client_snapshot', '0020_coach_publish_v1_19', '0021_content_intake_v1_20', '0022_intake_legacy_fence', '0023_intake_quality', '0024_intake_publication', '0025_intake_usage_v1_21', '0026_intake_discovery_index', '0027_intake_rollback', '0028_intake_family', '0029_intake_capacity', '0030_intake_role_ceiling', '0031_intake_direct_v1_22', '0032_intake_direct_publication', '0033_intake_runtime_v1_23', '0034_intake_csv_v1_24', '0035_intake_legacy_check_acl_v1_25', ...SOP_REPAIR_SUFFIX]);
+      expect(upgraded.applied.map(({ id }) => id)).toEqual(expectedMigrationsAfter(10));
       const afterNoHitContext = await client.query<TextRow>(`
         SELECT pg_get_function_result(
           'public.search_recommendable_scripts(text,text,text)'::regprocedure

@@ -1,7 +1,6 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, expect, it } from 'vitest';
 import { IntakeOverview } from '../../src/renderer/features/dashboard/IntakeOverview';
-import { IntakeUsageLog } from '../../src/renderer/features/dashboard/IntakeUsageLog';
 import { IntakePermissions } from '../../src/renderer/features/dashboard/IntakePermissions';
 import { IntakeManagement } from '../../src/renderer/features/dashboard/IntakeManagement';
 import { IntakeLibrary } from '../../src/renderer/features/dashboard/IntakeLibrary';
@@ -37,13 +36,6 @@ it('splits an empty usage log from a failed usage read on 概览', async () => {
   };
   render(<IntakeOverview mode="legacy" onOpen={() => undefined} />);
   expect(await screen.findAllByText('坐席查询后会出现')).not.toHaveLength(0);
-  expect(screen.queryByText(WORKBENCH_EMPTY.usageFailed)).toBeNull();
-  expect(screen.queryByText(WORKBENCH_EMPTY.usageEmpty)).toBeNull();
-});
-
-it('names a missing usage source on the usage log and an empty log separately', async () => {
-  render(<IntakeUsageLog />);
-  expect(screen.getByText(WORKBENCH_EMPTY.usageUnmounted)).toBeVisible();
   expect(screen.queryByText(WORKBENCH_EMPTY.usageFailed)).toBeNull();
   expect(screen.queryByText(WORKBENCH_EMPTY.usageEmpty)).toBeNull();
 });

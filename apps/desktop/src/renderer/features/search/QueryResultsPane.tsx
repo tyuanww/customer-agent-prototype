@@ -18,6 +18,8 @@ type QueryResultsPaneProps = {
     event: IntakeSopCandidatesEvent | null;
     manualEntry: ReactNode;
     manualError?: string;
+    emptyScope: boolean;
+    onClearFilters?: () => void;
     onLayoutChange: () => void;
     onEditQuestion: () => void;
   };
@@ -111,10 +113,13 @@ export function QueryResultsPane({
             {phase === 'EMPTY' && intake ? (
               <div ref={statusBannerRef} className="status-banner intake-faq-empty" data-testid={hasCandidates || candidateStatus ? undefined : 'no-hit'}>
                 <strong role="status">
-                  {hasCandidates ? '没有匹配的 FAQ 话术，可从上方选择流程办理。'
+                  {intake.emptyScope ? '当前查询范围内没有可用话术'
+                    : hasCandidates ? '没有匹配的 FAQ 话术，可从上方选择流程办理。'
                     : candidateStatus ? '没有匹配的 FAQ 话术。' : '没找到可用话术'}
                 </strong>
-                <Button className="retry-btn" onClick={intake.onEditQuestion}>修改问句</Button>
+                {!intake.emptyScope ? <Button className="retry-btn" onClick={intake.onEditQuestion}>修改问句</Button>
+                  : intake.onClearFilters ? <Button className="retry-btn" onClick={intake.onClearFilters}>清除话术筛选</Button>
+                    : <span>请查看查询范围。</span>}
                 {contactWording}
               </div>
             ) : null}

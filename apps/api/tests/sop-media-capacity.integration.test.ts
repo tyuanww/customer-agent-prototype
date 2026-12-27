@@ -16,6 +16,7 @@ import { createIntakePurposePool, type IntakePurposePool } from '../src/content-
 import { mediaObjectId } from '../src/content-intake/linked-preview.js';
 import { createSopMediaLifecycle, attachmentDescriptor } from '../experiments/sop-row-deletion/media-lifecycle.js';
 import { createTrustedSopStage } from '../experiments/sop-row-deletion/trusted-stage.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { seedIntakeSyntheticHost } from './support/intake-synthetic-seed.js';
 
 const enabled = process.env.CUSTOMER_AGENT_API_PG15_INTEGRATION === '1';
@@ -146,14 +147,11 @@ describe.skipIf(!enabled)('Versioned SOP media capacity and purpose boundaries o
     const before = await charged(); let lost = false;
     const uncertain: IntakePool = { async connect() {
       const client = await business.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, parameters?: unknown[]) => {
-          const result = await target.query(sql, parameters);
-          if (sql === 'COMMIT' && !lost) { lost = true; throw new Error('synthetic lost COMMIT acknowledgment'); }
-          return result;
-        };
-        const member = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (sql === 'COMMIT' && !lost) { lost = true; throw new Error('synthetic lost COMMIT acknowledgment'); }
+        return result;
+      });
     } };
     const first = await createSopMediaLifecycle(createIntakeTransactions(uncertain, report), store).persist(actor(), jobId, 'source-sop', png, 'image/png');
     expect(first).toMatchObject({ ok: false, commit: 'unknown', reason: 'COMMIT_UNKNOWN' });
@@ -195,24 +193,21 @@ describe.skipIf(!enabled)('Versioned SOP media capacity and purpose boundaries o
     const commits: string[][] = [];
     const gated: IntakePool = { async connect() {
       const client = await business.connect();
-      return new Proxy(client, { get(target, property) {
-        if (property === 'query') return async (sql: string, parameters?: unknown[]) => {
-          const result = await target.query(sql, parameters);
-          if (!delayed && sql.startsWith(`SELECT content_intake.${phase}_sop_media_payload(`)) {
-            delayed = true;
-            // Real clock progression after the actual function returned. Neither
-            // its result nor authorization reads are replaced by a test double.
-            await admin.query(`SELECT pg_sleep(greatest(0,extract(epoch FROM expires_at-clock_timestamp()))+0.05)
+      return interceptQuery(client, async (sql, run) => {
+        const result = await run();
+        if (!delayed && sql.startsWith(`SELECT content_intake.${phase}_sop_media_payload(`)) {
+          delayed = true;
+          // Real clock progression after the actual function returned. Neither
+          // its result nor authorization reads are replaced by a test double.
+          await admin.query(`SELECT pg_sleep(greatest(0,extract(epoch FROM expires_at-clock_timestamp()))+0.05)
               FROM content_intake.grants WHERE grant_id='capacity-short-grant'`);
-            expect((await admin.query(`SELECT expires_at<=clock_timestamp() expired FROM content_intake.grants
+          expect((await admin.query(`SELECT expires_at<=clock_timestamp() expired FROM content_intake.grants
               WHERE grant_id='capacity-short-grant'`)).rows[0].expired).toBe(true);
-          }
-          if (sql === 'COMMIT' && delayed) commits.push((await admin.query(`SELECT state FROM content_intake.object_reservations
+        }
+        if (sql === 'COMMIT' && delayed) commits.push((await admin.query(`SELECT state FROM content_intake.object_reservations
             WHERE purpose='sop-media' ORDER BY object_id`)).rows.map(r => r.state));
-          return result;
-        };
-        const member = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-      } });
+        return result;
+      });
     } };
     const result = await createSopMediaLifecycle(createIntakeTransactions(gated, report), store)
       .persist(actor(), jobId, 'source-sop', png, 'image/png');

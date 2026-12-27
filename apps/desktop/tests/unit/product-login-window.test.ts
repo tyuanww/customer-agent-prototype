@@ -182,6 +182,18 @@ describe('createLoginWindow', () => {
     await closed;
   });
 
+  it('refuses Feishu before authorization in an account-only window', async () => {
+    const authorizeLogin = vi.fn(async () => authorize);
+    const { choose, opened, cancel } = openWindow({ loginMode: 'account' }, authorizeLogin);
+    const closed = expect(opened).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(await choose()).toEqual({ ok: false, code: 'UNAVAILABLE' });
+    expect(authorizeLogin).not.toHaveBeenCalled();
+    expect(mocks.shell.openExternal).not.toHaveBeenCalled();
+    expect(mocks.loadURL.mock.calls[0]?.[0]).toContain('loginMode=account');
+    await cancel();
+    await closed;
+  });
+
   it('opens Feishu in the system browser and never loads the provider in the chooser window', async () => {
     const openExternal = vi.fn(async () => undefined);
     const { opened, choose } = openWindow({ openExternal });
@@ -522,8 +534,11 @@ describe('createLoginWindow', () => {
     mocks.windowInstance.once.mockImplementation((event: string, handler: () => void) => {
       closed.set(event, handler);
     });
-    openWindow();
+    const beforeShow = vi.fn();
+    openWindow({ beforeShow });
     await vi.waitFor(() => expect(mocks.windowInstance.show).toHaveBeenCalledOnce());
+    expect(beforeShow).toHaveBeenCalledWith(previous);
+    expect(beforeShow).toHaveBeenCalledBefore(mocks.windowInstance.show);
     expect(mocks.BrowserWindow).toHaveBeenCalledWith(expect.objectContaining({
       acceptFirstMouse: true, show: false, title: '登录',
     }));

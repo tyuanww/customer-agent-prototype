@@ -9,6 +9,7 @@
  * Stays in apps/api. Profile names, Feishu app-id shape, and the callback path
  * are this product's identity contract.
  */
+import { loopbackService } from '@customer-agent/unified-contracts/runtime-ports';
 import {
   exactEnvironmentValue,
   issue,
@@ -88,16 +89,7 @@ export function parseAuthMode(
 }
 
 export function parseLoopbackIdentityOrigin(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port
-      || Number(url.port) < 1024 || url.username || url.password || url.pathname !== '/'
-      || url.search || url.hash) return undefined;
-    return url.origin;
-  } catch {
-    return undefined;
-  }
+  return loopbackService(raw)?.origin;
 }
 
 export function parseFeishuProviderConfig(

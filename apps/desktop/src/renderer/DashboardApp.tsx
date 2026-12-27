@@ -1,24 +1,15 @@
 import { Avatar, Button, Dropdown } from 'antd';
 import { LockOutlined, LogoutOutlined, UserOutlined } from '@ant-design/icons';
 import {
-  intakeDestinationItem,
-  intakeSidebarItems,
-  readIntakePreviewPage,
-  renderIntakeDestinations,
+  visibleIntakeDestinations,
   type IntakeDestination,
-  type IntakeSidebarItem,
-} from './features/dashboard/intake-destinations';
+} from './features/dashboard/intake-destination-rows';
+import { readIntakePreviewPage, rememberPreviewPage, renderIntakeDestinations } from './features/dashboard/intake-destinations';
 import { type DashboardContentRole } from '../shared/dashboard-content';
 import { DISPLAY_SEPARATOR } from '../shared/display-separator';
 import { type SessionJobView } from '../shared/product-session';
 import type { WorkbenchMode } from '../shared/workbench-mode';
-import {
-  canManageAccounts,
-  canOpenSettings,
-  canUploadSop,
-  canViewGrantSettings,
-  type PageUseSnapshot,
-} from '../shared/page-use';
+import { canManageAccounts, canOpenSettings, type PageUseSnapshot } from '../shared/page-use';
 import {
   useCallback,
   useMemo,
@@ -30,7 +21,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { DashboardBrandFox } from './components/DashboardBrandFox';
-import { DashboardChromeIcon, DashboardNavIcon, type DashboardNavIconId } from './features/dashboard/DashboardIcons';
+import { DashboardChromeIcon, DashboardNavIcon } from './features/dashboard/DashboardIcons';
 import { DashboardThemeMenu } from './features/dashboard/DashboardThemeMenu';
 import { SeatSelfPasswordDialog } from './features/dashboard/SeatSelfPasswordDialog';
 import { DashboardOperationStatus } from './features/dashboard/DashboardOperationStatus';
@@ -70,28 +61,6 @@ import './styles/radix-palette.css';
 import './styles/workbench-tokens.css';
 import './styles/workbench-shell.css';
 
-function lastGroupIndex(item: IntakeSidebarItem, items: readonly IntakeSidebarItem[]): number {
-  return items.findIndex((candidate) => candidate.group === item.group);
-}
-
-function sidebarIcon(id: IntakeDestination): DashboardNavIconId {
-  return id;
-}
-
-function rememberPreviewPage(id: IntakeDestination) {
-  const location = window.location;
-  const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
-  if (!local || new URLSearchParams(location.search).get('preview') !== 'intake') return;
-  const url = new URL(location.href);
-  url.searchParams.set('page', id);
-  history.replaceState(history.state, '', `${url.pathname}${url.search}${url.hash}`);
-}
-
-function nextSidebarDestination(active: IntakeDestination, delta: number, items: readonly IntakeSidebarItem[]): IntakeDestination {
-  const index = items.findIndex((item) => item.id === active);
-  return items[(index + delta + items.length) % items.length].id;
-}
-
 type NavTooltipState = {
   key: string;
   label: string;
@@ -100,23 +69,24 @@ type NavTooltipState = {
   visible: boolean;
 };
 
-export function DashboardApp() {
-  return <DashboardWorkspace />;
-}
-
 function usePageUse(): PageUseSnapshot {
   const [snapshot, setSnapshot] = useState<PageUseSnapshot>({ phase: 'signed-out' });
   useEffect(() => {
     const api = window.dashboardPageUse;
     if (!api) return undefined;
     let live = true;
-    void api.current().then((next) => {
-      if (live) setSnapshot(next);
-    }).catch(() => {
-      if (live) setSnapshot({ phase: 'signed-out' });
-    });
+    let awaitingInitial = true;
     const stop = api.onChanged((next) => {
+      awaitingInitial = false;
       if (live) setSnapshot(next);
+    });
+    queueMicrotask(() => {
+      if (!live || !awaitingInitial) return;
+      void api.current().then((next) => {
+        if (live && awaitingInitial) setSnapshot(next);
+      }).catch(() => {
+        if (live && awaitingInitial) setSnapshot({ phase: 'signed-out' });
+      });
     });
     return () => {
       live = false;
@@ -126,7 +96,7 @@ function usePageUse(): PageUseSnapshot {
   return snapshot;
 }
 
-function DashboardWorkspace() {
+export function DashboardApp() {
   const snapshot = usePageUse();
   const [workbenchMode, setWorkbenchMode] = useState<WorkbenchMode | null>(null);
   const [workbenchStatus, setWorkbenchStatus] = useState<'pending' | 'ready' | 'error'>(() => window.dashboardWorkbench ? 'pending' : 'ready');
@@ -140,9 +110,9 @@ function DashboardWorkspace() {
       return () => { alive = false; };
     }
     setWorkbenchStatus('pending');
-    void Promise.resolve().then(() => api.mode()).then(reply => {
+    void Promise.resolve().then(() => alive ? api.mode() : undefined).then(reply => {
       if (!alive) return;
-      if (reply.ok) {
+      if (reply?.ok) {
         setWorkbenchMode(reply);
         setWorkbenchStatus('ready');
       } else {
@@ -157,10 +127,9 @@ function DashboardWorkspace() {
     });
     return () => { alive = false; };
   }, [workbenchAttempt]);
-  const settingsOpen = canOpenSettings(snapshot);
-  const grantAllowed = canViewGrantSettings(snapshot);
+  const settings = snapshot.phase === 'ready' ? snapshot.settings : undefined;
+  const grantGate = settings?.grants.state === 'open' ? settings.grants : null;
   const accountAllowed = canManageAccounts(snapshot);
-  const sopUpload = canUploadSop(snapshot);
   const [sessionJob, setSessionJob] = useState<SessionJobView | null>(null);
   const [sessionName, setSessionName] = useState<string | null>(null);
   const [passwordAvailable, setPasswordAvailable] = useState(false);
@@ -174,6 +143,7 @@ function DashboardWorkspace() {
     () => (window.dashboardContent === undefined ? 'ready' : 'pending'),
   );
   const jobKnown = sessionPhase === 'ready';
+  const settingsOpen = jobKnown && canOpenSettings(snapshot);
   const [contentSignedIn, setContentSignedIn] = useState<boolean | null>(null);
   const modernWorkbench = workbenchMode !== null && workbenchMode.kind !== 'legacy';
   const remoteSopEntry = workbenchMode?.kind === 'product-remote' && workbenchMode.manualSopEntry;
@@ -186,8 +156,11 @@ function DashboardWorkspace() {
   const sessionKey = !jobKnown || contentSignedIn !== true
     ? 'signed-out'
     : `${contentRole ?? 'none'}:${sessionJob?.status === 'resolved' ? sessionJob.title : sessionJob?.status ?? 'missing'}`;
-  const navItems = intakeSidebarItems(settingsOpen, seatLibraryOnly, jobKnown && contentSignedIn !== false);
+  const visibleRows = visibleIntakeDestinations({ settingsOpen, staffAccess: jobKnown && !seatLibraryOnly });
   const [active, setActive] = useState<IntakeDestination>(() => readIntakePreviewPage(window.location, settingsOpen));
+  const activeIndex = visibleRows.findIndex((row) => row.id === active);
+  const activeRow = visibleRows[activeIndex];
+  const firstRow = visibleRows[0];
   const [backStack, setBackStack] = useState<IntakeDestination[]>([]);
   const [todoCount, setTodoCount] = useState<number | null>(null);
   const [navPhase, setNavPhase] = useState<DashboardNavPhase>('expanded');
@@ -229,24 +202,14 @@ function DashboardWorkspace() {
     setActive(previous);
   };
   useLayoutEffect(() => {
-    if (!jobKnown) return;
-    if (navItems.some((item) => item.id === active)) return;
-    const next = navItems[0]?.id;
-    if (next) setActive(next);
-  }, [jobKnown, navItems, active]);
+    if (jobKnown && !activeRow && firstRow) setActive(firstRow.id);
+  }, [jobKnown, activeRow, firstRow]);
   useLayoutEffect(() => {
-    if (!settingsOpen) return;
-    const requested = new URLSearchParams(window.location.search).get('page');
-    if (requested !== 'settings' && requested !== 'permissions') return;
+    if (readIntakePreviewPage(window.location, settingsOpen) !== 'settings') return;
     setActive((current) => (current === 'overview' ? 'settings' : current));
   }, [settingsOpen]);
   const iconAnchorOffset = dashboardNavIconAnchorOffset(chromeMode);
   navPhaseRef.current = navPhase;
-  const activeItem = useMemo(
-    () => navItems.find((item) => item.id === active) ?? intakeDestinationItem(active),
-    [active, navItems],
-  );
-
   useLayoutEffect(() => {
     if (contentRef.current) contentRef.current.scrollTop = 0;
   }, [active]);
@@ -311,7 +274,10 @@ function DashboardWorkspace() {
         applySignedOut();
       });
     };
-    load();
+    const initialEpoch = sessionEpoch.current;
+    queueMicrotask(() => {
+      if (live && initialEpoch === sessionEpoch.current) load();
+    });
     window.addEventListener('focus', load);
     const stopSession = api.onSessionChanged?.((epoch) => {
       if (epoch !== undefined && epoch !== productSessionEpoch.current) {
@@ -652,21 +618,18 @@ function DashboardWorkspace() {
     return () => media.removeEventListener('change', settleIfReduced);
   }, []);
 
-  const move = (delta: number) => {
-    const nextId = nextSidebarDestination(active, delta, navItems);
-    selectNav(nextId);
-    window.requestAnimationFrame(() => {
-      document.getElementById(`dash-nav-${nextId}`)?.focus();
-    });
-  };
-
-  const focusModule = (moduleId: IntakeDestination) => {
+  const selectAndFocus = (moduleId: IntakeDestination) => {
+    selectNav(moduleId);
     window.requestAnimationFrame(() => {
       document.getElementById(`dash-nav-${moduleId}`)?.focus();
     });
   };
 
-  let lastGroup: string | null = null;
+  const move = (delta: number) => {
+    const index = (activeIndex + delta + visibleRows.length) % visibleRows.length;
+    selectAndFocus(visibleRows[index].id);
+  };
+
   const liveStructureWidth = navSettlingPreviewRef.current
     ? navPreviewWidthRef.current
     : stableRenderedWidth(navPhase, navWidth);
@@ -758,14 +721,13 @@ function DashboardWorkspace() {
           aria-label="工作台功能"
           aria-orientation="vertical"
         >
-          {navItems.map((item) => {
-            const selected = item.id === active;
+          {visibleRows.map((item, index) => {
+            const selected = item === activeRow;
             const status = item.id === 'sop' ? sopStatus : null;
-            const showGroup = item.group !== lastGroup;
-            lastGroup = item.group;
+            const showGap = index > 0 && item.group !== visibleRows[index - 1].group;
             return (
               <div className="dashboard-nav-item" key={item.id}>
-                {showGroup && lastGroupIndex(item, navItems) > 0 ? <span className="dashboard-nav-gap" aria-hidden="true" /> : null}
+                {showGap ? <span className="dashboard-nav-gap" aria-hidden="true" /> : null}
                 <Button
                   id={`dash-nav-${item.id}`}
                   htmlType="button"
@@ -815,19 +777,15 @@ function DashboardWorkspace() {
                     }
                     if (event.key === 'Home') {
                       event.preventDefault();
-                      const first = navItems[0].id;
-                      selectNav(first);
-                      focusModule(first);
+                      selectAndFocus(firstRow.id);
                     }
                     if (event.key === 'End') {
                       event.preventDefault();
-                      const last = navItems[navItems.length - 1].id;
-                      selectNav(last);
-                      focusModule(last);
+                      selectAndFocus(visibleRows[visibleRows.length - 1].id);
                     }
                   }}
                 >
-                  <span className="dashboard-nav-icon"><DashboardNavIcon id={sidebarIcon(item.id)} /></span>
+                  <span className="dashboard-nav-icon"><DashboardNavIcon id={item.id} /></span>
                   <span className="dashboard-nav-label">
                     {item.label}
                     {status ? <span id="dashboard-nav-sop-status" className="dashboard-nav-status">{status}</span> : null}
@@ -895,7 +853,7 @@ function DashboardWorkspace() {
           <div className="dashboard-page-context">
             <p className="intake-crumb">
               {backStack.length > 0 ? <Button htmlType="button" autoInsertSpace={false} className="intake-back dashboard-no-drag" aria-label="返回" onClick={goBack}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6" /></svg></Button> : null}
-              <strong>{sessionPhase === 'pending' ? '正在确认' : sessionPhase === 'signed-out' ? '请先登录' : activeItem.label}</strong>
+              <strong>{sessionPhase === 'pending' ? '正在确认' : sessionPhase === 'signed-out' ? '请先登录' : (activeRow ?? firstRow).label}</strong>
             </p>
             {sessionJob?.notice ? <p role="status" data-testid="permission-notice">{sessionJob.notice}</p> : null}
           </div>
@@ -908,25 +866,24 @@ function DashboardWorkspace() {
           ref={contentRef}
           className="dashboard-content"
           role="tabpanel"
-          aria-labelledby={navItems.some((item) => item.id === active) ? `dash-nav-${active}` : undefined}
+          aria-labelledby={activeRow ? `dash-nav-${activeRow.id}` : undefined}
           data-testid="dashboard-content"
           data-active-module={active}
         >
           <DashboardOperationStatus />
           {renderIntakeDestinations({
             active,
-            canViewGrantSettings: grantAllowed,
+            visibleRows,
+            grantGate,
             canManageAccounts: accountAllowed,
-            canUploadSop: sopUpload,
+            sopPage: snapshot.phase === 'ready' ? snapshot : undefined,
             seatLibraryOnly,
-            jobKnown,
-            jobPending: sessionPhase === 'pending',
+            sessionPhase,
             sessionKey,
             workbenchMode: workbenchMode?.kind ?? null,
             showManualSopHint,
             workbenchStatus,
             onRetryWorkbench: () => setWorkbenchAttempt(value => value + 1),
-            snapshot,
             onOpen: jump,
             onTodoCount: setTodoCount,
           })}

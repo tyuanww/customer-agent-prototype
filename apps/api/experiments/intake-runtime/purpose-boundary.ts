@@ -3,7 +3,7 @@ import type { PoolClient } from 'pg';
 import { ContractValidationError, parseContractSchema } from '@customer-agent/contracts';
 import type { AuthenticatedUser } from '../../src/auth-service.js';
 import { canonical, digest } from '../../src/content-intake/material.js';
-import { contentEntryAppliesSql } from '../../src/content-intake/usage.js';
+import { contentDeadlineSql } from '../../src/content-intake/usage-sql.js';
 import { authorize, source } from '../../src/content-intake/authority.js';
 import {
   clock, IntakeRejection, principal, requireFresh,
@@ -28,16 +28,6 @@ type ScopeRow = {
   generation: string; mode_version: string; mode: string; until: Date | null;
 };
 type UsageRequest = { shopId: string; contextGeneration: number; productIds: string[]; scenarioIds: string[]; releaseId: string | null };
-
-const entries = `WITH materials AS MATERIALIZED (
-  SELECT c.source_id,c.candidate_id,c.version,c.material FROM content_intake.candidate_versions c
-  WHERE c.source_id=ANY($2::text[]) AND EXISTS (SELECT 1 FROM content_intake.release_lineage l
-    WHERE l.release_id=$1 AND l.candidate_id=c.candidate_id AND l.candidate_version=c.version)),
-  expanded AS MATERIALIZED (SELECT c.source_id,c.candidate_id,c.version,e FROM materials c
-    CROSS JOIN LATERAL jsonb_array_elements(c.material->'entries') e)
-  SELECT l.source_id,l.business_entry_id,e FROM expanded c JOIN content_intake.release_lineage l
-    ON l.release_id=$1 AND l.source_id=c.source_id AND l.candidate_id=c.candidate_id
-    AND l.candidate_version=c.version AND l.business_entry_id=c.e->>'businessEntryId'`;
 
 function denied(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ZA003';
@@ -241,10 +231,7 @@ export function createPurposePrivilegeProbe(pool: IntakePool, report: (diagnosti
         const issued = await clock(client);
         let until = Math.min(who.validUntil, session.validUntil, issued + 300_000, ...scopes.map(row => row.until!.getTime()),
           await releaseDeadline(client, release, who.tenantId));
-        const content = await client.query<{ until: Date | null }>(`WITH entries AS (${entries}) SELECT
-          min(CASE WHEN (e->>'effectiveFrom')::timestamptz>$3 THEN (e->>'effectiveFrom')::timestamptz
-            ELSE (e->>'effectiveTo')::timestamptz END) FILTER (WHERE ${contentEntryAppliesSql}
-            AND ((e->>'effectiveTo') IS NULL OR (e->>'effectiveTo')::timestamptz>$3)) AS until FROM entries`,
+        const content = await client.query<{ until: Date | null }>(contentDeadlineSql,
         [release, scopes.map(row => row.source_id), new Date(issued), usage.productIds, usage.scenarioIds]);
         until = Math.min(until, content.rows[0]?.until?.getTime() ?? Infinity);
         const lease = await client.query<{ lease_hash: string; lease_expires_at: Date; release_id: string }>(`SELECT

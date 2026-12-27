@@ -1,17 +1,5 @@
-/**
- * Process ownership for the synthetic stack.
- *
- * The stack starts long-lived child processes (identity provider, API, worker).
- * `stop` must remove exactly those and nothing else, so every pid is recorded
- * together with a start signature and the launch command line. A pid alone is not
- * an identity: pids are reused. On stop we re-read BOTH and refuse to signal a
- * process that no longer matches what we started. The command line is what makes
- * that check survive a system clock correction; see pidIsAlive.
- *
- * Nothing here enumerates or kills unrelated processes, and nothing scans for
- * "anything that looks like our app".
- */
-import { execFileSync } from 'node:child_process';
+/** Track only children of this stack. Recheck ownership before signalling a recorded PID. */
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -71,21 +59,7 @@ export function isAlive(pid: number): boolean {
   }
 }
 
-/**
- * Whether this pid is alive AND still ours, for callers that are about to signal it.
- *
- * This exists because `lstart` is not a reliable identity. It is recomputed on every
- * call, and a clock correction (NTP stepping the system clock after boot) changes the
- * rendered value for an already-running process — measured on the Hangzhou host as a
- * 43-minute difference between what was recorded at launch and what `ps` reports
- * later. The signature then never matches again, `stop` concludes the process is not
- * ours, and it removes the pid file WITHOUT signalling: the old process keeps running
- * and the next `start` trips the port guard instead.
- *
- * Ownership is therefore: same signature, OR the live command line is byte-identical
- * to what was recorded at launch. The command line is stable across a clock step and
- * still distinguishes a reused pid, which is the property the signature was for.
- */
+/** Clock corrections can move ps lstart. An exact command match survives that drift. */
 export function pidIsAlive(record: OwnedProcess): boolean {
   if (!isAlive(record.pid)) return false;
   if (processSignature(record.pid) === record.signature) return true;
@@ -125,11 +99,6 @@ export function forgetProcess(name: string): void {
   if (existsSync(file)) unlinkSync(file);
 }
 
-/**
- * True when the recorded pid is still the same process instance we launched.
- * Delegates to pidIsAlive so there is exactly one definition of ownership; the
- * signature-only check it used to hold was defeated by a clock correction.
- */
 export function isOwnedProcessLive(record: OwnedProcess): boolean {
   return pidIsAlive(record);
 }
@@ -172,12 +141,25 @@ export async function stopProcess(name: string, { graceMs = 6_000, signal = 'SIG
     : `${name}: STILL RUNNING after SIGKILL (pid ${record.pid}); record kept for inspection`;
 }
 
-/** Fail-closed port check. Returns a locatable reason instead of binding elsewhere. */
+// A live PID alone cannot identify which service accepted a loopback connection.
+export function requireMacListener(name: 'api' | 'identity', port: number): void {
+  if (process.platform !== 'darwin') return;
+  const record = readProcess(name);
+  if (record && isOwnedProcessLive(record)) {
+    const probe = spawnSync('/usr/sbin/lsof', [
+      '-nP', '-a', '-p', String(record.pid), `-iTCP:${port}`, '-sTCP:LISTEN', '-Fn',
+    ], { encoding: 'utf8', timeout: 3000 });
+    if (probe.status === 0 && probe.stdout.split('\n').includes(`n127.0.0.1:${port}`)) return;
+  }
+  throw new Error(`Cannot verify ${name} listener on 127.0.0.1:${port}`);
+}
+
 export async function portInUse(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const server = net.createServer();
+  return new Promise((resolve, reject) => {
+    const server = net.createServer(socket => socket.destroy());
     server.once('error', (error: NodeJS.ErrnoException) => {
-      resolve(error.code === 'EADDRINUSE' || error.code === 'EACCES');
+      if (error.code === 'EADDRINUSE' || error.code === 'EACCES') resolve(true);
+      else reject(error);
     });
     server.once('listening', () => { server.close(() => resolve(false)); });
     server.listen(port, '127.0.0.1');

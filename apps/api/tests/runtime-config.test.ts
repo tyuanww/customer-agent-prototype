@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { Client } from 'pg';
 import { CONTRACT_PROVENANCE } from '@customer-agent/contracts';
 import {
   ApiConfigError,
@@ -9,7 +10,7 @@ import {
   type ApiConfigIssue,
   type ApiRuntimeEnvironment,
 } from '../src/runtime-config.js';
-import { parseDatabaseConfig } from '../src/runtime-config/database.js';
+import { parseDatabaseConfig, postgresDatabaseTarget } from '../src/runtime-config/database.js';
 
 const FORMAL_DEV_ENV = Object.freeze({
   CUSTOMER_AGENT_PROFILE: 'formal-dev',
@@ -47,6 +48,26 @@ function expectPrivateConfigIssue(
 }
 
 describe('API runtime configuration', () => {
+  it.each([43210, 43211])('keeps Mac business port %i out of existing service profiles', port => {
+    for (const profile of ['formal-dev', 'production', 'test']) {
+      expectConfigIssue({
+        ...FORMAL_DEV_ENV, CUSTOMER_AGENT_PROFILE: profile, CUSTOMER_AGENT_API_PORT: String(port),
+      }, 'CUSTOMER_AGENT_API_PORT', 'invalid');
+    }
+    expectConfigIssue({
+      ...FORMAL_DEV_ENV, CUSTOMER_AGENT_REVIEW_LOGIN_PORT: String(port),
+    }, 'CUSTOMER_AGENT_REVIEW_LOGIN_PORT', 'invalid');
+  });
+
+  it.each(['mock', 'feishu'])('rejects normalized Mac business origins in %s bootstrap', AUTH_MODE => {
+    for (const port of [43210, 43211]) {
+      expectPrivateConfigIssue({
+        AUTH_MODE, AUTH_SESSION_MODE: 'product',
+        SYNTHETIC_IDENTITY_PROVIDER_ORIGIN: `http://127.1:0${String(port)}`,
+      }, 'SYNTHETIC_IDENTITY_PROVIDER_ORIGIN', 'invalid');
+    }
+  });
+
   it('requires one exact named profile and explicit auth mode', () => {
     expectConfigIssue({}, 'CUSTOMER_AGENT_PROFILE', 'missing');
     expectConfigIssue({}, 'AUTH_MODE', 'missing');
@@ -256,6 +277,60 @@ describe('synthetic product identity bootstrap', () => {
     IDEMPOTENCY_HMAC_CURRENT_VERSION: 'hmac-idempotency-v1',
     LOG_HASH_KEY: 'synthetic-log-hash-material-00000001', LOG_HASH_KEY_VERSION: 'hmac-log-v1',
   };
+  it.each([
+    { host: 'localhost', implicit: '@localhost/synthetic', explicit: '@localhost:5432/synthetic' },
+    { host: '127.0.0.1', implicit: '@127.0.0.1/synthetic', explicit: '@127.0.0.1:5432/synthetic' },
+    {
+      host: '/tmp/synthetic pg',
+      implicit: '@localhost/synthetic?host=%2Ftmp%2Fsynthetic+pg',
+      explicit: '@localhost/synthetic?host=%2Ftmp%2Fsynthetic%20pg&port=5432',
+    },
+  ])('pins the same default PostgreSQL port for every client using $host', ({ host, implicit, explicit }) => {
+    vi.stubEnv('PGPORT', '5440');
+    try {
+      const config = parseApiPrivateBootstrapConfig({
+        ...environment,
+        DATABASE_URL: `postgresql://synthetic_runtime${implicit}`,
+        CONTENT_ADMIN_DATABASE_URL: `postgresql://synthetic_admin${explicit}`,
+        AUTH_DATABASE_URL: `postgresql://synthetic_auth${implicit}`,
+      });
+      for (const database of [config.runtimeDatabase, config.policyAdminDatabase, config.productIdentity!.database]) {
+        const client = new Client({ connectionString: database.connectionString });
+        expect({ host: client.host, port: client.port, database: client.database }).toEqual({ host, port: 5432, database: 'synthetic' });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('compares the database name understood by pg and preserves encoded credentials', () => {
+    const config = parseApiPrivateBootstrapConfig({
+      ...environment,
+      CONTENT_ADMIN_DATABASE_URL: 'postgresql://synthetic_admin:synthetic%20password%40%25@127.0.0.1:44001/%73ynthetic',
+    });
+    const client = new Client({ connectionString: config.policyAdminDatabase.connectionString });
+    expect(client.database).toBe('synthetic');
+    expect(client.password).toBe('synthetic password@%');
+    expect(postgresDatabaseTarget(config.policyAdminDatabase.connectionString))
+      .toBe('{"host":"127.0.0.1","port":"44001","database":"/synthetic"}');
+  });
+
+  it.each([
+    ['raw password whitespace', 'postgresql://synthetic_runtime:synthetic password@localhost/synthetic?host=%2Ftmp%2Fpg'],
+    ['raw path whitespace', 'postgresql://synthetic_runtime@local\thost/synthetic'],
+    ['invalid password escape', 'postgresql://synthetic_runtime:synthetic%Z0@localhost/synthetic'],
+    ['invalid database escape', 'postgresql://synthetic_runtime@localhost/synthetic%'],
+    ['invalid socket escape', 'postgresql://synthetic_runtime@localhost/synthetic?host=/tmp/%FF'],
+    ['NUL in the database', 'postgresql://synthetic_runtime@localhost/synthetic%00other'],
+    ['zero authority port', 'postgresql://synthetic_runtime@localhost:0/synthetic'],
+    ['zero socket port', 'postgresql://synthetic_runtime@localhost/synthetic?host=/tmp/pg&port=0'],
+    ['empty URI fragment', 'postgresql://synthetic_runtime@localhost/synthetic#'],
+  ])('rejects %s before creating the client', (_case, connectionString) => {
+    const issues: ApiConfigIssue[] = [];
+    parseDatabaseConfig({ DATABASE_URL: connectionString }, { connectionString: 'DATABASE_URL', defaultPoolMax: 2 }, issues);
+    expect(issues).toContainEqual({ field: 'DATABASE_URL', reason: 'invalid' });
+  });
+
   it('requires explicit session mode and reserves a separate bounded capability pool', () => {
     expect(parseApiRuntimeConfig(environment).sessionMode).toBe('product');
     const config = parseApiPrivateBootstrapConfig(environment);

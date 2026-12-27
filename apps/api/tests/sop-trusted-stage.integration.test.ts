@@ -16,6 +16,7 @@ import { discardPreviews, listPreviews } from '../src/content-intake/linked-prev
 import { createTrustedSopStage } from '../experiments/sop-row-deletion/trusted-stage.js';
 import { attachmentDescriptor, createSopMediaLifecycle } from '../experiments/sop-row-deletion/media-lifecycle.js';
 import { createSopRowDeletionCandidate } from '../experiments/sop-row-deletion/consumer.js';
+import { interceptQuery } from './support/intercept-query.js';
 import { seedIntakeSyntheticHost } from './support/intake-synthetic-seed.js';
 import type { AuthenticatedUser } from '../src/auth-service.js';
 import { createIntakeTransactions, type IntakePool, type IntakeResult } from '../src/content-intake/transaction.js';
@@ -97,15 +98,14 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
     const b = value(await lifecycle.persist(actor(), second.jobId, 'source-sop', image.bytes, image.mime));
     expect(a.objectId).not.toBe(b.objectId); value(await stage(actor(), jobId));
     let freezeReturned = false, lost = false;
-    const lossy: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, args?: unknown[]) => {
-        const result = await target.query(sql, args);
+    const lossy: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
+        const result = await run();
         if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) freezeReturned = true;
         if (sql === 'COMMIT' && freezeReturned && !lost) { lost = true; throw new Error('synthetic lost freeze COMMIT response'); }
         return result;
-      };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+      });
+    } };
     const unknown = await createTrustedSopStage(lossy, store, false)(actor(), second.jobId);
     expect(unknown).toMatchObject({ ok:false, commit:'unknown', reason:'COMMIT_UNKNOWN' }); expect(lost).toBe(true);
     expect((await admin.query('SELECT state FROM content_intake.parse_jobs WHERE job_id=$1',[second.jobId])).rows).toEqual([{state:'validated'}]);
@@ -160,19 +160,18 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
     const { job } = await matrixInput(`matrix-${variant}`, { imageOnLastTextRow: true });
     const original = variant === 'reverse' ? value(await stage(actor(), job.jobId)) : null;
     const before = await shape();
-    const changed: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => {
-        if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) {
-          values = [...values!]; const rows = JSON.parse(String(values[3])), media = JSON.parse(String(values[4]));
-          expect(media.items).toHaveLength(2);
-          if (variant === 'reverse') { rows.reverse(); media.items.reverse(); media.freshRowIds.reverse(); }
-          else for (const key of ['sheetName', 'rowNumber', 'columnNumber', 'ordinal']) media.items[1][key] = media.items[0][key];
-          values[3] = JSON.stringify(rows); values[4] = JSON.stringify(media);
-        }
-        return target.query(sql, values);
-      };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+    const changed: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run, values) => {
+        if (!sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) return run();
+        const parameters = [...values!];
+        const rows = JSON.parse(String(parameters[3])), media = JSON.parse(String(parameters[4]));
+        expect(media.items).toHaveLength(2);
+        if (variant === 'reverse') { rows.reverse(); media.items.reverse(); media.freshRowIds.reverse(); }
+        else for (const key of ['sheetName', 'rowNumber', 'columnNumber', 'ordinal']) media.items[1][key] = media.items[0][key];
+        parameters[3] = JSON.stringify(rows); parameters[4] = JSON.stringify(media);
+        return run(parameters);
+      });
+    } };
     const result = await createTrustedSopStage(changed, store, false)(actor(), job.jobId);
     if (variant === 'reverse') expect(value(result)).toEqual(original);
     else expect(result).toMatchObject({ ok: false, commit: 'rolled_back' });
@@ -342,30 +341,30 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
     expect(await shape()).toEqual(before);
   });
   it.each(['null-kind','nested-unknown','unknown'] as const)('rejects %s metadata before fresh stage registration', async variant => {
-    const malformed: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => {
-        if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) {
-          const media = JSON.parse(String(values![4]));
-          if (variant === 'null-kind') media.contentVersion.kind = null;
-          else if (variant === 'nested-unknown') media.contentVersion.unexpected = true;
-          else media.unexpected = true;
-          values = [...values!]; values[4] = JSON.stringify(media);
-        }
-        return target.query(sql, values);
-      };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+    const malformed: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run, values) => {
+        if (!sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) return run();
+        const parameters = [...values!];
+        const media = JSON.parse(String(parameters[4]));
+        if (variant === 'null-kind') media.contentVersion.kind = null;
+        else if (variant === 'nested-unknown') media.contentVersion.unexpected = true;
+        else media.unexpected = true;
+        parameters[4] = JSON.stringify(media);
+        return run(parameters);
+      });
+    } };
     const before = await shape();
     expect(await createTrustedSopStage(malformed, store, false)(actor(), jobId)).toMatchObject({ ok: false, reason: variant === 'unknown' ? 'MATERIAL_CHANGED' : 'FILE_INVALID', commit: 'rolled_back' });
     expect(await shape()).toEqual(before);
   });
   it('rolls back all staged state when a second connection revokes import after the freeze SQL returns', async () => {
-    const between: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => { const result = await target.query(sql, values);
+    const between: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
+        const result = await run();
         if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) await admin.query("UPDATE content_intake.grants SET revoked_at=clock_timestamp(),version=version+1,last_change_reason='合成提交前撤权' WHERE grant_id='business-enabler-import-sop'");
-        return result; };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+        return result;
+      });
+    } };
     const before = await shape(); expect(await createTrustedSopStage(between, store, false)(actor(), jobId)).toMatchObject({ ok: false, commit: 'rolled_back', reason: 'SCOPE_DENIED' });
     expect(await shape()).toEqual(before); expect(listPreviews(objectId, new Set(['source-sop']))).toEqual([]);
   });
@@ -481,16 +480,16 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
     const first = value(await stage(actor(), jobId));
     const initial = listPreviews(objectId, new Set(['source-sop'])); expect(initial).toHaveLength(1);
     let frozenSqlReturned = false, authorityChecks = 0;
-    const rejected: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => {
+    const rejected: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
         if (frozenSqlReturned && sql.includes('SELECT content_intake.authorization_deadline') && ++authorityChecks === 2) {
           await admin.query("UPDATE content_intake.grants SET revoked_at=clock_timestamp(),version=version+1,last_change_reason='合成重放提交前撤权' WHERE grant_id='business-enabler-import-sop'");
         }
-        const result = await target.query(sql, values);
+        const result = await run();
         if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) frozenSqlReturned = true;
-        return result; };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+        return result;
+      });
+    } };
     expect(await createTrustedSopStage(rejected, store, false)(actor(), jobId)).toMatchObject({ ok: false, reason: 'SCOPE_DENIED', commit: 'rolled_back' });
     expect(listPreviews(objectId, new Set(['source-sop']))).toEqual(initial);
     const next = value(await createSopRowDeletionCandidate(business, false)(actor(), { key: first.key, rowId: 'sop:品质售后SOP:2', operationId: 'preview-after-replay-rollback' }));
@@ -534,11 +533,12 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
     expect(originalImages.map(image => image.rowId).sort()).toEqual(['sop:过敏流程SOP:2', 'sop:品质售后SOP:2'].sort());
     const deletion = { key: a.key, rowId: 'sop:过敏流程SOP:3', operationId: 'cross-delayed-deletion' };
     let lost = false;
-    const lossy: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => { const result = await target.query(sql, values);
-        if (sql === 'COMMIT' && !lost) { lost = true; throw new Error('synthetic delayed deletion acknowledgement'); } return result; };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+    const lossy: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
+        const result = await run();
+        if (sql === 'COMMIT' && !lost) { lost = true; throw new Error('synthetic delayed deletion acknowledgement'); } return result;
+      });
+    } };
     const deletionResult = await createSopRowDeletionCandidate(lossy, false)(actor(), deletion);
     expect(deletionResult, JSON.stringify(deletionResult)).toMatchObject({ ok: false, commit: 'unknown' });
     expect((await admin.query("SELECT count(*)::int n FROM backend_review.receipts WHERE operation='intake:sop-row-delete-v2' AND request_key=$1", [deletion.operationId])).rows[0].n).toBe(1);
@@ -556,9 +556,9 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
     const beforeRejectedStage = await shape();
     const beforeRegistrations = (await admin.query('SELECT candidate_id,candidate_version,payload_digest,content_version FROM content_intake.sop_asset_registrations ORDER BY candidate_id,candidate_version')).rows;
     let observedSqlError: { code: string | undefined; message: string; where: string | undefined } | undefined;
-    const observed: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => {
-        try { return await target.query(sql, values); }
+    const observed: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
+        try { return await run(); }
         catch (error) {
           if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate') && error instanceof Error) {
             const pgError = error as Error & { code?: string; where?: string };
@@ -566,9 +566,8 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
           }
           throw error; // Observe the genuine PG rejection without replacing it.
         }
-      };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+      });
+    } };
     const observedStage = createTrustedSopStage(observed, store, false);
     const b = await observedStage(actor(), nextJob.jobId);
     expect(b).toMatchObject({ ok: false, reason: 'MATERIAL_CHANGED', commit: 'rolled_back' });
@@ -685,8 +684,9 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
       baseReleaseId: 'rel_native_base', contributorDeclaration: { preparerPrincipalId: 'enabler', editorPrincipalIds: ['enabler'], confirmed: true }, expectedPriorKey: null }));
     let freezeReturned = false, deletionInjected = false;
     let deleted: Awaited<ReturnType<ReturnType<typeof createSopRowDeletionCandidate>>> | undefined;
-    const delayed: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => { const result = await target.query(sql, values);
+    const delayed: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
+        const result = await run();
         if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) freezeReturned = true;
         if (sql === 'COMMIT' && freezeReturned && !deletionInjected) {
           deletionInjected = true;
@@ -694,22 +694,23 @@ describe.skipIf(!enabled)('Versioned trusted SOP parser-stage: exact source byte
           deleted = await createSopRowDeletionCandidate(business, false)(actor(), { operationId: 'delete-before-stage-response',
             key: { candidateId: row.candidate_id, version: row.version, digest: row.digest }, rowId: 'sop:过敏流程SOP:2' });
         }
-        return result; };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+        return result;
+      });
+    } };
     const frozen = value(await createTrustedSopStage(delayed, store, false)(actor(), nextJob.jobId));
     expect(value(deleted!).key.version).toBe(2);
     expect(listPreviews(frozen.key.candidateId, new Set(['source-sop'])).map(item => item.rowId)).toEqual(['sop:品质售后SOP:2']);
   });
   it('keeps committed registration on lost COMMIT acknowledgement and recovers from the validated job', async () => {
     let freezeReturned = false, acknowledgementLost = false;
-    const lossy: IntakePool = { async connect() { const c = await business.connect(); return new Proxy(c, { get(target, property) {
-      if (property === 'query') return async (sql: string, values?: unknown[]) => { const result = await target.query(sql, values);
+    const lossy: IntakePool = { async connect() {
+      return interceptQuery(await business.connect(), async (sql, run) => {
+        const result = await run();
         if (sql.includes('SELECT content_intake.freeze_sop_parsed_candidate')) freezeReturned = true;
         if (sql === 'COMMIT' && freezeReturned && !acknowledgementLost) { acknowledgementLost = true; throw new Error('synthetic lost COMMIT response'); }
-        return result; };
-      const member: unknown = Reflect.get(target, property); return typeof member === 'function' ? member.bind(target) : member;
-    } }); } };
+        return result;
+      });
+    } };
     expect(await createTrustedSopStage(lossy, store, false)(actor(), jobId)).toMatchObject({ ok: false, commit: 'unknown' });
     expect((await shape()).candidates).toBe(1); const recovered = value(await stage(actor(), jobId));
     expect((await shape()).candidates).toBe(1); expect(listPreviews(recovered.key.candidateId, new Set(['source-sop']))).toHaveLength(1);

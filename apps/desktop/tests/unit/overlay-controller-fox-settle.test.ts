@@ -412,6 +412,35 @@ describe('OverlayController fox drag settle transaction', () => {
     expect(Reflect.get(controller, 'blurRecheckTimer')).not.toBeNull();
   });
 
+  it.each([
+    { target: 'opening', atBlur: false, atDeadline: true },
+    { target: 'login', atBlur: false, atDeadline: true },
+    { target: 'login then browser', atBlur: true, atDeadline: false },
+    { target: 'external', atBlur: false, atDeadline: false },
+  ])('rechecks the focus destination before dismissing Query ($target)', ({ target, atBlur, atDeadline }) => {
+    vi.useFakeTimers();
+    const controller = new OverlayController();
+    const query = Object.assign(createFoxWindow(), { isFocused: () => false });
+    const dismiss = vi.spyOn(controller, 'dismiss').mockImplementation(() => undefined);
+    Object.assign(controller, { query, overlayState: activeState() });
+    controllers.push(controller);
+    try {
+      if (target === 'opening') Reflect.get(controller, 'armBlurGrace').call(controller);
+      else controller.prepareLoginFocus(query);
+      const login = createFoxWindow();
+      vi.mocked(BrowserWindow.getFocusedWindow).mockReturnValue(atBlur ? login : null);
+      Reflect.get(controller, 'handleQueryBlur').call(controller);
+      expect(dismiss).not.toHaveBeenCalled();
+      vi.mocked(BrowserWindow.getFocusedWindow).mockReturnValue(atDeadline ? login : null);
+      vi.advanceTimersByTime(300);
+      if (target !== 'external') expect(dismiss).not.toHaveBeenCalled();
+      else expect(dismiss).toHaveBeenCalledWith(true);
+    } finally {
+      vi.mocked(BrowserWindow.getFocusedWindow).mockReturnValue(null);
+      vi.useRealTimers();
+    }
+  });
+
   it('rechecks actual focus after a blur during opening', () => {
     vi.useFakeTimers();
     const controller = new OverlayController();

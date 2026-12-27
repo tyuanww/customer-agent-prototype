@@ -1313,6 +1313,28 @@
       "contract_set_id": "cs-ai-c11-openapi-1.22.0-schema-1.25-db6ba13d4780",
       "source_git_sha": "db6ba13d4780a3abb1558e8673e016f7bfb5604e",
       "source_schema_sha256": "0620ee58a19543736f58b8dcf54ad5a2d0865cd48a74e24a245bbb384f1b7998"
+    },
+    {
+      "position": 93,
+      "id": "0093_access_query_plans",
+      "file": "0093_access_query_plans.sql",
+      "source_ranges": [],
+      "sha256": "b4591e61337212aca1befb7c494e563ab2d658b7582220d533f807d259d1215e",
+      "bytes": 3747,
+      "contract_set_id": "cs-ai-c11-openapi-1.22.0-schema-1.25-db6ba13d4780",
+      "source_git_sha": "db6ba13d4780a3abb1558e8673e016f7bfb5604e",
+      "source_schema_sha256": "0620ee58a19543736f58b8dcf54ad5a2d0865cd48a74e24a245bbb384f1b7998"
+    },
+    {
+      "position": 94,
+      "id": "0094_access_revision_json",
+      "file": "0094_access_revision_json.sql",
+      "source_ranges": [],
+      "sha256": "a4e2cbb779bef14aeaf15b8b46a671445e32ba79ce2615f570c3f4c0c405cb8f",
+      "bytes": 1875,
+      "contract_set_id": "cs-ai-c11-openapi-1.22.0-schema-1.25-db6ba13d4780",
+      "source_git_sha": "db6ba13d4780a3abb1558e8673e016f7bfb5604e",
+      "source_schema_sha256": "0620ee58a19543736f58b8dcf54ad5a2d0865cd48a74e24a245bbb384f1b7998"
     }
   ]
 }

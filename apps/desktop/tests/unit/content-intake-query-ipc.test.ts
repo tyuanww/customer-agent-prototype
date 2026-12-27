@@ -1,11 +1,12 @@
 // @vitest-environment node
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import { registerContentIntakeQueryIpc } from '../../src/main/content-intake-query-ipc';
 import { ProductHttpError } from '../../src/main/product-http';
 import { IPC_CHANNELS as C } from '../../src/shared/ipc-channels';
 import type { IntakeUsageSession } from '../../src/main/content-intake-usage';
 import { intakeQueryData } from '../fixtures/intake-query-data';
+import { isIntakeSearchResult } from '../../src/shared/content-intake-query';
 import { intakeQuery } from '../../src/preload/content-intake-query';
 const handlers = vi.hoisted(() => new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>());
 const clipboardWrite = vi.hoisted(() => vi.fn());
@@ -25,138 +26,175 @@ vi.mock('electron', () => ({ clipboard: {},
   },
 }));
 vi.mock('../../src/main/system-clipboard', () => ({ writeSystemClipboard: clipboardWrite }));
-it('guards all FAQ capabilities with trusted Query main-frame identity, exact payload and profile', async () => {
+
+const devUrl = 'http://127.0.0.1:5173/';
+const shop = { shopId: 'shop-a' };
+const factsExpiredEvent = { reason: 'facts-expired', contextId: oldContext };
+const searchRequest = (contextId = oldContext) => ({ queryText: '洁面', contextId });
+
+function setupIpc({ enabled = true, beforeRequest, invalidateSop }: {
+  enabled?: boolean;
+  beforeRequest?: (path: string) => Promise<void>;
+  invalidateSop?: () => void;
+} = {}) {
+  const wire = intakeQueryData();
+  const sent = vi.fn();
+  const faults = { factsExpired: false };
   const frame = { parent: null };
-  const query = { id: 1, isDestroyed: () => false, getURL: () => 'http://127.0.0.1:5173/?role=query', mainFrame: frame } as unknown as WebContents;
-  const fox = { ...query, id: 2 } as WebContents;
-  const dispose = registerContentIntakeQueryIpc(null, () => [query, fox], wc => wc.id === 1 ? 'query' : 'fox', () => 'http://127.0.0.1:5173/');
-  const event = (sender: WebContents, senderFrame: unknown = frame) => ({ sender, senderFrame }) as IpcMainInvokeEvent;
-  try {
-    for (const [channel, args] of [
-      [C.INTAKE_QUERY_MODE, []], [C.INTAKE_QUERY_ACCESS, []], [C.INTAKE_QUERY_SELECT, [{ shopId: 'shop-a' }]],
-      [C.INTAKE_QUERY_CONDITIONS, [{ productIds: [], scenarioIds: [] }]],
-      [C.INTAKE_QUERY_SEARCH, [{ queryText: '洁面', contextId: oldContext }]], [C.INTAKE_QUERY_COPY, [{ key: 'opaque' }]], [C.INTAKE_QUERY_CANCEL, []],
-      [C.INTAKE_QUERY_OPEN_SOP_CANDIDATE, [{ key: oldContext }]],
-    ] as const) {
-      const invoke = handlers.get(channel)!;
-      for (const ev of [event(fox), event(query, {}), event(query, { parent: frame }), event({ ...query, id: 3 } as WebContents)]) {
-        expect(await invoke(ev, ...args)).toMatchObject({ code: 'FORBIDDEN' });
-      }
-      expect(await invoke(event(query), ...args, {})).toMatchObject({ code: 'VALIDATION' });
-      expect(await invoke(event(query), ...args)).toMatchObject(channel === C.INTAKE_QUERY_MODE ? { enabled: false } : { code: 'UNAVAILABLE' });
-    }
-    expect(await handlers.get(C.INTAKE_QUERY_COPY)!(event(query), { key: 'opaque', text: 'forged' })).toMatchObject({ code: 'VALIDATION' });
-    expect(await handlers.get(C.INTAKE_QUERY_SEARCH)!(event(query), { queryText: 'x'.repeat(501), contextId: oldContext })).toMatchObject({ code: 'VALIDATION' });
-    expect(await handlers.get(C.INTAKE_QUERY_SEARCH)!(event(query), { queryText: '洁面', contextId: 'invalid' })).toMatchObject({ code: 'VALIDATION' });
-  } finally { dispose.dispose(); }
-  expect(handlers.size).toBe(0);
-});
-it('awaits online copy verification and forwards denial and invalidation through the Query IPC', async () => {
-  const wire = intakeQueryData(), sent = vi.fn();
-  const invalidateSop = vi.fn();
-  let factsExpired = false;
-  const frame = { parent: null };
-  const query = { id: 1, isDestroyed: () => false, getURL: () => 'http://127.0.0.1:5173/?role=query',
+  const query = { id: 1, isDestroyed: () => false, getURL: () => devUrl + '?role=query',
     mainFrame: frame, send: sent, once: vi.fn() } as unknown as WebContents;
-  const session: IntakeUsageSession = { view: () => ({ signedIn: true, sessionEpoch: 1 }),
-    subscribe: () => () => undefined, request: async (_epoch, path, options) => {
-      if (factsExpired && path.startsWith('/v1/intake/snapshot?')) throw new ProductHttpError('FORBIDDEN', 'ORG_FACTS_UNAVAILABLE');
+  const fox = { ...query, id: 2 } as WebContents;
+  const untrusted = { ...query, id: 3 } as WebContents;
+  const event = (sender = query, senderFrame: unknown = frame) => ({ sender, senderFrame }) as IpcMainInvokeEvent;
+  const session: IntakeUsageSession | null = enabled ? {
+    view: () => ({ signedIn: true, sessionEpoch: 1 }),
+    subscribe: () => () => undefined,
+    request: async (_epoch, path, options) => {
+      if (faults.factsExpired && path.startsWith('/v1/intake/snapshot?')) throw new ProductHttpError('FORBIDDEN', 'ORG_FACTS_UNAVAILABLE');
+      if (beforeRequest) await beforeRequest(path);
       return { value: wire.respond(path, options.body) };
-    } };
-  const dispose = registerContentIntakeQueryIpc(session, () => [query], () => 'query', () => 'http://127.0.0.1:5173/', invalidateSop);
-  const event = { sender: query, senderFrame: frame } as IpcMainInvokeEvent;
-  renderer.event = event;
-  try {
-    clipboardWrite.mockClear();
-    const cancel = handlers.get(C.INTAKE_QUERY_CANCEL)!;
-    expect(await cancel({ ...event, senderFrame: { parent: frame } } as IpcMainInvokeEvent, 'overlay-handoff')).toMatchObject({ code: 'FORBIDDEN' });
-    expect(await cancel(event, { reason: 'overlay-handoff' })).toMatchObject({ code: 'VALIDATION' });
-    expect(await cancel(event, 'overlay-handoff', 'extra')).toMatchObject({ code: 'VALIDATION' });
-    expect(await intakeQuery.cancel('overlay-handoff')).toEqual({ ok: true, cancelled: true });
-    expect(invalidateSop).not.toHaveBeenCalled();
-    expect(await intakeQuery.cancel()).toEqual({ ok: true, cancelled: true });
-    expect(invalidateSop).toHaveBeenCalledTimes(1);
-    await handlers.get(C.INTAKE_QUERY_SELECT)!(event, { shopId: 'shop-a' });
-    const qualification = await dispose.qualifySop(query, new AbortController().signal);
-    expect(qualification.selection).toEqual({ shopId: 'shop-a', productIds: [], scenarioIds: [] });
-    expect(qualification.isCurrent()).toBe(true);
-    expect(() => dispose.qualifySop({ ...query, id: 3 } as WebContents, new AbortController().signal)).toThrow('FORBIDDEN');
-    const result = await handlers.get(C.INTAKE_QUERY_SEARCH)!(event, { queryText: '洁面', contextId: oldContext });
-    expect(result).toMatchObject({ ok: true });
-    if (!result || typeof result !== 'object' || !('rows' in result) || !Array.isArray(result.rows)) throw new Error('missing rows');
-    const key = result.rows[0].key;
-    expect(await handlers.get(C.INTAKE_QUERY_COPY)!(event, { key })).toEqual({ ok: true, copied: true });
-    expect(clipboardWrite).toHaveBeenCalledTimes(1);
-    factsExpired = true;
-    expect(await handlers.get(C.INTAKE_QUERY_COPY)!(event, { key })).toMatchObject({ ok: false, code: 'FACTS_EXPIRED' });
-    expect(sent).toHaveBeenCalledWith(C.INTAKE_QUERY_INVALIDATED, { reason: 'facts-expired', contextId: oldContext });
-    expect(clipboardWrite).toHaveBeenCalledTimes(1);
-    factsExpired = false;
-    const fresh = await handlers.get(C.INTAKE_QUERY_SEARCH)!(event, { queryText: '洁面', contextId: newContext });
-    if (!fresh || typeof fresh !== 'object' || !('rows' in fresh) || !Array.isArray(fresh.rows)) throw new Error('missing fresh rows');
-    wire.state.revoked = true;
-    expect(await handlers.get(C.INTAKE_QUERY_COPY)!(event, { key: fresh.rows[0].key })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
-    expect(clipboardWrite).toHaveBeenCalledTimes(1);
-    expect(sent).toHaveBeenCalledWith(C.INTAKE_QUERY_INVALIDATED, { reason: 'invalidated', contextId: newContext });
-  } finally { renderer.event = null; dispose.dispose(); }
+    },
+  } : null;
+  const registration = registerContentIntakeQueryIpc(session, () => enabled ? [query] : [query, fox],
+    wc => enabled || wc.id === query.id ? 'query' : 'fox', () => devUrl, invalidateSop);
+  clipboardWrite.mockClear();
+  renderer.event = event();
+  onTestFinished(() => {
+    renderer.event = null;
+    registration.dispose();
+    expect(handlers.size).toBe(0);
+  });
+  const invoke = (channel: string, ...args: unknown[]) => handlers.get(channel)!(event(), ...args);
+  return { query, fox, untrusted, frame, event, invoke, registration, wire, sent, faults };
+}
+
+function observe(channel: string, subscribe: (listener: (...args: unknown[]) => void) => () => void) {
+  const listener = vi.fn();
+  onTestFinished(subscribe(listener));
+  const deliver = (value: unknown) => renderer.listeners.get(channel)!({}, value);
+  return { listener, deliver };
+}
+
+function firstResultKey(result: unknown) {
+  if (!result || typeof result !== 'object' || !('rows' in result) || !Array.isArray(result.rows) || !result.rows[0]) {
+    throw new Error('missing rows');
+  }
+  return result.rows[0].key;
+}
+
+it('accepts only an exact empty-scope projection without rows or extra data', () => {
+  expect(isIntakeSearchResult({ ok: true, rows: [], emptyScope: true })).toBe(true);
+  expect(isIntakeSearchResult({ ok: true, rows: [] })).toBe(true);
+  const row = { kind: 'intake', key: 'k', rank: 1, title: 't', answerText: 'a',
+    applicabilityNote: '', riskNote: '', releaseId: 'r', validUntil: '2099-01-01T00:00:00Z' };
+  expect(isIntakeSearchResult({ ok: true, rows: [row] })).toBe(true);
+  for (const malformed of [
+    { rows: [row], emptyScope: true }, { rows: [], emptyScope: false }, { rows: [], emptyScope: 'true' },
+    { rows: [], emptyScope: true, total: 0 }, { emptyScope: true }, { rows: null, emptyScope: true },
+  ]) expect(isIntakeSearchResult({ ok: true, ...malformed })).toBe(false);
+});
+
+it('guards all FAQ capabilities with trusted Query main-frame identity, exact payload and profile', async () => {
+  const { query, fox, untrusted, frame, event, invoke } = setupIpc({ enabled: false });
+  for (const [channel, args] of [
+    [C.INTAKE_QUERY_MODE, []], [C.INTAKE_QUERY_ACCESS, []], [C.INTAKE_QUERY_SELECT, [shop]],
+    [C.INTAKE_QUERY_CONDITIONS, [{ productIds: [], scenarioIds: [] }]],
+    [C.INTAKE_QUERY_SEARCH, [searchRequest()]], [C.INTAKE_QUERY_COPY, [{ key: 'opaque' }]], [C.INTAKE_QUERY_CANCEL, []],
+    [C.INTAKE_QUERY_OPEN_SOP_CANDIDATE, [{ key: oldContext }]],
+  ] as const) {
+    const handle = handlers.get(channel)!;
+    for (const ev of [event(fox), event(query, {}), event(query, { parent: frame }), event(untrusted)]) {
+      expect(await handle(ev, ...args)).toMatchObject({ code: 'FORBIDDEN' });
+    }
+    expect(await invoke(channel, ...args, {})).toMatchObject({ code: 'VALIDATION' });
+    expect(await invoke(channel, ...args)).toMatchObject(channel === C.INTAKE_QUERY_MODE ? { enabled: false } : { code: 'UNAVAILABLE' });
+  }
+  expect(await invoke(C.INTAKE_QUERY_COPY, { key: 'opaque', text: 'forged' })).toMatchObject({ code: 'VALIDATION' });
+  expect(await invoke(C.INTAKE_QUERY_SEARCH, { queryText: 'x'.repeat(501), contextId: oldContext })).toMatchObject({ code: 'VALIDATION' });
+  expect(await invoke(C.INTAKE_QUERY_SEARCH, searchRequest('invalid'))).toMatchObject({ code: 'VALIDATION' });
+});
+
+it('awaits online copy verification and forwards denial and invalidation through the Query IPC', async () => {
+  const invalidateSop = vi.fn();
+  const { query, untrusted, frame, event, invoke, registration, wire, sent, faults } = setupIpc({ invalidateSop });
+  const cancel = handlers.get(C.INTAKE_QUERY_CANCEL)!;
+  expect(await cancel(event(query, { parent: frame }), 'overlay-handoff')).toMatchObject({ code: 'FORBIDDEN' });
+  expect(await cancel(event(), { reason: 'overlay-handoff' })).toMatchObject({ code: 'VALIDATION' });
+  expect(await cancel(event(), 'overlay-handoff', 'extra')).toMatchObject({ code: 'VALIDATION' });
+  expect(await intakeQuery.cancel('overlay-handoff')).toEqual({ ok: true, cancelled: true });
+  expect(invalidateSop).not.toHaveBeenCalled();
+  expect(await intakeQuery.cancel()).toEqual({ ok: true, cancelled: true });
+  expect(invalidateSop).toHaveBeenCalledTimes(1);
+  await invoke(C.INTAKE_QUERY_SELECT, shop);
+  const qualification = await registration.qualifySop(query, new AbortController().signal);
+  expect(qualification.selection).toEqual({ shopId: 'shop-a', productIds: [], scenarioIds: [] });
+  expect(qualification.isCurrent()).toBe(true);
+  expect(() => registration.qualifySop(untrusted, new AbortController().signal)).toThrow('FORBIDDEN');
+  const result = await invoke(C.INTAKE_QUERY_SEARCH, searchRequest());
+  expect(result).toMatchObject({ ok: true });
+  const key = firstResultKey(result);
+  expect(await invoke(C.INTAKE_QUERY_COPY, { key })).toEqual({ ok: true, copied: true });
+  expect(clipboardWrite).toHaveBeenCalledTimes(1);
+  faults.factsExpired = true;
+  expect(await invoke(C.INTAKE_QUERY_COPY, { key })).toMatchObject({ ok: false, code: 'FACTS_EXPIRED' });
+  expect(sent).toHaveBeenCalledWith(C.INTAKE_QUERY_INVALIDATED, factsExpiredEvent);
+  expect(clipboardWrite).toHaveBeenCalledTimes(1);
+  faults.factsExpired = false;
+  const fresh = await invoke(C.INTAKE_QUERY_SEARCH, searchRequest(newContext));
+  const freshKey = firstResultKey(fresh);
+  wire.state.revoked = true;
+  expect(await invoke(C.INTAKE_QUERY_COPY, { key: freshKey })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+  expect(clipboardWrite).toHaveBeenCalledTimes(1);
+  expect(sent).toHaveBeenCalledWith(C.INTAKE_QUERY_INVALIDATED, { reason: 'invalidated', contextId: newContext });
 });
 
 it('queues a Main invalidation before a replacement search and delivers it through preload while that search waits', async () => {
-  const wire = intakeQueryData(), queued: { channel: string; value: unknown }[] = [];
-  let factsExpired = false, waitForReplacement = false, replacementStarted = false;
+  let waitForReplacement = false, replacementStarted = false;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const frame = { parent: null };
-  const query = { id: 1, isDestroyed: () => false, getURL: () => 'http://127.0.0.1:5173/?role=query',
-    mainFrame: frame, send: (channel: string, value: unknown) => queued.push({ channel, value }), once: vi.fn() } as unknown as WebContents;
-  const session: IntakeUsageSession = { view: () => ({ signedIn: true, sessionEpoch: 1 }),
-    subscribe: () => () => undefined, request: async (_epoch, path, options) => {
-      if (factsExpired && path.startsWith('/v1/intake/snapshot?')) throw new ProductHttpError('FORBIDDEN', 'ORG_FACTS_UNAVAILABLE');
-      if (waitForReplacement && path === '/v1/intake/entitlements') { replacementStarted = true; await gate; }
-      return { value: wire.respond(path, options.body) };
-    } };
-  const dispose = registerContentIntakeQueryIpc(session, () => [query], () => 'query', () => 'http://127.0.0.1:5173/');
-  renderer.event = { sender: query, senderFrame: frame } as IpcMainInvokeEvent;
-  const listener = vi.fn(), unsubscribe = intakeQuery.onInvalidated(listener);
-  try {
-    clipboardWrite.mockClear();
-    expect(await intakeQuery.selectShop({ shopId: 'shop-a' })).toMatchObject({ ok: true });
-    const old = await intakeQuery.search({ queryText: '洁面', contextId: oldContext });
-    if (!old.ok || !old.rows[0]) throw new Error('missing old result');
-    factsExpired = true;
-    expect(await intakeQuery.copy({ key: old.rows[0].key })).toMatchObject({ code: 'FACTS_EXPIRED' });
-    expect(queued).toEqual([{ channel: C.INTAKE_QUERY_INVALIDATED, value: { reason: 'facts-expired', contextId: oldContext } }]);
-    expect(listener).not.toHaveBeenCalled();
-    factsExpired = false; waitForReplacement = true;
-    const pending = intakeQuery.search({ queryText: '洁面', contextId: newContext });
-    await vi.waitUntil(() => replacementStarted);
-    const deliver = renderer.listeners.get(C.INTAKE_QUERY_INVALIDATED)!;
-    deliver({}, 'facts-expired');
-    deliver({}, { reason: 'facts-expired', contextId: 'bad' });
-    deliver({}, { reason: 'facts-expired', contextId: oldContext, extra: true });
-    expect(listener).not.toHaveBeenCalled();
-    deliver({}, queued[0]!.value);
-    expect(listener).toHaveBeenCalledExactlyOnceWith({ reason: 'facts-expired', contextId: oldContext });
-    release();
-    const fresh = await pending;
-    if (!fresh.ok || !fresh.rows[0]) throw new Error('missing replacement result');
-    expect(await intakeQuery.copy({ key: fresh.rows[0].key })).toEqual({ ok: true, copied: true });
-    expect(clipboardWrite).toHaveBeenCalledTimes(1);
-  } finally { release(); unsubscribe(); renderer.event = null; dispose.dispose(); }
+  const { sent, faults } = setupIpc({
+    beforeRequest: async path => {
+      if (waitForReplacement && path === '/v1/intake/entitlements') {
+        replacementStarted = true;
+        await gate;
+      }
+    },
+  });
+  const { listener, deliver } = observe(C.INTAKE_QUERY_INVALIDATED, intakeQuery.onInvalidated);
+  onTestFinished(release);
+  expect(await intakeQuery.selectShop(shop)).toMatchObject({ ok: true });
+  const old = await intakeQuery.search(searchRequest());
+  if (!old.ok || !old.rows[0]) throw new Error('missing old result');
+  faults.factsExpired = true;
+  expect(await intakeQuery.copy({ key: old.rows[0].key })).toMatchObject({ code: 'FACTS_EXPIRED' });
+  expect(sent.mock.calls).toEqual([[C.INTAKE_QUERY_INVALIDATED, factsExpiredEvent]]);
+  expect(listener).not.toHaveBeenCalled();
+  faults.factsExpired = false; waitForReplacement = true;
+  const pending = intakeQuery.search(searchRequest(newContext));
+  await vi.waitUntil(() => replacementStarted);
+  deliver('facts-expired');
+  deliver({ ...factsExpiredEvent, contextId: 'bad' });
+  deliver({ ...factsExpiredEvent, extra: true });
+  expect(listener).not.toHaveBeenCalled();
+  deliver(sent.mock.calls[0]![1]);
+  expect(listener).toHaveBeenCalledExactlyOnceWith(factsExpiredEvent);
+  release();
+  const fresh = await pending;
+  if (!fresh.ok || !fresh.rows[0]) throw new Error('missing replacement result');
+  expect(await intakeQuery.copy({ key: fresh.rows[0].key })).toEqual({ ok: true, copied: true });
+  expect(clipboardWrite).toHaveBeenCalledTimes(1);
 });
 
 it('rejects private fields on candidate IPC projection and click intent', async () => {
-  const listener = vi.fn(), unsubscribe = intakeQuery.onSopCandidates!(listener);
-  try {
-    const deliver = renderer.listeners.get(C.INTAKE_QUERY_SOP_CANDIDATES)!;
-    const candidate = { key: newContext, label: '合成候选' };
-    deliver({}, { contextId: oldContext, candidates: [{ ...candidate, candidate_ref: 'private' }] });
-    deliver({}, { contextId: oldContext, candidates: [candidate, candidate] });
-    deliver({}, { contextId: oldContext, candidates: [candidate], entitlementId: 'private' });
-    expect(listener).not.toHaveBeenCalled();
-    deliver({}, { contextId: oldContext, candidates: [candidate] });
-    expect(listener).toHaveBeenCalledExactlyOnceWith({ contextId: oldContext, candidates: [candidate] });
-    const invalid = { key: newContext, candidate_ref: 'private' };
-    expect(await intakeQuery.openSopCandidate!(invalid)).toMatchObject({ code: 'VALIDATION' });
-  } finally { unsubscribe(); }
+  const { listener, deliver } = observe(C.INTAKE_QUERY_SOP_CANDIDATES, intakeQuery.onSopCandidates!);
+  const candidate = { key: newContext, label: '合成候选' };
+  const projection = { contextId: oldContext, candidates: [candidate] };
+  deliver({ ...projection, candidates: [{ ...candidate, candidate_ref: 'private' }] });
+  deliver({ ...projection, candidates: [candidate, candidate] });
+  deliver({ ...projection, entitlementId: 'private' });
+  expect(listener).not.toHaveBeenCalled();
+  deliver(projection);
+  expect(listener).toHaveBeenCalledExactlyOnceWith(projection);
+  const invalid = { key: newContext, candidate_ref: 'private' };
+  expect(await intakeQuery.openSopCandidate!(invalid)).toMatchObject({ code: 'VALIDATION' });
 });

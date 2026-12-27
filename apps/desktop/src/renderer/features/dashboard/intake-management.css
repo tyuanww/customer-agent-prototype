@@ -60,7 +60,7 @@
 .intake-management pre { font-size:var(--wb-text-meta); padding: 16px; background: var(--dash-surface-subtle); max-height: 380px; overflow: auto; }
 .intake-upload { padding-bottom: 8px; }
 .intake-candidate-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; }
-.intake-candidate-head h2 { margin: 0; }
+.intake-management:not(.wb9) .intake-candidate-head h2 { margin: 0; }
 .intake-candidate-head .intake-toolbar { margin: 0; }
 .intake-upload > h2 { margin-top: 0; }
 .intake-management input[type=checkbox] { appearance: auto; flex: 0 0 auto; align-self: flex-start; margin: 2px 0; width: 18px; height: 18px; accent-color: var(--dash-purple); cursor: pointer; }
@@ -171,22 +171,5 @@
 .v9-ptabs button[aria-selected=true] { color: var(--dash-purple, var(--wb-accent)); box-shadow: inset 0 -2px 0 var(--dash-purple, var(--wb-accent)); }
 .intake-crumb { margin: 0; }
 .intake-crumb span { color: var(--dash-muted); font-weight: 400; }
-.intake-usage-log { margin-top: 32px; }
-.intake-usage-log .search input { height: 38px; }
-.intake-usage-log .search svg { top: 11px; }
-/* .wb9 button { color: inherit } beats antd :where() and paints primary text in ink. */
-.intake-usage-log .ant-btn-primary:not(:disabled) { color: var(--wb-surface); }
-.intake-section-head { display: flex; align-items: center; justify-content: space-between; }
-.intake-section-head h2 { margin: 0; font-size:var(--wb-text-body); line-height: 24px; }
 .intake-muted { color: var(--dash-muted); font-size:var(--wb-text-meta); }
 p.intake-muted { font-size:var(--wb-text-body); }
-.intake-usage-filter { justify-content: space-between; }
-.intake-seg { display: inline-flex; padding: 2px; border-radius: var(--dash-radius); background: var(--dash-chrome-hover); }
-.intake-management .intake-seg button { border: 0; background: transparent; min-height: 28px; padding: 2px 12px; font-size:var(--wb-text-meta); color: var(--dash-muted); }
-.intake-management .intake-seg button[aria-pressed=true] { background: var(--dash-surface); color: var(--dash-ink); box-shadow: 0 1px 2px color-mix(in srgb, var(--mauve-12) 8%, transparent); }
-.intake-redacted { color: var(--dash-muted); }
-.intake-stale { margin-left: 6px; padding: 0 6px; border-radius: 4px; background: var(--wb-warn-soft); color: var(--wb-warn); font-size:var(--wb-text-meta); line-height: 18px; }
-.intake-result::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--wb-text-3); vertical-align: middle; }
-.intake-result.is-copied::before { background: var(--wb-ok); }
-.intake-result.is-viewed::before { background: var(--wb-warn); }
-.intake-management .intake-usage-filter input { flex: 0 0 240px; width: 240px; font-size:var(--wb-text-body); line-height: 22px; }

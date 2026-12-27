@@ -3,6 +3,8 @@ import { EyeInvisibleOutlined, EyeOutlined, ScanOutlined } from '@ant-design/ico
 import type { FirstPasswordRecovery, InitialPasswordChangeResult, LoginAudience, LoginChooserState } from '@shared/login-window';
 import { LoginPoster, LoginWordmark } from './login/LoginBrand';
 import { Button, Card, Input, Label } from './login/primitives';
+import './styles/radix-palette.css';
+import './styles/workbench-tokens.css';
 import './styles/login.css';
 
 type AccountNotice = FirstPasswordRecovery | 'invalid-temporary';
@@ -46,7 +48,8 @@ const cancel = () => void window.loginWindow?.cancel();
 
 export function LoginApp() {
   const [accountNotice, setAccountNotice] = useState<AccountNotice | null>(readPasswordRecovery);
-  const [screen, setScreen] = useState<LoginScreen>(readLoginScreen);
+  const [accountOnly] = useState(() => new URLSearchParams(location.search).get('loginMode') === 'account');
+  const [screen, setScreen] = useState<LoginScreen>(accountOnly ? { state: 'entry' } : readLoginScreen);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
 
@@ -117,7 +120,7 @@ export function LoginApp() {
         <AccountForm username={username} password={password} error={screen.error} notice={accountNotice}
           changeUsername={value => { setUsername(value); clearInvalid(); }}
           changePassword={value => { setPassword(value); clearInvalid(); }}
-          submit={() => void submitAccount()} chooseFeishu={() => void chooseFeishu()} />
+          submit={() => void submitAccount()} chooseFeishu={accountOnly ? undefined : chooseFeishu} />
       );
       break;
     case 'loading':
@@ -162,7 +165,7 @@ export function LoginApp() {
         <LoginWordmark />
         <Card className="login-card">
           <h1 className="login-title" id="login-title">
-            {screen.state === 'initial-password' ? '修改临时密码' : '使用账号和飞书账号登录'}
+            {screen.state === 'initial-password' ? '修改临时密码' : accountOnly ? '使用账号登录' : '使用账号和飞书账号登录'}
           </h1>
           <div className="login-content">{body}</div>
         </Card>
@@ -180,7 +183,7 @@ function AccountForm({ username, password, error, notice, changeUsername, change
   changeUsername: (value: string) => void;
   changePassword: (value: string) => void;
   submit: () => void;
-  chooseFeishu: () => void;
+  chooseFeishu: (() => void) | undefined;
 }) {
   const [visiblePassword, setVisiblePassword] = useState(false);
   const invalid = error === 'invalid';
@@ -209,15 +212,17 @@ function AccountForm({ username, password, error, notice, changeUsername, change
           </Button>
         </div>
         <p className="login-error login-account-error" role={error ? 'alert' : undefined} id="account-error">
-          {error && accountErrors[error]}
+          {error === 'unavailable' && !chooseFeishu ? '账号登录暂时不可用，请联系管理员。' : error && accountErrors[error]}
         </p>
       </div>
       <Button type="submit" className="login-button login-button-wide">登录</Button>
     </form>
-    <div className="login-divider" aria-hidden="true">或</div>
-    <Button type="button" variant="outline" className="login-button login-button-wide" onClick={chooseFeishu}>
-      <ScanOutlined aria-hidden />飞书登录
-    </Button>
+    {chooseFeishu && <>
+      <div className="login-divider" aria-hidden="true">或</div>
+      <Button type="button" variant="outline" className="login-button login-button-wide" onClick={chooseFeishu}>
+        <ScanOutlined aria-hidden />飞书登录
+      </Button>
+    </>}
     <p className="login-support">没有账号或忘记密码，请联系管理员。</p>
   </>;
 }

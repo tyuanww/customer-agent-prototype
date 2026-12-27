@@ -22,6 +22,7 @@ import {
   type ApiRuntimeDiagnosticSink,
 } from './runtime-diagnostics.js';
 import type { ApiDatabaseBootstrapConfig } from './runtime-config.js';
+import { apiPoolOptions, type StackDatabaseGeneration } from './database-pool.js';
 import type { PreparedSearchOperation } from './search-routes.js';
 import type { SearchRepositoryRequest, SearchRepositoryResult } from './search-repository.js';
 
@@ -242,12 +243,11 @@ class PostgresServiceRepository implements ServiceRepository {
 export function createServiceRepository(
   config: ApiDatabaseBootstrapConfig,
   diagnosticSink: ApiRuntimeDiagnosticSink = reportApiRuntimeDiagnostic,
+  generation?: StackDatabaseGeneration,
 ): ServiceRepository {
   return createServiceRepositoryForPool(new Pool({
+    ...apiPoolOptions(config, generation),
     Client: RuntimePoolClient,
-    connectionString: config.connectionString,
-    max: config.poolMax,
-    connectionTimeoutMillis: config.connectionTimeoutMs,
     query_timeout: config.readinessTimeoutMs,
     statement_timeout: config.readinessTimeoutMs,
     idle_in_transaction_session_timeout: 10_000,

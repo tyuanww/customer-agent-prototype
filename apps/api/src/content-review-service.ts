@@ -2,6 +2,8 @@ import { Pool } from 'pg';
 import { parseContractSchema } from '@customer-agent/contracts';
 import { IdentityFailure } from './product-auth-service.js';
 import type { ApiDatabaseBootstrapConfig } from './runtime-config.js';
+import { apiPoolOptions, type StackDatabaseGeneration } from './database-pool.js';
+import { reportDatabaseIdleClientFailure } from './runtime-diagnostics.js';
 
 export type ContentReviewService = Readonly<{
   list: (token: string, cursor: string | null, limit: number) => Promise<unknown>;
@@ -56,17 +58,16 @@ function asIso(value: unknown): unknown {
   return value;
 }
 
-export function createContentReviewService(config: ApiDatabaseBootstrapConfig): ContentReviewService {
+export function createContentReviewService(config: ApiDatabaseBootstrapConfig, generation?: StackDatabaseGeneration): ContentReviewService {
   const pool = new Pool({
-    connectionString: config.connectionString,
-    max: config.poolMax,
-    connectionTimeoutMillis: config.connectionTimeoutMs,
+    ...apiPoolOptions(config, generation),
     statement_timeout: 8_000,
     query_timeout: 10_000,
     idle_in_transaction_session_timeout: 10_000,
     application_name: 'cs-ai-synthetic-content-review',
     maxLifetimeSeconds: 300,
   });
+  pool.on('error', reportDatabaseIdleClientFailure);
 
   async function query<T>(sql: string, values: unknown[]): Promise<T> {
     const client = await pool.connect();

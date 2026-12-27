@@ -91,6 +91,8 @@ import {
   type QueryError,
 } from './features/search/query-view-model';
 
+const EMPTY_QUERY_RESULTS: QueryResult[] = [];
+
 export function QueryApp({ intake = false }: { intake?: boolean }) {
   const [productState, setProductState] = useState<ProductSessionResult | null>(null);
   const signedInSession = productState?.ok && productState.signedIn ? productState : null;
@@ -98,7 +100,8 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
   const productEpochRef = useRef(0);
   const [phase, setPhase] = useState<OverlayPhase>('SEARCH_INPUT');
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<QueryResult[]>([]);
+  const [resultState, setResults] = useState<QueryResult[] | 'empty-scope'>([]);
+  const results = resultState === 'empty-scope' ? EMPTY_QUERY_RESULTS : resultState;
   const [invalidMessage, setInvalidMessage] = useState('');
   const [sessionNotice, setSessionNotice] = useState<SessionNotice | null>(null);
   const sessionNoticeRef = useRef<SessionNotice | null>(null);
@@ -136,8 +139,8 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
   const shellRef = useRef<HTMLDivElement>(null);
   const layoutSequenceRef = useRef(0);
   const lastAppliedLayoutSequenceRef = useRef(0);
+  const faqLayoutFloorRef = useRef(0);
   const contentRevisionRef = useRef(0);
-  const layoutFrameRef = useRef<number | null>(null);
   const hugPassRef = useRef(0);
   const phaseRef = useRef<OverlayPhase>(phase);
   const resultCountRef = useRef<ResultCount>(0);
@@ -162,7 +165,8 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
   const manualSop = useManualSopEntry(intake && !parked && signedInSession !== null, productState?.sessionEpoch ?? 0);
   const hasManualSop = manualSop !== null;
   const manualSopError = manualSop?.error;
-  const measuredSopRef = useRef<{
+  const measuredRef = useRef<{
+    revision: number;
     candidates: IntakeSopCandidatesEvent | null;
     manual: boolean;
     error?: string;
@@ -246,6 +250,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     setLayoutReady(true);
     layoutSequenceRef.current = 0;
     lastAppliedLayoutSequenceRef.current = 0;
+    faqLayoutFloorRef.current = 0;
     contentRevisionRef.current = 0;
     resultCountRef.current = 0;
   }, []);
@@ -453,6 +458,8 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
       setCopiedRank(null);
       setQueryError(null);
     }
+    const sameHandoff = !sessionChanged && !windowChanged && activeHandoffIdRef.current === snapshot.handoff.id;
+    if (!sameHandoff) faqLayoutFloorRef.current = 0;
     activeHandoffIdRef.current = snapshot.handoff.id;
     const preparingOpen = snapshot.contract.phase === 'opening'
       && snapshot.handoff.mode === 'preparing-open';
@@ -460,8 +467,6 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
       && snapshot.handoff.mode === 'opening';
     openingRef.current = openingNow;
     queryInteractiveRef.current = openingNow || snapshot.contract.phase === 'active';
-    layoutSequenceRef.current = snapshot.layout.sequence;
-    lastAppliedLayoutSequenceRef.current = snapshot.layout.ackSequence;
     if (
       sessionChanged
       || windowChanged
@@ -473,6 +478,9 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     } else {
       contentRevisionRef.current = Math.max(contentRevisionRef.current, snapshot.contentRevision);
     }
+    const firstFaqLayout = faqLayoutFloorRef.current;
+    const active = snapshot.contract.phase === 'active';
+    if (firstFaqLayout && active && snapshot.contentRevision < contentRevisionRef.current) return;
     phaseRef.current = snapshot.contentPhase;
     resultCountRef.current = snapshot.resultCount;
     setPhase(snapshot.contentPhase);
@@ -484,6 +492,12 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     );
     setOpening(openingNow);
     setClosing(snapshot.contract.phase === 'closing');
+    const minimumAck = Math.max(firstFaqLayout, lastAppliedLayoutSequenceRef.current);
+    if (firstFaqLayout && active && snapshot.layout.ackSequence < minimumAck) return;
+    layoutSequenceRef.current = intake && active && sameHandoff
+      ? Math.max(layoutSequenceRef.current, snapshot.layout.sequence)
+      : snapshot.layout.sequence;
+    lastAppliedLayoutSequenceRef.current = snapshot.layout.ackSequence;
     setResizeEdge(snapshot.layout.resizeEdge);
     setQueryHeight(snapshot.layout.appliedSize?.height ?? QUERY_INPUT_HEIGHT);
     setQueryWidth(snapshot.layout.appliedSize?.width ?? QUERY_WIDTH);
@@ -509,7 +523,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
         focusQueryInput(false);
       });
     }
-  }, [cancelScheduledInputFocus, focusQueryInput, reportOverlayEvent]);
+  }, [cancelScheduledInputFocus, focusQueryInput, intake, reportOverlayEvent]);
 
   const reportHandoffMilestone = useCallback(
     (
@@ -568,6 +582,9 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
   const reportPhase = useCallback((next: OverlayPhase, resultCount: ResultCount = 0, startsSearch?: true) => {
     setPhase(next);
     resultCountRef.current = resultCount;
+    faqLayoutFloorRef.current = intake && next === 'RESULTS' && resultCount > 0
+      ? layoutSequenceRef.current + 1
+      : 0;
     if (next === 'SEARCH_INPUT') {
       setLayoutReady(true);
     } else if (next !== 'COPIED' && next !== 'FOX_IDLE' && window.customerAgent?.reportQueryLayout) {
@@ -580,7 +597,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
         else void window.customerAgent?.reportUiPhase(next, resultCount, identity);
       }
     }
-  }, [overlayReportIdentity]);
+  }, [intake, overlayReportIdentity]);
 
   const requestQueryLayout = useCallback((phase: OverlayPhase, resultCount: ResultCount) => {
     if (
@@ -663,7 +680,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
         ack,
         requestSessionId: request.sessionId,
         requestSequence: request.sequence,
-        minSequence: lastAppliedLayoutSequenceRef.current,
+        minSequence: Math.max(lastAppliedLayoutSequenceRef.current, faqLayoutFloorRef.current - 1),
         activeSessionId: activeHandoffIdRef.current || request.sessionId,
         currentPhase: phaseRef.current,
         currentResultCount: resultCountRef.current,
@@ -857,6 +874,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
           setLayoutReady(true);
           layoutSequenceRef.current = 0;
           lastAppliedLayoutSequenceRef.current = 0;
+          faqLayoutFloorRef.current = 0;
           contentRevisionRef.current = 0;
           resultCountRef.current = 0;
         });
@@ -969,6 +987,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
           setLayoutReady(true);
           layoutSequenceRef.current = 0;
           lastAppliedLayoutSequenceRef.current = 0;
+          faqLayoutFloorRef.current = 0;
           contentRevisionRef.current = 0;
           resultCountRef.current = 0;
           setOpening(false);
@@ -1030,7 +1049,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
         };
         if (!acceptQueryLayoutAck({
           ack,
-          minSequence: lastAppliedLayoutSequenceRef.current,
+          minSequence: Math.max(lastAppliedLayoutSequenceRef.current, faqLayoutFloorRef.current - 1),
           activeSessionId: activeHandoffIdRef.current || command.sessionId,
           currentPhase: phaseRef.current,
           currentResultCount: resultCountRef.current,
@@ -1088,26 +1107,27 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     }
     if (!isQueryContentLayoutPhase(phase)) {
       hugPassRef.current = 0;
-      measuredSopRef.current = null;
+      measuredRef.current = null;
       return undefined;
     }
-    const measured = measuredSopRef.current;
-    if (layoutReady && measured?.candidates === sopCandidates
+    const measured = measuredRef.current;
+    const firstResults = phase === 'RESULTS' && results.length > 0
+      && measured?.revision !== contentRevisionRef.current;
+    if (layoutReady && !firstResults && measured?.candidates === sopCandidates
       && measured.manual === hasManualSop && measured.error === manualSopError) {
       return undefined;
     }
     hugPassRef.current = 1;
-    layoutFrameRef.current = window.requestAnimationFrame(() => {
-      layoutFrameRef.current = null;
-      measuredSopRef.current = { candidates: sopCandidates, manual: hasManualSop, error: manualSopError };
+    const measure = () => {
+      measuredRef.current = { revision: contentRevisionRef.current, candidates: sopCandidates, manual: hasManualSop, error: manualSopError };
       requestQueryLayout(phase, results.length as ResultCount);
-    });
-    return () => {
-      if (layoutFrameRef.current !== null) {
-        window.cancelAnimationFrame(layoutFrameRef.current);
-        layoutFrameRef.current = null;
-      }
     };
+    if (firstResults) {
+      measure();
+      return undefined;
+    }
+    const frame = window.requestAnimationFrame(measure);
+    return () => window.cancelAnimationFrame(frame);
   }, [closing, hasManualSop, layoutReady, manualSopError, opening, phase, requestQueryLayout, results.length, sopCandidates]);
 
   useEffect(() => {
@@ -1659,7 +1679,8 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
           }
           reportPhase('ERROR'); return;
         }
-        setResults(result.rows); reportPhase(result.rows.length ? 'RESULTS' : 'EMPTY', result.rows.length as ResultCount);
+        setResults(result.emptyScope ? 'empty-scope' : result.rows);
+        reportPhase(result.rows.length ? 'RESULTS' : 'EMPTY', result.rows.length as ResultCount);
       }).catch(() => {
         if (generation === searchGenerationRef.current) {
           setQueryError({ message: '查询服务暂不可用，请重试。', recovery: 'retry-search' });
@@ -2074,7 +2095,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     if (openingRef.current) openingUserInteractionRef.current = true;
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
       if (parked || closing || !queryInteractiveRef.current) {
         return;
@@ -2086,6 +2107,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
       }
       if (
         phase !== 'RESULTS' ||
+        (intake && !layoutReady) ||
         searchInFlightRef.current ||
         searching ||
         copying ||
@@ -2112,7 +2134,7 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
     };
     window.addEventListener('keydown', onWindowKeyDown);
     return () => window.removeEventListener('keydown', onWindowKeyDown);
-  }, [closing, copyScript, copying, dismiss, parked, phase, results, searching]);
+  }, [closing, copyScript, copying, dismiss, intake, layoutReady, parked, phase, results, searching]);
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>): void => {
     if (parked || closing || !queryInteractiveRef.current) {
@@ -2150,7 +2172,8 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
   const intakeScope = intake ? describeIntakeQueryScope(intakeShops) : null;
   const showIntakeFilterError = Boolean(intakeShops.error && (phase !== 'ERROR' || !errorMessage));
   const manualSopControl = manualSop ? <SopQueryEntry entry={manualSop} /> : null;
-  const showQueryResizeGrip = expanded && phase !== 'COPIED' && !parked && !opening && !closing;
+  const showQueryResizeGrip = expanded && phase !== 'COPIED' && !parked && !opening && !closing
+    && (!intake || (!searching && layoutReady));
   const scopeKeys = [...new Set(results.flatMap((row) => isIntakeRow(row) ? [] : row.placeholderKeys ?? []))];
   const showScopeFields = Boolean(
     window.customerAgent?.productSearch
@@ -2515,6 +2538,15 @@ export function QueryApp({ intake = false }: { intake?: boolean }) {
               />
             ) : undefined}
             intake={intake ? { contextId: intakeContextIdRef.current, event: sopCandidates, manualEntry: manualSopControl, manualError: manualSopError,
+              emptyScope: resultState === 'empty-scope',
+              onClearFilters: intakeShops.productIds.length || intakeShops.scenarioIds.length ? () => {
+                pendingScopeRevealRef.current = true;
+                setFiltersOpen(true);
+                if (resultPaneRef.current) resultPaneRef.current.scrollTop = 0;
+                cancelScheduledResultFocus();
+                focusQueryInput(false);
+                void intakeShops.selectConditions({ productIds: [], scenarioIds: [] });
+              } : undefined,
               onLayoutChange: handleIntakeLayoutChange,
               onEditQuestion: () => {
                 cancelScheduledResultFocus();

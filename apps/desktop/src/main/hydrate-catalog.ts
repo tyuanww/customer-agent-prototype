@@ -1,9 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, readFileSync } from 'node:fs';
 import type { ProductCandidate } from '../shared/product-search';
 import type { RankedRetrieval, RetrievalScript } from '../shared/hybrid-retrieve';
-import { assertOffRepoIndexPath, syncRetrievalIndexFromSnapshot } from './retrieval-index-store.ts';
+import { assertOffRepoIndexPath, desktopRepoRoot, writeIndexAtomically } from './retrieval-file.ts';
+import { syncRetrievalIndexFromSnapshot } from './retrieval-index-store.ts';
 import { DEFAULT_HYDRATE_INDEX_PATH, productStackReadPath } from './packaged-retrieval-paths.ts';
 
 export type HydrateCatalog = Readonly<{
@@ -224,13 +223,6 @@ function existingFingerprint(indexPath: string): { releaseId: string; fingerprin
   }
 }
 
-function writeAtomic(indexPath: string, body: string): void {
-  mkdirSync(dirname(indexPath), { recursive: true });
-  const tempPath = `${indexPath}.${process.pid}.tmp`;
-  writeFileSync(tempPath, body);
-  renameSync(tempPath, indexPath);
-}
-
 function serializeHydrateDocument(
   releaseId: string,
   rows: readonly Readonly<{ row: SnapshotRow; questionText: string }>[],
@@ -261,10 +253,6 @@ function serializeHydrateDocument(
       questions: [...row.questions],
     })),
   })}\n`;
-}
-
-function desktopRepoRoot(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 }
 
 export function syncHydrateCatalog(options: Readonly<{
@@ -350,7 +338,7 @@ export function syncHydrateCatalog(options: Readonly<{
       reason: aligned ? 'aligned' : 'dry-run',
     });
   }
-  writeAtomic(indexPath, serializeHydrateDocument(options.releaseId, parsed));
+  writeIndexAtomically(indexPath, serializeHydrateDocument(options.releaseId, parsed));
   return Object.freeze({
     path: indexPath,
     releaseId: options.releaseId,

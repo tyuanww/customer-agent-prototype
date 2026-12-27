@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { validateContractSchema } from '@customer-agent/contracts';
 import type { AuthService } from './auth-service.js';
 import { requestActor } from './access/context.js';
+import { hasExactKeys } from './request-boundary.js';
 import {
   sendConflict,
   sendInternalError,
@@ -15,14 +16,6 @@ import type { NoticeService } from './notice-service.js';
 export type NoticeRouteDependencies = Readonly<{ service: NoticeService }>;
 
 export const NOTICE_VERSION_MAX_LENGTH = 128;
-
-function hasExactKeys(value: unknown, expected: readonly string[]): boolean {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const keys = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return keys.length === sortedExpected.length
-    && keys.every((key, index) => key === sortedExpected[index]);
-}
 
 function idempotencyKey(value: string | string[] | undefined): string | null {
   if (typeof value !== 'string') return null;

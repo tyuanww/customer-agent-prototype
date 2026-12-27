@@ -24,9 +24,17 @@ type PasswordCode = Readonly<{
   expiresAt: number;
 }>;
 class BindingDenied extends Error {}
+class BindingUnavailable extends Error {}
 
 function isSeededBindingId(bindingId: string): boolean {
   return SYNTHETIC_IDENTITIES.some(identity => identity.bindingId === bindingId);
+}
+
+export function requirePilotAccounts(file: string): string[] {
+  const accounts = reloadPasswordAccounts(file, true);
+  const ids = accounts && [...accounts.values()].map(row => row.bindingId).filter(id => !isSeededBindingId(id));
+  if (!ids?.length) throw new Error('Check pilot password accounts: require a private 0600 file with a non-fixture account');
+  return ids;
 }
 
 function credentialRevision(account: PasswordAccount): string {
@@ -56,9 +64,11 @@ function readBody(request: IncomingMessage): Promise<string | null> {
 export function createPasswordIdentityRoutes({ accountsFile, bindingAllowed, mode }: Readonly<{
   accountsFile: string;
   bindingAllowed: PasswordBindingAllowed | undefined;
-  mode: 'synthetic-fixture' | 'product-password';
+  mode: 'synthetic-fixture' | 'product-password' | 'registered-password';
 }>) {
-  loadPasswordAccounts(accountsFile);
+  const pilot = mode === 'registered-password';
+  if (pilot) requirePilotAccounts(accountsFile);
+  else loadPasswordAccounts(accountsFile);
   const file = createSeatPasswordFile(accountsFile);
   const codes = new Map<string, PasswordCode>();
   const changes = new Set<string>();
@@ -66,13 +76,19 @@ export function createPasswordIdentityRoutes({ accountsFile, bindingAllowed, mod
   const isFixture = mode === 'synthetic-fixture';
 
   function hasAccountBinding({ username, bindingId }: Pick<PasswordAccount, 'username' | 'bindingId'>): boolean {
-    if (isSeededBindingId(bindingId)) return username === bindingId;
+    if (isSeededBindingId(bindingId)) return !pilot && username === bindingId;
     if (isSeatBindingId(bindingId)) return bindingId === seatBindingIdFor(username);
     return !isFixture;
   }
   async function allowBinding(bindingId: string): Promise<boolean> {
-    if (isSeededBindingId(bindingId)) return true;
-    try { return (await bindingAllowed?.(bindingId)) === true; } catch { return false; }
+    if (isSeededBindingId(bindingId)) return !pilot;
+    try { return (await bindingAllowed?.(bindingId)) === true; }
+    catch { throw new BindingUnavailable(); }
+  }
+  function credentialStillPrivate(account: PasswordAccount): boolean {
+    const live = reloadPasswordAccounts(accountsFile, true)?.get(account.username);
+    return live?.bindingId === account.bindingId && live.initialPasswordRequired === account.initialPasswordRequired
+      && credentialRevision(live) === credentialRevision(account);
   }
   function locked(username: string): boolean {
     const row = failures.get(username);
@@ -111,7 +127,7 @@ export function createPasswordIdentityRoutes({ accountsFile, bindingAllowed, mod
     }
     const invalid = { error: isFixture ? 'invalid_credentials' : 'invalid' };
     if (locked(username)) { sendIdentityResponse(response, 401, invalid); return; }
-    const accounts = reloadPasswordAccounts(accountsFile);
+    const accounts = reloadPasswordAccounts(accountsFile, pilot);
     if (!accounts) { sendIdentityResponse(response, 503, { error: 'accounts_unavailable' }); return; }
     const account = accounts.get(username);
     if (!account || !hasAccountBinding(account)) { sendIdentityResponse(response, 401, invalid); return; }
@@ -120,6 +136,9 @@ export function createPasswordIdentityRoutes({ accountsFile, bindingAllowed, mod
       sendIdentityResponse(response, 401, invalid); return;
     }
     if (!(await allowBinding(account.bindingId))) { sendIdentityResponse(response, 401, invalid); return; }
+    if (pilot && !credentialStillPrivate(account)) {
+      sendIdentityResponse(response, 503, { error: 'accounts_unavailable' }); return;
+    }
     failures.delete(username);
     if (account.initialPasswordRequired) {
       sendIdentityResponse(response, 409, { error: 'password_change_required' }); return;
@@ -147,12 +166,20 @@ export function createPasswordIdentityRoutes({ accountsFile, bindingAllowed, mod
     if (changes.has(username) || changes.size >= MAX_CONCURRENT_CHANGES) {
       sendIdentityResponse(response, 429, { error: 'busy' }); return;
     }
+    const initial = pilot ? reloadPasswordAccounts(accountsFile, true) : undefined;
+    if (initial === null) {
+      sendIdentityResponse(response, 503, { error: 'accounts_unavailable' }); return;
+    }
+    const proof = initial?.get(username);
     changes.add(username);
     try {
       const result = await file.change({ kind: 'initial', username, currentPassword, newPassword,
         authorizeReplace: async replace => {
           // The writer has the file lock and has just rechecked the credential proof.
           if (!(await allowBinding(bindingId))) throw new BindingDenied();
+          if (pilot && (!proof?.initialPasswordRequired || !credentialStillPrivate(proof))) {
+            throw new Error('Pilot credential changed while authorizing');
+          }
           await replace();
         },
       });
@@ -188,7 +215,7 @@ export function createPasswordIdentityRoutes({ accountsFile, bindingAllowed, mod
     }
     // Re-read after the asynchronous binding check so a reset during that check
     // cannot carry a password proof from the old revision into a new session.
-    const live = reloadPasswordAccounts(accountsFile)?.get(row.username);
+    const live = reloadPasswordAccounts(accountsFile, pilot)?.get(row.username);
     if (!live || live.bindingId !== row.bindingId || live.initialPasswordRequired
       || credentialRevision(live) !== row.revision || row.expiresAt <= performance.now()) {
       sendIdentityResponse(response, 401, invalid); return;
@@ -212,7 +239,10 @@ export function createPasswordIdentityRoutes({ accountsFile, bindingAllowed, mod
       if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
         sendIdentityResponse(response, 400, { error: isFixture && route === '/password' ? 'invalid_request' : 'invalid' }); return;
       }
-      return handler(fields, response);
+      return handler(fields, response).catch(error => {
+        if (!(error instanceof BindingUnavailable)) throw error;
+        sendIdentityResponse(response, 503, { error: 'accounts_unavailable' });
+      });
     });
     return true;
   };

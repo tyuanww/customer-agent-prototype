@@ -3,6 +3,7 @@ import { parseContractSchema, validateContractSchema } from '@customer-agent/con
 import type { Readable } from 'node:stream';
 import type { AuthService } from './auth-service.js';
 import { requestActor } from './access/context.js';
+import { contentIdempotencyKey } from './request-boundary.js';
 import type { ContentImportService } from './content-import-service.js';
 import { CONTENT_UPLOAD_MAX_BYTES } from './content-object-store.js';
 import {
@@ -11,20 +12,16 @@ import {
   sendInternalError,
   sendNotFound,
   sendOverloaded,
+  sendRateLimited,
   sendUnauthorized,
   sendValidationError,
 } from './contract-http-errors.js';
 import type { ContentImportFailure } from './content-import-repository.js';
+import { createOperationRateLimiter } from './route-rate-limit.js';
 
 export type ContentImportRouteDependencies = Readonly<{
   service: ContentImportService;
 }>;
-
-function idempotencyKey(value: string | readonly string[] | undefined): string | null {
-  return typeof value === 'string' && value.length >= 1 && value.length <= 255 && value.trim() === value
-    ? value
-    : null;
-}
 
 function sendImportFailure(reply: FastifyReply, result: ContentImportFailure): FastifyReply {
   reply.header('cache-control', 'no-store');
@@ -51,31 +48,12 @@ function sendImportFailure(reply: FastifyReply, result: ContentImportFailure): F
   return sendInternalError(reply);
 }
 
-function sendRateLimited(reply: FastifyReply): FastifyReply {
-  reply.header('cache-control', 'no-store');
-  reply.header('retry-after', '1');
-  return reply.code(429).send(parseContractSchema('RateLimitedErrorEnvelope', {
-    error: {
-      code: 'RATE_LIMITED',
-      message: '请求过于频繁，请稍后重试',
-      details: { retry_after_sec: 1 },
-    },
-  }));
-}
-
 export function registerContentImportRoutes(
   app: FastifyInstance,
   authService: AuthService,
   dependencies?: ContentImportRouteDependencies,
 ): void {
-  const windows = new Map<string, { start: number; count: number }>();
-  function limit(operation: string, maximum: number): boolean {
-    const now = performance.now();
-    const prior = windows.get(operation);
-    const window = prior && now - prior.start < 60_000 ? prior : { start: now, count: 0 };
-    windows.set(operation, window);
-    return ++window.count <= maximum;
-  }
+  const limit = createOperationRateLimiter();
 
   app.register(async (scope) => {
     scope.addContentTypeParser('multipart/form-data', (request, payload, done) => {
@@ -87,7 +65,7 @@ export function registerContentImportRoutes(
       const actor = await requestActor(request, authService);
       if (actor === null) return sendUnauthorized(reply);
       if (!limit('import', 20)) return sendRateLimited(reply);
-      const key = idempotencyKey(request.headers['idempotency-key']);
+      const key = contentIdempotencyKey(request.headers['idempotency-key']);
       if (key === null) return sendValidationError(reply);
       if (dependencies === undefined) return sendOverloaded(reply);
       const contentType = request.headers['content-type'];
@@ -122,7 +100,7 @@ export function registerContentImportRoutes(
     const actor = await requestActor(request, authService);
     if (actor === null) return sendUnauthorized(reply);
     if (!limit('cancel', 40)) return sendRateLimited(reply);
-    const key = idempotencyKey(request.headers['idempotency-key']);
+    const key = contentIdempotencyKey(request.headers['idempotency-key']);
     if (key === null) return sendValidationError(reply);
     const id = (request.params as { import_batch_id?: string }).import_batch_id;
     const body = validateContractSchema('CancelImportRequest', request.body);

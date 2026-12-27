@@ -1,19 +1,7 @@
-/**
- * Database bootstrap for the synthetic stack.
- *
- * Applies the frozen migrations to the isolated cluster and optionally seeds
- * the minimum governed reference data the synthetic content chain needs.
- * Stacks that serve a real catalog migrate without installing synthetic
- * authoritative sources, notice decisions, or identity bindings.
- *
- * All of this is synthetic. No real Feishu identity, customer data or
- * production source is represented here.
- */
+/** Bootstrap the isolated cluster. Existing catalogs never receive fixture reference data. */
 import { createHash } from 'node:crypto';
-// Import the built package rather than `src/`, whose internal `./x.js` specifiers
-// only resolve after compilation. `stack start` already requires a prior
-// `pnpm build:services`.
-import { applyDatabaseMigrations, inspectDatabaseMigrations } from '../../packages/database/dist/index.js';
+import type { Queryable } from '../../apps/api/src/content-intake/bind-known-principal.ts';
+import { type DatabaseClient, applyDatabaseMigrations, inspectDatabaseMigrations } from '../../packages/database/dist/index.js';
 import { SYNTHETIC_CONTENT_CSV, SYNTHETIC_SOURCES } from './content.ts';
 import { SYNTHETIC_IDENTITIES, type FeishuStackBinding } from './profile.ts';
 import { SEED_INTENT } from './seed.ts';
@@ -31,7 +19,7 @@ function sha256(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-export async function applyMigrations(client): Promise<string> {
+export async function applyMigrations(client: DatabaseClient): Promise<string> {
   const result = await applyDatabaseMigrations(client);
   return `migrations: ${String(result.applied?.length ?? 0)} applied`;
 }
@@ -41,7 +29,7 @@ export async function applyMigrations(client): Promise<string> {
  * idempotent so `start` can run after a partial failure without duplicating
  * rows, and the stack never edits rows it did not create.
  */
-export async function seedReferenceData(client): Promise<string> {
+export async function seedReferenceData(client: Queryable): Promise<string> {
   const digest = sha256(SYNTHETIC_CONTENT_CSV);
   for (const source of SYNTHETIC_SOURCES) {
     await client.query(`
@@ -120,7 +108,7 @@ export async function seedReferenceData(client): Promise<string> {
   return `reference data: ${String(SYNTHETIC_SOURCES.length)} sources, ${String(SYNTHETIC_IDENTITIES.length)} identities`;
 }
 
-export async function seedFeishuBindings(client, bindings: readonly FeishuStackBinding[]): Promise<string> {
+export async function seedFeishuBindings(client: Queryable, bindings: readonly FeishuStackBinding[]): Promise<string> {
   for (const binding of bindings) {
     const userId = `usr_${binding.openId}`.slice(0, 128);
     await client.query(`
@@ -134,7 +122,7 @@ export async function seedFeishuBindings(client, bindings: readonly FeishuStackB
 }
 
 export async function bootstrapDatabase(
-  client,
+  client: DatabaseClient,
   { syntheticReferenceData = true }: Readonly<{ syntheticReferenceData?: boolean }> = {},
 ): Promise<readonly string[]> {
   const steps: string[] = [];

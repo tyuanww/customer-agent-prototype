@@ -166,13 +166,6 @@ html[data-role='dashboard'] .dashboard-shell .dashboard-theme-trigger {
 }
 html[data-role='dashboard'] .dashboard-shell .dashboard-theme-trigger:hover { background: var(--wb-hover); }
 
-html[data-role='dashboard'] .dashboard-shell .intake-operator {
-  margin: 0 0 16px;
-  color: var(--wb-text-3);
-  font-size: var(--wb-text-meta);
-  line-height: var(--wb-line-meta);
-}
-
 html[data-role='dashboard'] .dashboard-shell .intake-facts {
   display: flex;
   flex-wrap: wrap;

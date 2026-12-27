@@ -103,6 +103,63 @@ test('renderer import of main, preload, and database fails', () => {
   });
 });
 
+test('renderer reports modules reachable only from each other or from tests', () => {
+  withProject({
+    'apps/desktop/src/renderer/index.html': '<script type="module" src="./main.tsx"></script>',
+    'apps/desktop/src/renderer/main.tsx': `
+      import "./live";
+      export function load(suffix) { return import("./test-only" + suffix); }
+    `,
+    'apps/desktop/src/renderer/live.ts': 'import "./main";\n',
+    'apps/desktop/src/renderer/cycle-a.ts': 'import "./cycle-b";\n',
+    'apps/desktop/src/renderer/cycle-b.ts': 'import "./cycle-a";\n',
+    'apps/desktop/src/renderer/test-only.ts': 'export const value = 1;\n',
+    'apps/desktop/tests/renderer.test.ts': 'import "../src/renderer/test-only";\n',
+    'apps/desktop/src/preload/login.ts': 'export {};\n',
+    'apps/desktop/src/main/main.ts': 'export {};\n',
+    'apps/desktop/scripts/tool.mjs': 'export {};\n',
+  }, (root) => {
+    const result = checkArchitecture({ projectRoot: root });
+    assert.deepEqual(result.violations.map(({ file, rule }) => [path.basename(file), rule]), [
+      ['cycle-a.ts', 'renderer-unreachable-module'],
+      ['cycle-b.ts', 'renderer-unreachable-module'],
+      ['test-only.ts', 'renderer-unreachable-module'],
+    ], formatReport(result));
+  });
+});
+
+test('renderer follows local imports, aliased types, re-exports, indexes, and literal dynamic imports', () => {
+  withProject({
+    'apps/desktop/tsconfig.json': desktopTsconfig,
+    'apps/desktop/src/renderer/index.html': '<script type="module" src="./main.tsx"></script>',
+    'apps/desktop/src/renderer/main.tsx': `
+      import type { Model } from '@renderer/types.js';
+      import './feature';
+      export type Main = Model;
+      void import('./lazy');
+      void import(\`./lazy-template\`);
+    `,
+    'apps/desktop/src/renderer/types.ts': 'export type { Model } from "./model";\n',
+    'apps/desktop/src/renderer/model.ts': 'export type Model = string;\n',
+    'apps/desktop/src/renderer/feature/index.tsx': 'export { thing } from "./thing.js";\n',
+    'apps/desktop/src/renderer/feature/thing.tsx': 'export const thing = 1;\n',
+    'apps/desktop/src/renderer/lazy.mjs': 'export {};\n',
+    'apps/desktop/src/renderer/lazy-template.ts': 'export {};\n',
+    'apps/desktop/src/renderer/env.d.ts': 'declare const VERSION: string;\n',
+    'apps/desktop/src/renderer/env.d.mts': 'declare const BUILD: string;\n',
+  }, expectClean);
+});
+
+test('renderer reports a missing entry when the desktop build declares a renderer', () => {
+  withProject({
+    'apps/desktop/src/renderer/index.html': '<script type="module" src="./main.tsx"></script>',
+    'apps/desktop/src/renderer/View.tsx': 'export {};\n',
+  }, (root) => {
+    const match = expectRule(root, 'renderer-entry-missing', 'apps/desktop/src/renderer/main.tsx');
+    assert.match(match.detail, /main\.tsx/u);
+  });
+});
+
 test('preload may wrap fixed channels and keep a private channel helper', () => {
   withProject({
     'apps/desktop/src/preload/index.ts': `

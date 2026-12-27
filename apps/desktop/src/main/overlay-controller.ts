@@ -1550,6 +1550,12 @@ export class OverlayController {
     });
   }
 
+  prepareLoginFocus(previous: BrowserWindow | null): void {
+    if (previous && previous === this.query && !this.isInactive() && Number.isFinite(this.ignoreBlurUntil)) {
+      this.armBlurGrace();
+    }
+  }
+
   beginNativeContextMenu(win: BrowserWindow): () => void {
     if (win !== this.query) {
       return () => undefined;
@@ -2159,11 +2165,6 @@ export class OverlayController {
       this.clearPendingQueryBlur();
       return;
     }
-    const focused = BrowserWindow.getFocusedWindow();
-    if (focused && focused !== this.query && focused !== this.fox) {
-      this.clearPendingQueryBlur();
-      return;
-    }
     this.blurRecheckIdentity = this.currentReportOrigin();
     this.pendingQueryBlur = true;
     this.schedulePendingBlurRecheck();
@@ -2181,6 +2182,12 @@ export class OverlayController {
       this.clearPendingQueryBlur();
       return;
     }
+    const query = this.query;
+    const focused = BrowserWindow.getFocusedWindow();
+    if (focused && focused !== query && focused !== this.fox) {
+      this.clearPendingQueryBlur();
+      return;
+    }
     const remaining = this.ignoreBlurUntil - Date.now();
     if (!Number.isFinite(remaining)) {
       return;
@@ -2194,7 +2201,6 @@ export class OverlayController {
     }
     this.pendingQueryBlur = false;
     this.blurRecheckIdentity = null;
-    const query = this.query;
     if (
       (this.overlayState.phase === 'opening' || this.overlayState.phase === 'active')
       && this.live(query) && query.isVisible() && !query.isFocused()

@@ -58,9 +58,12 @@ export class IntakeUsageError extends Error {
 }
 type CatalogEvent = IntakeQueryInvalidation | 'updated';
 type Row = C['IntakeSnapshot']['faq'][number] & { key: string };
+type Scalar = string | number | boolean | null;
+const cloneScalars = <T extends Record<string, Scalar>>(fields: T): T => ({ ...fields });
 export interface IntakeCatalog {
   /** Main-only handle: read/copy always recheck this exact qualification. No token in the projection. */
   read(): { releaseId: string; contextGeneration: number; validUntil: string; faq: Row[]; scopes: C['IntakeEntitlement']['scopes']; vocabulary: C['IntakeVocabulary'][] } | null;
+  isLive(): boolean;
   copy(key: string, options?: { signal?: AbortSignal; stillShown?: () => boolean }): Promise<{ copied: true }>;
   preview(objectId: string): Promise<{ mime: string; bytes: Buffer }>;
 }
@@ -119,7 +122,7 @@ export class ContentIntakeUsage {
     this.invalidate(); return this.generation;
   }
   current(): IntakeCatalog | null {
-    if (this.catalog && !this.catalog.read()) {
+    if (this.catalog && !this.catalog.isLive()) {
       this.catalog = null; if (this.timer) clearTimeout(this.timer); this.timer = null; this.emit('expired');
     }
     return this.catalog;
@@ -243,7 +246,23 @@ export class ContentIntakeUsage {
         throw new IntakeUsageError('STALE');
       };
       const catalog: IntakeCatalog = {
-        read: () => live() ? structuredClone({ releaseId: entitlement.releaseId, contextGeneration: generation, validUntil: entitlement.validUntil, faq, scopes: entitlement.scopes, vocabulary: [...vocabulary.values()] }) : null,
+        isLive: live,
+        read: () => live() ? {
+          releaseId: entitlement.releaseId,
+          contextGeneration: generation,
+          validUntil: entitlement.validUntil,
+          faq: faq.map(({ entry, ...row }) => ({
+            ...row satisfies Record<string, Scalar>,
+            entry: {
+              ...entry satisfies Record<Exclude<keyof Row['entry'], 'questions' | 'productRefs' | 'scenarioRefs'>, Scalar>,
+              questions: entry.questions.map(cloneScalars),
+              productRefs: entry.productRefs.map(cloneScalars),
+              scenarioRefs: entry.scenarioRefs.map(cloneScalars),
+            },
+          })),
+          scopes: structuredClone(entitlement.scopes),
+          vocabulary: structuredClone([...vocabulary.values()]),
+        } : null,
         copy: async (key, options) => {
           assertCopyLive();
           const target = byKey.get(key);

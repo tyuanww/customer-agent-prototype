@@ -1,26 +1,29 @@
-/**
- * Isolated PostgreSQL 15 cluster for the synthetic stack.
- *
- * This owns exactly one private cluster under the stack root: Unix socket
- * only (`listen_addresses = ''`), no TCP listener, no shared service. It never
- * connects to, migrates or stops the user's existing PostgreSQL installation.
- *
- * The cluster is created once and reused across restarts so seeded content and
- * sessions survive a stop/start cycle. `destroy` removes only this directory
- * after verifying it is inside the stack root.
- */
-import { execFileSync } from 'node:child_process';
+/** Stack-local PostgreSQL 15. No shared service or TCP listener. */
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import {
-  appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync,
+  appendFileSync, closeSync, existsSync, lstatSync, openSync, readdirSync, realpathSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from 'pg';
+import { processCommandLine } from './process.ts';
 import {
   DATABASE_ROLES, PG_DATA_DIRECTORY, PG_PORT, PG_SOCKET_DIRECTORY,
   STACK_ROOT, ensureStackDirectories, pgEnvironment, stackEnvironmentForRoot,
 } from './profile.ts';
 
 const TEMPORARY_OWNER = 'stack_owner';
+const POSTGRES_WAIT_MS = 60_000;
+
+function checkControlFile(file: string): boolean {
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.uid !== process.getuid?.())) throw new Error('Invalid PostgreSQL control file');
+  return !!stat;
+}
+
+function childExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
 
 function run(file: string, arguments_: readonly string[], timeout = 120_000): string {
   return execFileSync(file, [...arguments_], {
@@ -28,15 +31,9 @@ function run(file: string, arguments_: readonly string[], timeout = 120_000): st
     env: pgEnvironment(),
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout,
-  }).trim();
+  }).replace(/\r?\n$/u, '');
 }
 
-/**
- * Resolve a PostgreSQL 15 bin directory. Prefers the explicit override, then
- * `pg_config`, then the Homebrew keg, so a machine with 15 installed but not
- * first on PATH still works. Refuses any other major version: the migrations
- * and the readiness probe are frozen to 15.
- */
 export function discoverPg15Bin(): string {
   const candidates: string[] = [];
   if (process.env.CUSTOMER_AGENT_PG15_BIN) candidates.push(path.resolve(process.env.CUSTOMER_AGENT_PG15_BIN));
@@ -70,6 +67,7 @@ export function discoverPg15Bin(): string {
 }
 
 export type ClusterState = 'absent' | 'stopped' | 'running';
+type Postmaster = Readonly<{ pid: number; generation: string }>;
 
 export class SyntheticCluster {
   readonly bin = discoverPg15Bin();
@@ -78,43 +76,132 @@ export class SyntheticCluster {
   readonly log = path.join(STACK_ROOT, 'logs', 'postgres.log');
 
   state(): ClusterState {
-    if (!existsSync(path.join(this.data, 'PG_VERSION'))) return 'absent';
-    return this.isRunning() ? 'running' : 'stopped';
+    const current = this.inspect();
+    return typeof current === 'string' ? current : 'running';
   }
 
-  /**
-   * `pg_ctl status` exits 0 when the server is running and non-zero otherwise,
-   * but its message is localised, so the exit code is the signal we rely on.
-   */
-  private isRunning(): boolean {
+  private inspect(): 'absent' | 'stopped' | Postmaster {
+    if (!existsSync(this.data)) return 'absent';
+    if (realpathSync.native(this.data) !== this.data) throw new Error('Invalid PostgreSQL path');
+    if (!readdirSync(this.data).length) return 'absent';
+    checkControlFile(path.join(this.data, 'PG_VERSION'));
+    if (clusterVersionText() !== '15') {
+      throw new Error('Expected a private PostgreSQL 15 data directory');
+    }
+    const pidFile = path.join(this.data, 'postmaster.pid');
+    const options = path.join(this.data, 'postmaster.opts');
+    checkControlFile(options);
+    checkControlFile(pidFile);
     try {
       run(path.join(this.bin, 'pg_ctl'), ['-D', this.data, 'status'], 20_000);
-      return true;
-    } catch {
-      return false;
+    } catch (error) {
+      if (error instanceof Error && 'status' in error && error.status === 3) return 'stopped';
+      throw error;
     }
+    // pg_ctl status tests PID liveness only. PG15 records the same first five
+    // lines in postmaster.pid and its Unix socket lock, even across config edits.
+    const socket = path.join(this.socket, `.s.PGSQL.${PG_PORT}`);
+    checkControlFile(socket + '.lock');
+    const pid = readFileSync(pidFile, 'utf8').split('\n');
+    const generation = pid.slice(0, 5).join('\n') + '\n';
+    const postmasterPid = Number(pid[0]);
+    // Homebrew can retarget the selected installation while this process is live.
+    const command = processCommandLine(postmasterPid);
+    const binary = command?.match(/^(\/.*\/postgres) -D /u)?.[1];
+    if (!lstatSync(socket, { throwIfNoEntry: false })?.isSocket() || realpathSync.native(this.socket) !== this.socket
+      || !/^[1-9]\d*$/u.test(pid[0] ?? '') || pid[1] !== this.data || !/^[1-9]\d*$/u.test(pid[2] ?? '')
+      || pid[3] !== String(PG_PORT) || pid[4] !== this.socket || pid[5] !== ''
+      || !binary || command !== `${binary} -D ${this.data}`
+      || readFileSync(options, 'utf8') !== `${binary} "-D" "${this.data}"\n`
+      || !readFileSync(socket + '.lock', 'utf8').startsWith(generation)) {
+      throw new Error('PostgreSQL process and socket do not match this stack');
+    }
+    return { pid: postmasterPid, generation };
   }
 
-  /** Create the cluster and start it if needed. Idempotent. */
-  ensureRunning(): void {
+  ensureRunning(allowInit = true): void {
     ensureStackDirectories();
-    for (const [label, directory] of [['PostgreSQL data', this.data], ['PostgreSQL socket', this.socket]] as const) {
-      if (existsSync(directory)) {
-        const stat = lstatSync(directory);
-        if (stat.isSymbolicLink() || !stat.isDirectory()) {
-          throw new Error(`${label} path must be a private directory: ${directory}`);
-        }
-      }
+    const state = this.state();
+    if (state === 'absent') {
+      if (!allowInit) throw new Error('Existing PostgreSQL cluster is missing');
+      this.init();
     }
-    mkdirSync(this.socket, { recursive: true, mode: 0o700 });
-    if (this.state() === 'absent') this.init();
-    if (!this.isRunning()) this.start();
-    const version = Number(run(path.join(this.bin, 'psql'), [
-      '-X', '--no-psqlrc', '--host', this.socket, '--port', String(PG_PORT),
-      '--username', TEMPORARY_OWNER, '--dbname', 'postgres', '--tuples-only', '--no-align',
-      '--command', 'SHOW server_version_num;',
-    ], 30_000));
-    if (Math.trunc(version / 10_000) !== 15) throw new Error(`Synthetic cluster is not PostgreSQL 15: ${version}`);
+    if (state !== 'running') {
+      this.start();
+      if (this.state() !== 'running') throw new Error('PostgreSQL did not start');
+    }
+    this.checkEndpoint();
+  }
+
+  async ensureExistingRunning(registerRollback: ((stop: () => Promise<void>) => void) | undefined): Promise<void> {
+    ensureStackDirectories();
+    const state = this.state();
+    if (state === 'running') return this.checkEndpoint();
+    if (!registerRollback || state === 'absent') throw new Error('PostgreSQL must already be running');
+
+    this.checkSettings();
+    const binary = realpathSync.native(path.join(this.bin, 'postgres'));
+    const out = openSync(this.log, 'a', 0o600);
+    let child: ChildProcess;
+    try {
+      child = spawn(binary, ['-D', this.data], {
+        detached: true, env: pgEnvironment(), stdio: ['ignore', out, out],
+      });
+    } finally { closeSync(out); }
+    let childError = false;
+    child.on('error', () => { childError = true; });
+
+    child.unref();
+    if (child.pid === undefined) throw new Error('Could not launch PostgreSQL');
+    const started: { generation?: string } = {};
+    registerRollback(() => this.rollbackStart(child, started.generation));
+    const deadline = performance.now() + POSTGRES_WAIT_MS;
+    while (!this.postmasterReady(child.pid)) {
+      if (childError || childExited(child)) throw new Error('PostgreSQL exited before startup completed');
+      if (performance.now() >= deadline) throw new Error('PostgreSQL did not become ready');
+      await delay(100);
+    }
+    started.generation = this.verifyChild(child);
+    this.checkEndpoint();
+  }
+
+  private postmasterReady(pid: number): boolean {
+    const file = path.join(this.data, 'postmaster.pid');
+    if (!checkControlFile(file)) return false;
+    const lines = readFileSync(file, 'utf8').split('\n');
+    return lines[0] === String(pid) && /^(ready|standby)$/u.test(lines[7]?.trim() ?? '');
+  }
+
+  private verifyChild(child: ChildProcess, generation?: string): string {
+    const current = this.inspect();
+    if (childExited(child) || typeof current === 'string' || current.pid !== child.pid || (generation && current.generation !== generation)) {
+      throw new Error('PostgreSQL instance changed during startup');
+    }
+    return current.generation;
+  }
+
+  private checkEndpoint(): void {
+    const live = run(path.join(this.bin, 'psql'), [
+      '-XwAt', '-h', this.socket, '-p', String(PG_PORT), '-U', TEMPORARY_OWNER, '-d', 'postgres',
+      '-c', `SELECT current_setting('server_version_num')::int/10000, current_setting('data_directory'),
+        current_setting('unix_socket_directories'), current_setting('listen_addresses')=''`,
+    ], 30_000);
+    if (live !== `15|${this.data}|${this.socket}|t`) throw new Error('Unexpected PostgreSQL endpoint');
+  }
+
+  private async rollbackStart(child: ChildProcess, generation?: string): Promise<void> {
+    if (childExited(child)) return;
+    try { this.verifyChild(child, generation); }
+    catch (cause) { throw new Error('Cannot verify PostgreSQL ownership', { cause }); }
+    // pg_ctl stop would reread the PID file and could target a replacement.
+    try {
+      if (!child.kill('SIGINT')) throw new Error('Signal refused');
+    } catch (cause) { throw new Error('Could not request PostgreSQL fast shutdown', { cause }); }
+    const deadline = performance.now() + POSTGRES_WAIT_MS;
+    while (!childExited(child)) {
+      if (performance.now() >= deadline) throw new Error('PostgreSQL did not exit after fast shutdown');
+      await delay(100);
+    }
   }
 
   private init(): void {
@@ -141,19 +228,30 @@ export class SyntheticCluster {
     ].join('\n'));
   }
 
+  checkSettings(): void {
+    // Let postgres resolve includes and postgresql.auto.conf before starting anything.
+    for (const [setting, expected] of Object.entries({
+      data_directory: this.data, unix_socket_directories: this.socket, port: String(PG_PORT), listen_addresses: '',
+    })) {
+      if (run(path.join(this.bin, 'postgres'), ['-D', this.data, '-C', setting]) !== expected) {
+        throw new Error(`PostgreSQL ${setting} does not match this stack`);
+      }
+    }
+  }
+
   private start(): void {
+    this.checkSettings();
     run(path.join(this.bin, 'pg_ctl'), ['-D', this.data, '-l', this.log, '-w', 'start']);
   }
 
-  /** Stop the cluster without removing data. Safe to call when already stopped. */
   stop(): string {
-    if (this.state() === 'absent') return 'postgres: no cluster';
-    if (!this.isRunning()) return 'postgres: already stopped';
+    const state = this.state();
+    if (state === 'absent') return 'postgres: no cluster';
+    if (state === 'stopped') return 'postgres: already stopped';
     run(path.join(this.bin, 'pg_ctl'), ['-D', this.data, '-m', 'fast', '-w', 'stop'], 60_000);
     return 'postgres: stopped (data retained)';
   }
 
-  /** Remove the cluster directory. Only ever targets the stack root subtree. */
   destroy(): string {
     if (stackEnvironmentForRoot(STACK_ROOT) === 'production') {
       throw new Error('Production cluster removal is disabled');
@@ -170,27 +268,17 @@ export class SyntheticCluster {
     return 'postgres: cluster removed';
   }
 
-  /**
-   * The connection to a database inside this cluster. The database name has no
-   * default on purpose: defaulting to the module constant let a deployment that
-   * set DATABASE_NAME in content.env create one database and then connect to
-   * another, which surfaces only later as "database does not exist". Nothing in
-   * scripts/ is typechecked, so a missing argument would not be caught either.
-   */
-  connect(database: string, user = TEMPORARY_OWNER): Client {
+  connect(database: string, user = TEMPORARY_OWNER, timeoutMs?: number): Client {
     return new Client({
       host: this.socket, port: PG_PORT, user, database,
+      ...(timeoutMs === undefined ? {} : {
+        connectionTimeoutMillis: timeoutMs, query_timeout: timeoutMs, statement_timeout: timeoutMs,
+      }),
     });
   }
 }
 
-/**
- * Create the stack database when missing. Called before migrations, which
- * create the NOLOGIN capability roles. The name comes from the resolved profile
- * so a deployment can keep its own database name: the API's five DSNs are built
- * from the same value, and creating one name while connecting to another would
- * surface only later, as "database does not exist".
- */
+/** Use the same explicit database name as the profile-derived DSNs. */
 export async function ensureDatabase(cluster: SyntheticCluster, database: string): Promise<string> {
   const admin = cluster.connect('postgres');
   await admin.connect();
@@ -203,12 +291,7 @@ export async function ensureDatabase(cluster: SyntheticCluster, database: string
   }
 }
 
-/**
- * Create the LOGIN roles and grant each the single capability role that its
- * pool is allowed to assume. Must run after migrations so the capability roles
- * exist. Roles are plain LOGIN members; the stack never grants table privileges
- * directly and never reuses one login for two capabilities.
- */
+/** Each login has a single capability. Older schemas may lack intake roles. */
 export async function ensureLoginRoles(cluster: SyntheticCluster, database: string): Promise<string> {
   const admin = cluster.connect(database);
   await admin.connect();
@@ -220,13 +303,17 @@ export async function ensureLoginRoles(cluster: SyntheticCluster, database: stri
       [DATABASE_ROLES.review, 'app_backend_review'],
       [DATABASE_ROLES.worker, 'app_backend_worker'],
     ];
-    for (const [login, capability] of roleSpecs) {
+    const intakeSpecs = [
+      ['stack_intake_business', 'intake_business'],
+      ['stack_intake_usage', 'intake_usage'],
+      ['stack_intake_worker', 'intake_worker'],
+    ] as const;
+    const ensureRole = async (login: string, capability: string, optional = false) => {
       const capabilityRole = await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [capability]);
+      if (optional && capabilityRole.rowCount === 0) return false;
       if (capabilityRole.rowCount === 0) throw new Error(`Capability role ${capability} is missing; apply migrations first`);
       const exists = await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [login]);
       if (exists.rowCount === 0) {
-        // The auth/review/worker probes require a single direct, non-inherited
-        // membership; runtime/admin keep default inheritance for their own pools.
         const noInherit = login === DATABASE_ROLES.runtime || login === DATABASE_ROLES.admin ? '' : ' NOINHERIT';
         await admin.query(`CREATE ROLE ${login} LOGIN${noInherit}`);
       }
@@ -235,24 +322,12 @@ export async function ensureLoginRoles(cluster: SyntheticCluster, database: stri
          WHERE r.rolname = $1 AND g.rolname = $2`, [capability, login],
       );
       if (member.rowCount === 0) await admin.query(`GRANT ${capability} TO ${login}`);
-    }
-    const intakeSpecs = [
-      ['stack_intake_business', 'intake_business'],
-      ['stack_intake_usage', 'intake_usage'],
-      ['stack_intake_worker', 'intake_worker'],
-    ] as const;
+      return true;
+    };
+    for (const [login, capability] of roleSpecs) await ensureRole(login, capability);
     let intakeRoles = 0;
     for (const [login, capability] of intakeSpecs) {
-      const capabilityRole = await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [capability]);
-      if (capabilityRole.rowCount === 0) continue;
-      intakeRoles += 1;
-      const exists = await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [login]);
-      if (exists.rowCount === 0) await admin.query(`CREATE ROLE ${login} LOGIN NOINHERIT`);
-      const member = await admin.query(
-        `SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles g ON g.oid = m.member
-         WHERE r.rolname = $1 AND g.rolname = $2`, [capability, login],
-      );
-      if (member.rowCount === 0) await admin.query(`GRANT ${capability} TO ${login}`);
+      if (await ensureRole(login, capability, true)) intakeRoles += 1;
     }
     return `roles: ${String(roleSpecs.length)} login roles ensured; intake logins ${String(intakeRoles)}`;
   } finally {

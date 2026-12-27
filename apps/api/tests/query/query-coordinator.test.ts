@@ -5,94 +5,31 @@ import type {
   QueryOutcome,
   ReleaseId,
   ReleaseSnapshot,
-  Scope,
   SopFlow,
 } from '@customer-agent/unified-contracts';
 import {
   ContentPipeline,
   type BoundedEnrichment,
-  type ContentIndexItem,
 } from '../../src/query/content-pipeline.js';
 import {
   QueryCoordinator,
   type QueryTelemetryEvent,
 } from '../../src/query/query-coordinator.js';
 import { createReleaseStore } from '../../src/query/release-snapshot.js';
-
-const now = '2026-11-05T00:30:00.000Z';
-const releaseId = 'rel_synthetic_qry_001' as ReleaseId;
-const queryId = 'query_synthetic_001' as QueryId;
-const sourceScope = {
-  kind: 'source',
-  tenantId: 'tenant_synthetic',
-  appId: 'app_synthetic',
-  brandId: 'brand_synthetic',
-  shopId: 'shop_synthetic',
-  domain: 'general',
-  sourceId: 'source_synthetic',
-} as Scope;
+import { access, item, now, queryId, releaseId, snapshot as contentSnapshot, sourceScope } from './fixtures.js';
 
 function snapshot(): ReleaseSnapshot {
   return {
-    releaseId,
-    sequence: 1,
-    publishedAt: '2026-11-05T00:00:00.000Z',
-    content: {
-      state: 'ready',
-      indexId: 'idx_synthetic_content_001',
-      indexVersion: 1,
-      itemCount: 3,
-      indexHash: 'a'.repeat(64),
-    },
-    sop: {
-      state: 'ready',
-      indexId: 'idx_synthetic_sop_001',
-      indexVersion: 1,
-      itemCount: 1,
-      indexHash: 'b'.repeat(64),
-    },
+    ...contentSnapshot(),
+    sop: { state: 'ready', indexId: 'idx_synthetic_sop_001', indexVersion: 1, itemCount: 1, indexHash: 'b'.repeat(64) },
   };
 }
 
-function candidate(index: number): ContentIndexItem {
-  return {
-    releaseId,
-    scriptId: `script_synthetic_${String(index).padStart(3, '0')}`,
-    scriptVersion: 1,
-    contentHash: String(index).repeat(64).slice(0, 64),
-    title: `合成发货时效 ${String(index)}`,
-    body: `合成发货原文 ${String(index)}`,
-    questionTexts: ['什么时候发货'],
-    platformScope: ['qianniu', 'douyin'],
-    productScopeType: 'storewide',
-    productScopeRefs: [],
-    effectiveFrom: '2026-01-01T00:00:00.000Z',
-    effectiveTo: null,
-    scope: sourceScope,
-  };
+function candidate(index: number) {
+  return item(index, { questionTexts: ['什么时候发货'] });
 }
 
-function access(overrides: Partial<AccessDecision> = {}): AccessDecision {
-  return {
-    userId: 'usr_synthetic_agent' as never,
-    role: 'agent',
-    state: 'allowed',
-    allowedScopes: [{
-      scope: sourceScope,
-      actions: ['query'],
-      validUntil: '2026-11-06T01:00:00.000Z',
-    }],
-    accessRevision: 1,
-    factsVersion: 1,
-    revocationGeneration: 0,
-    policyVersion: 1,
-    storeSetVersion: 1,
-    resolvedAt: '2026-11-05T00:00:00.000Z',
-    expiresAt: '2026-11-06T01:00:00.000Z',
-    denyReason: null,
-    ...overrides,
-  };
-}
+const shipping = { queryId, text: '合成发货时效', route: 'content' } as const;
 
 function fixture(options: {
   decision?: AccessDecision;
@@ -136,11 +73,7 @@ describe('QueryCoordinator', () => {
       contentQuery: query,
     });
 
-    await expect(f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-    })).resolves.toMatchObject({
+    await expect(f.coordinator.query(shipping)).resolves.toMatchObject({
       kind: 'failure',
       failureCode: 'ACCESS_DENIED',
       retryable: false,
@@ -152,15 +85,11 @@ describe('QueryCoordinator', () => {
   it('fails closed on stale release identity, release lease expiry, and access expiry', async () => {
     const f = fixture();
     await expect(f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
+      ...shipping,
       expectedReleaseId: 'rel_synthetic_qry_old' as ReleaseId,
     })).resolves.toMatchObject({ kind: 'failure', failureCode: 'RELEASE_STALE' });
     await expect(f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
+      ...shipping,
       expectedReleaseId: releaseId,
       releaseLeaseExpiresAt: '2026-11-05T00:20:00.000Z',
     })).resolves.toMatchObject({ kind: 'failure', failureCode: 'RELEASE_LEASE_EXPIRED' });
@@ -168,74 +97,38 @@ describe('QueryCoordinator', () => {
     const expired = fixture({
       decision: access({ expiresAt: '2026-11-05T00:20:00.000Z' }),
     });
-    await expect(expired.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-    })).resolves.toMatchObject({ kind: 'failure', failureCode: 'ACCESS_EXPIRED' });
+    await expect(expired.coordinator.query(shipping)).resolves.toMatchObject({ kind: 'failure', failureCode: 'ACCESS_EXPIRED' });
     expect(expired.query).not.toHaveBeenCalled();
   });
 
-  it('revalidates access after the asynchronous release read', async () => {
-    let clock = Date.parse(now);
-    const expiringAccess = access({
-      expiresAt: '2026-11-05T00:35:00.000Z',
-      allowedScopes: [{
-        scope: sourceScope,
-        actions: ['query'],
-        validUntil: '2026-11-05T00:35:00.000Z',
-      }],
-    });
-    const f = fixture({
-      decision: expiringAccess,
-      now: () => new Date(clock),
-      current: async () => {
-        clock = Date.parse('2026-11-05T00:36:00.000Z');
-        return snapshot();
-      },
-    });
-
-    await expect(f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-    })).resolves.toMatchObject({
-      kind: 'failure',
-      failureCode: 'ACCESS_EXPIRED',
-    });
-    expect(f.query).not.toHaveBeenCalled();
-  });
-
-  it('revalidates the release lease after the asynchronous release read', async () => {
-    let clock = Date.parse(now);
-    const f = fixture({
-      now: () => new Date(clock),
-      current: async () => {
-        clock = Date.parse('2026-11-05T00:36:00.000Z');
-        return snapshot();
-      },
-    });
-
-    await expect(f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-      expectedReleaseId: releaseId,
-      releaseLeaseExpiresAt: '2026-11-05T00:35:00.000Z',
-    })).resolves.toMatchObject({
-      kind: 'failure',
-      failureCode: 'RELEASE_LEASE_EXPIRED',
-    });
-    expect(f.query).not.toHaveBeenCalled();
-  });
+  it.each(['ACCESS_EXPIRED', 'RELEASE_LEASE_EXPIRED'])(
+    'revalidates after an asynchronous release read and reports %s',
+    async (failureCode) => {
+      let clock = Date.parse(now);
+      const expiresAt = '2026-11-05T00:35:00.000Z';
+      const checkAccess = failureCode === 'ACCESS_EXPIRED';
+      const f = fixture({
+        decision: checkAccess ? access({
+          expiresAt,
+          allowedScopes: [{ scope: sourceScope, actions: ['query'], validUntil: expiresAt }],
+        }) : access(),
+        now: () => new Date(clock),
+        current: async () => {
+          clock = Date.parse('2026-11-05T00:36:00.000Z');
+          return snapshot();
+        },
+      });
+      const request = checkAccess ? shipping : {
+        ...shipping, expectedReleaseId: releaseId, releaseLeaseExpiresAt: expiresAt,
+      };
+      await expect(f.coordinator.query(request)).resolves.toMatchObject({ kind: 'failure', failureCode });
+      expect(f.query).not.toHaveBeenCalled();
+    },
+  );
 
   it('returns content, no-hit, cancellation, and stable failure variants', async () => {
     const f = fixture();
-    await expect(f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-    })).resolves.toMatchObject({
+    await expect(f.coordinator.query(shipping)).resolves.toMatchObject({
       kind: 'content',
       queryId,
       releaseId,
@@ -257,9 +150,7 @@ describe('QueryCoordinator', () => {
     const controller = new AbortController();
     controller.abort();
     await expect(f.coordinator.query({
-      queryId: 'query_synthetic_003' as QueryId,
-      text: '合成发货时效',
-      route: 'content',
+      ...shipping, queryId: 'query_synthetic_003' as QueryId,
       signal: controller.signal,
     })).resolves.toMatchObject({
       kind: 'failure',
@@ -270,11 +161,7 @@ describe('QueryCoordinator', () => {
     const broken = fixture({
       contentQuery: vi.fn(async () => { throw new Error('private ranking failure'); }),
     });
-    await expect(broken.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-    })).resolves.toEqual({
+    await expect(broken.coordinator.query(shipping)).resolves.toEqual({
       kind: 'failure',
       queryId,
       failureCode: 'PIPELINE_FAILED',
@@ -284,24 +171,18 @@ describe('QueryCoordinator', () => {
   });
 
   it('ignores a content result that arrives after cancellation', async () => {
+    let start!: () => void;
     let finish!: (result: Awaited<ReturnType<ContentPipeline['query']>>) => void;
-    const delayed = vi.fn(() => new Promise<Awaited<ReturnType<ContentPipeline['query']>>>((resolve) => {
-      finish = resolve;
-    }));
-    const f = fixture({ contentQuery: delayed });
-    const controller = new AbortController();
-    const started = vi.fn();
-    delayed.mockImplementation(() => new Promise<Awaited<ReturnType<ContentPipeline['query']>>>((resolve) => {
-      finish = resolve;
-      started();
-    }));
-    const pending = f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-      signal: controller.signal,
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    const f = fixture({
+      contentQuery: vi.fn(() => new Promise((resolve) => {
+        finish = resolve;
+        start();
+      })),
     });
-    while (!started.mock.calls.length) await Promise.resolve();
+    const controller = new AbortController();
+    const pending = f.coordinator.query({ ...shipping, signal: controller.signal });
+    await started;
     controller.abort();
     await expect(pending).resolves.toMatchObject({
       kind: 'failure',
@@ -339,24 +220,8 @@ describe('QueryCoordinator', () => {
       releaseId,
       flow,
     }));
-    const content = vi.fn(async (input: { queryId: QueryId }) => ({
-      ok: true as const,
-      content: {
-        kind: 'content' as const,
-        queryId: input.queryId,
-        releaseId,
-        candidates: [{
-          candidateId: 'script_synthetic_001',
-          title: '合成发货',
-          body: '合成发货原文 1',
-          copyHandle: 'copy:synthetic',
-          rank: 1 as const,
-        }],
-      },
-    }));
     const f = fixture({
       sop: { matches: (text) => text.includes('过敏'), query: sopQuery },
-      contentQuery: content,
     });
 
     await expect(f.coordinator.query({
@@ -365,23 +230,17 @@ describe('QueryCoordinator', () => {
       route: 'auto',
     })).resolves.toMatchObject({ kind: 'sop', releaseId, flow: { sopId: 'sop_synthetic_001' } });
     expect(sopQuery).toHaveBeenCalledOnce();
-    expect(content).not.toHaveBeenCalled();
+    expect(f.query).not.toHaveBeenCalled();
 
     await expect(f.coordinator.query({
-      queryId: 'query_synthetic_002' as QueryId,
-      text: '合成发货时效',
-      route: 'content',
+      ...shipping, queryId: 'query_synthetic_002' as QueryId,
     })).resolves.toMatchObject({ kind: 'content' });
-    expect(content).toHaveBeenCalledOnce();
+    expect(f.query).toHaveBeenCalledOnce();
   });
 
   it('records query, release, candidate IDs, ranks, and outcomes without question or answer text', async () => {
     const f = fixture();
-    await f.coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-    });
+    await f.coordinator.query(shipping);
     await f.coordinator.query({
       queryId: 'query_synthetic_002' as QueryId,
       text: '另一个不应记录的原始问句',
@@ -438,11 +297,7 @@ describe('QueryCoordinator', () => {
       now: () => new Date(now),
     });
 
-    const result = await coordinator.query({
-      queryId,
-      text: '合成发货时效',
-      route: 'content',
-    });
+    const result = await coordinator.query(shipping);
 
     expect(result.kind).toBe('content');
     expect(runReturned).toBe(false);

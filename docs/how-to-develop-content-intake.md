@@ -1,6 +1,6 @@
 # 如何验证合成资料导入
 
-本入口验证已授权的合成开发，不读真实工作簿、员工或飞书凭据。P1 探针不启动桌面/API/数据库；下方 P2 命令启动独立 Unix socket PostgreSQL，退出后移除该临时集群。FAQ 原生文件选择、参与人确认、上传校验、报告保存、确认直发与坐席查询已接通。当前 OpenAPI 1.22.0/schema.v1.25 合同及35段迁移已冻结并完整版本化接收，新候选按 direct-v1 执行；剩余原生设备人工验收和正式运行接入仍待完成。当前剩余范围见 [TODOS](../TODOS.md)，已取得的平台证据见[杭州分层验收](../evidence/qa/content-intake-p2-hangzhou/README.md)。
+仅用合成数据，禁读真实工作簿、员工资料及飞书凭据。P1 不启桌面、API 或数据库。P2 实库测试用临时 Unix socket PG，退出清理。已打通原生选文件、确认参与人、校验、存报告、确认直发和坐席查询。接收 OpenAPI 1.22.0/schema.v1.25 时有 35 段迁移。新候选走 direct-v1。实机人工验收与正式接入见 [TODOS](../TODOS.md)。
 
 ## 运行
 
@@ -11,25 +11,25 @@ pnpm test:content-intake:p1
 pnpm content:intake:probe
 ```
 
-第一条覆盖 API experiments 权限/审批模型和共享解析包的格式、限制、子进程生命周期。第二条实际生成 `.gstack/content-intake-p1/valid.xlsx`、`missing-c3.xlsx`、`issues.xlsx` 和 `probe.json`；重新从磁盘打开、解析、核对坐标与摘要，不以退出 0 代替验收。可指定不同输出目录：`pnpm --filter @customer-agent/content-intake probe /absolute/owned/output`。目录应为本次专用输出，命令会替换同名探针文件。
+首条验 API 实验权限、审批及共享解析格式、限制与子进程生命周期。第二条写 `.gstack/content-intake-p1/` 的 `valid.xlsx`、`missing-c3.xlsx`、`issues.xlsx`、`probe.json`，回读核对坐标和摘要。可用 `pnpm --filter @customer-agent/content-intake probe /absolute/owned/output` 指定专用目录，同名文件会覆盖。
 
-固定样例含来源页、`faq-p1.1`、非活动域、合法稳定 ID/启停、空相似问法页；有效样例两条合成话术，保留 C2 中文换行；无效样例只清 C3，因此恰好一个 `FAQ!C3 REQUIRED`。错误报告正文为纯字符串单元格，不生成 Excel 公式。
+样例含来源页、`faq-p1.1`、非活动域、稳定 ID、启停和空相似问法页。两条合成稿保留 C2 中文换行。仅清 C3 时报单个 `FAQ!C3 REQUIRED`。报告正文用纯字符串，禁公式。
 
-ZIP 前检逐条约束展开量、局部/中央文件名一致和规范 ASCII 内部部件名，拒绝 Unicode 路径别名、点路径、重复行/单元格及超界列定义；中文表名和单元格内容不受 ASCII 部件名限制。所选页背景图、绘图引用和图片统一阻断，避免 ExcelJS 忽略未支持对象。此限定适用于本轮生成的统一模板；未验证任意第三方导出器的内部 ZIP 命名兼容性。
+ZIP 逐项限展开量，局部与中央文件名须一致。内部部件限规范 ASCII，中文表名及内容不限。拒绝 Unicode 路径别名、点路径、重复行或单元格、超界列定义及所选页背景图、绘图引用和图片，防 ExcelJS 漏读。仅验证统一模板，第三方 ZIP 命名另验。
 
 ## 所有者与复用
 
-- `packages/content-intake`：ExcelJS 4.4.0（MIT）、yauzl 3.4.0（MIT）、saxes 6.0.0（ISC），固定模板及错误坐标、前置预算、模板/报告实物与子进程生命周期。没有通用列映射或客户原表兼容分支。
-- `apps/api/experiments/content-intake-p1`：权限交集、委派模型、候选材料、风险与人工证据/提交点判定。复用已有 test-support JCS/SHA；不进 API dist、不注册 HTTP、不增加数据库权限。
-- P2 `apps/api/src/content-intake` 复用正式 validator、对象存储与该解析包，隔离实库执行器、合成 HTTP 和桌面 Main/preload/界面已消费；生产 app/server 尚未注册新路径。
+- `packages/content-intake`：ExcelJS 4.4.0（MIT）、yauzl 3.4.0（MIT）、saxes 6.0.0（ISC），模板、错误坐标、前置预算、报告实物和子进程生命周期。不做通用映射或客户原表兼容。
+- `apps/api/experiments/content-intake-p1`：权限交集、委派、候选材料、风险、人工证据及提交点。复用 test-support JCS/SHA，不进 API dist，不注册 HTTP，不加数据库权限。
+- P2 `apps/api/src/content-intake` 复用正式 validator、对象存储与该解析包，隔离实库执行器、合成 HTTP 和桌面 Main/preload/界面已消费；正常服务的 intake 注册条件见[运行接入](#运行接入准备与并行边界)。
 
-独立合成装配候选由 `apps/api/experiments/intake-runtime/runtime-candidate.ts` 提供，只供显式本机测试，不读取 `.env` 或启用生产入口。实际校验命令与23项PG15结果见[候选证据](../evidence/qa/intake-runtime-closeout/README.md)；需要复验时使用其中的门控命令，不把其合成provider或账号移入真实运行。Menokin规范整理映射和四域模板验证见[整理说明](reference-intake-menokin-readiness.md)。
+`apps/api/experiments/intake-runtime/runtime-candidate.ts` 仅供本机显式合成测试，不读 `.env`，不开生产入口。复验用[23 项 PG15 证据](../evidence/qa/intake-runtime-closeout/README.md)中的门控命令，正式环境禁用合成 provider 及账号。Menokin 映射与四域模板见[整理说明](reference-intake-menokin-readiness.md)。
 
 ## CSV 与 XLSX 输入
 
-CSV 的 OpenAPI 1.22.0 / schema.v1.24 已冻结并实际 intake；当前消费已前进到仅追加旧 CHECK 执行权限的 schema.v1.25，格式与 HTTP 合同保持不变。`packages/content-intake/src/csv.ts` 与既有 XLSX 解析器通过同一隔离 runner 被 API 消费；`src/faq-rules.ts` 统一拥有两格式的 FAQ/问法业务规则。固定 `csv-parse` 7.0.3（MIT）是运行依赖；严格编码、引号、列结构、来源一致性和预算由 CSV 适配器负责，原件摘要从未转换的 Buffer 计算，保留 BOM 和换行字节。解析通过不代表来源已确认、权限已授予或可以发布。
+CSV 自 OpenAPI 1.22.0 / schema.v1.24 冻结接收，v1.25 仅追加旧 CHECK 执行权限，格式与 HTTP 合同不变。API 通过同一隔离 runner 调用 `packages/content-intake/src/csv.ts` 和 XLSX 解析器。`src/faq-rules.ts` 共管 FAQ 与问法规则。CSV 适配器用固定运行依赖 `csv-parse` 7.0.3（MIT），严验编码、引号、列、来源及预算。原件摘要取原 Buffer，含 BOM 和换行。解析通过不代表确认来源、授权或可发布。
 
-CSV 采用单文件 23 列，保留独立问法编号；同一话术带多问法时重复的 FAQ 字段须相同，否则整批拒绝。来源登记的模板、规则、映射与结构摘要决定输入格式，客户端文件名不能改变登记。CSV 使用 `faq-csv-v1` / `intake-csv-v1` / `faq-csv-columns-v1`；XLSX 保留原规则。原表的一次性整理不增加永久列映射，旧 Excel/CSV 不能直接当作规范模板上传。`experiments/csv/` 仅保留原字节合成夹具，唯一解析实现在 src。当前 Mac 开发态实际上传、XLSX 错误报告、修订、确认发布与另一客服查询复制的结果见[CSV 接入证据](../evidence/qa/intake-csv-runtime/README.md)。生产 HTTP 与真实资料仍未开放。
+CSV 单文件 23 列，问法独立编号，同稿重复字段不一致则整批拒绝。格式依来源登记的模板、规则、映射和结构摘要，不看文件名。CSV 用 `faq-csv-v1` / `intake-csv-v1` / `faq-csv-columns-v1`，XLSX 沿旧规则。原表仅整理一次，不增永久映射，旧表不能直接上传。`experiments/csv/` 只留合成原字节，解析仅在 src。Mac 开发态上传、XLSX 错误报告、修订、确认发布及另一客服查询复制见[CSV 接入证据](../evidence/qa/intake-csv-runtime/README.md)。生产和真实资料另验。
 
 ## P2 权限与持久候选事务
 
@@ -37,56 +37,56 @@ CSV 采用单文件 23 列，保留独立问法编号；同一话术带多问法
 CUSTOMER_AGENT_PG15_BIN=/absolute/path/to/postgresql15/bin pnpm --filter @customer-agent/api test:intake:transactions
 ```
 
-命令使用合成主体、来源和真实生成的 XLSX，执行权限交集、批量授予、撤权保留下游、原始操作键恢复、候选冻结/修订/取消与错误报告回读。数据库安装账户只供该临时测试集群；不得把它接到 API 启动配置。正式运行角色仍无 `content_intake` schema 权限。
+合成主体、来源和生成的 XLSX 验权限交集、批量授权、撤权保留下游、原键恢复、候选冻结/修订/取消和错误报告回读。安装账号限临时集群，禁配 API 启动。此测试不授正式角色 `content_intake` 权限。
 
-服务接口只接收已验证会话和 objectId，不接文件路径、远程 URL、客户端 rows/digest 或 renderer 身份。根 allocation、身份事实、来源/词项及接收对象由测试受控登记；上传 HTTP 已由下述隔离合成宿主接入；正式组织事实维护和运行装配仍待后续。当前任务回执复用 `backend_review.receipts` 的独立 `intake:` 命名空间，候选不依赖 24h HTTP 缓存。永久请求绑定沿用该私有回执的 SHA-256 方式，不依赖有保留期限的 HTTP HMAC 密钥。进程重启可按原 jobId 恢复解析，成功任务返回原候选；提交未知先查原 job/操作，不换键。
+服务仅收已验会话与 objectId，拒绝路径、远程 URL、客户端 rows/digest 和 renderer 身份。测试登记根 allocation、身份事实、来源/词项及接收对象。上传用隔离 HTTP，正式组织事实和运行装配另验。回执用 `backend_review.receipts` 的 `intake:` 空间，以 SHA-256 永久绑定请求，不依赖 24h HTTP 缓存或有期限的 HMAC 密钥。重启以原 jobId 恢复解析或取原候选。提交未知先查原任务或操作，不换键。
 
-商品/场景单元格以英文逗号分隔稳定 ID；服务端只解析同品牌/域且属于品牌通用或当前店的已登记词项。正文和问法分别分配版本，缺行继承。来源版本尚未确认时材料记为 unknown，等待独立确认；不从文件时间推断新旧。K 列 `对应通用条目` 使用精确的 `sourceId/businessEntryId`，空值清除关联、缺行仍继承。内部解析上下文必须显式提供 `scopeKind`；不能从店铺 ID 是否叫 `brand` 推断品牌范围。0028 在发布及回退同一事务内检查通用根、范围、适用条件交集与品牌不可覆盖；坐席读取先过滤资格和选择，再计算店铺覆盖与通用回落，最后分页。多选有未覆盖组合时保留通用稿，标题相似不合并。详见[同题覆盖验收](../evidence/qa/content-intake-p2-family/README.md)。该事务切片的原通过结论不含发布、使用资格或产品接线；后续封闭原子发布和旧写隔离见下文，注册生产角色与真实数据仍未开放。
+商品/场景稳定 ID 用英文逗号分隔，只认同品牌/域下通用或当前店的登记词项。正文、问法分版，缺行继承。来源版本待独立确认时记 unknown，不看文件时间。K 列 `对应通用条目` 精确填 `sourceId/businessEntryId`，空值解除，缺行继承。解析须传 `scopeKind`，禁用店铺 ID `brand` 推断。0028 在发布或回退事务内核通用根、范围、适用交集和品牌不可覆盖。坐席先按资格和选择过滤，再算店铺覆盖与通用回落，最后分页。多选未全覆盖保留通用稿，不按相似标题合并。[同题覆盖验收](../evidence/qa/content-intake-p2-family/README.md)不含发布、使用资格和产品接线。封闭原子发布与旧写隔离见下文。生产角色注册和真实数据未开放。
 
-业务授权、分配母资格和相关主体事实的截止时间由事务模块收集，在写回执后、COMMIT 前统一用数据库时钟复核；新负责人撤权/接管只检查当前资格，发新授权仍须覆盖整段期限。base 检查同时取得既有发布 advisory lock，保护尚无 current 行的首次导入；旧写影响集合由下述 0022 共存门独立校验，不能仅凭 base 检查替代。
+写回执后、COMMIT 前，事务用数据库时钟复核业务授权、分配母资格和相关主体事实截止。新负责人撤权或接管仅验当前资格，发新授权须覆盖全期限。base 检查取发布 advisory lock 保护无 current 行的首次导入。旧写影响集合另过 0022 共存门。
 
-当前额度验证覆盖 actor/source 并发 admission，以及 0029 统一管理的四类对象字节预留、引用保护和明确失败对象释放；10→100 并发准入及 10→100 合成发布历史已验收。取消任务不等于允许删除已登记历史对象；历史保留期与受控历史回收仍待批准，具体命令、口径与证据见[容量核对与历史保留](#容量核对与历史保留第二组)。
+已验 actor/source 并发准入、0029 四类对象字节预留、引用保护、明确失败释放及 10→100 并发准入和合成发布历史。取消任务不准删除历史对象。保留期和受控回收待批。见[容量核对与历史保留](#容量核对与历史保留第二组)。
 
 ## P2 设置内的权限配置
 
-现有 FAQ 合成入口把权限与账号放在侧栏「设置」内，页内分为「权限」「账号」；没有 `dashboardPermissions` 时设置入口不出现。总监、经理按当前 `mayAllocate` 范围配置业务授权；主管、组长不获得配置他人的能力。岗位、账号命令和 43101 登录边界见[资料页与设置页](reference-intake-pages.md)，操作步骤见[如何操作资料页和设置页](how-to-operate-intake-pages.md)。选择已有配置范围和目录返回的具名人员，岗位只选「客服」或「客服主管」。动作集由岗位固定，页面不能单独勾选 `rollback`、`candidate-cancel` 或 `review`。再填写生效/失效时间和原因，先“预览权限”再“确认保存权限”。预览明确显示尚未保存，“返回修改”不写授权。撤销须核对授权记录并填写原因；当前姓名不可用的历史记录仍可按编号、范围、时间及原原因识别和撤销，不猜测人员姓名，也不要求手填员工 ID。本切片不提供 delegation、接管或根 allocation 编辑界面。
+FAQ 合成入口的侧栏「设置」含「权限」「账号」，无 `dashboardPermissions` 则隐藏。总监、经理按 `mayAllocate` 配置，主管、组长不能配置他人。见[岗位、账号命令及 43101 登录边界](reference-intake-pages.md)和[操作步骤](how-to-operate-intake-pages.md)。选现有范围和目录具名人员，岗位限「客服」「客服主管」，动作固定，不单选 `rollback`、`candidate-cancel` 或 `review`。填有效起止和原因，先「预览权限」再「确认保存权限」。预览标明未保存，「返回修改」不写授权。撤销先核记录并填原因。缺当前姓名可按编号、范围、时间和原原因核撤，不猜姓名或要求手填员工 ID。无 delegation、接管或根 allocation 编辑。
 
 | 所有者 | 接线与不变量 |
 | --- | --- |
-| API 原 authority / discovery / service | 复用冻结合同的 `GET /v1/intake/grants`、`POST /v1/intake/grants/preview`、`POST /v1/intake/grants`、`PATCH /v1/intake/grants/{grantId}`；主体目录用 `purpose=grant-recipient`，范围来自 authorization。预览只读，保存重验；列表在 SQL 扫描前限定可管理范围，再复用原资格判断，游标不携带别范围授权 ID |
-| `grants-http.ts` / 既有 management HTTP | grants plugin 注入 management 创建的同一个强制产品会话 service，不另建授权实现或服务实例；当前只由显式合成宿主注册 |
-| Main `ContentIntakePermissions` / 权限 IPC | 持有主体和来源 ID、短期选择句柄、会话代际、人员/当前资格最早截止、固定预览和写请求。到期清理，取消拒绝迟到结果，结果未知只按原请求恢复；sender、main-frame 和会话均在 Main 核验 |
+| API authority / discovery / service | 复用冻结 `GET /v1/intake/grants`、`POST /v1/intake/grants/preview`、`POST /v1/intake/grants`、`PATCH /v1/intake/grants/{grantId}`。目录用 `purpose=grant-recipient`，范围取 authorization。预览只读，保存重验。SQL 扫描前限可管理范围，再验资格。游标不含范围外授权 ID |
+| `grants-http.ts` / management HTTP | 复用 management 唯一强制产品会话 service 和授权实现。[注册条件](#运行接入准备与并行边界) |
+| Main `ContentIntakePermissions` / 权限 IPC | 持主体和来源 ID、短期句柄、会话代际、人员与资格最早截止、固定预览及写请求。到期清理，取消后拒迟到结果，未知只恢复原请求。核 sender、main-frame、会话 |
 | Dashboard preload / `IntakePermissions` | 仅开放 `dashboardPermissions.current/command/onInvalidated`（`dashboard:permissions-current`、`dashboard:permissions-command`、`dashboard:permissions-invalidated`）；renderer 提交选择与确认意图，没有通用 HTTP、员工 ID 输入或凭据 |
 
-[权限配置增量证据](../evidence/qa/intake-grant-management/README.md)记录实际 HTTP＋受限用途池＋PG15 3 项，以及桌面相关单元/组件 80 项通过。真实 Electron 权限闭环在集成后已通过：具名总监预览取消不生效、保存后另一坐席获得新查询资格、撤销后拒绝；980×680 浅色/深色控件可操作且无横向溢出。最终证据见[三线收尾](../evidence/qa/intake-parallel-recovery/three-part-completion/README.md)。命令从 `apps/desktop` 运行：
+[权限配置增量](../evidence/qa/intake-grant-management/README.md)通过 HTTP、受限用途池、PG15 共 3 项及桌面单元/组件 80 项。[集成 Electron 验收](../evidence/qa/intake-parallel-recovery/three-part-completion/README.md)用 `purpose-runtime` 合成宿主，具名总监预览取消无效、保存后具名坐席获新查询资格、撤销后重取拒绝。980×680 深浅色均可操作，无横向溢出。在 `apps/desktop` 运行：
 
 ```sh
 CUSTOMER_AGENT_INTAKE_SYNTHETIC_E2E=1 ./node_modules/.bin/playwright test tests/e2e/content-intake-permissions-real-stack.spec.ts
 ```
 
-用例要求现有 `purpose-runtime` 合成宿主，使用已登记合成总监和具名坐席，验证预览/取消不生效、保存后坐席新查询资格可用、撤销后重新取资格拒绝。它不代表经理身份单独实跑、真实员工名单、生产账号或正式运行装配已验证。版本和原角色上限保持不变。
+未单验经理、真实员工名单、生产账号或正式装配。版本和角色上限不变。
 
 ## P2 来源确认与历史审批兼容
 
-`confirmSource` 仍按精确键、文件摘要、获取方式、来源确认权限及证据版本 CAS 校验；同源整数不能落后已发布版本，相同整数不能换文件，opaque 由有权人显式核对。理由与结果写入永久私有回执，材料摘要不变。
+`confirmSource` 验精确键、文件摘要、获取方式、确认权限和证据版本 CAS。同源整数不得落后发布或同号换文件，opaque 须有权人核对。理由和结果写永久私有回执，材料摘要不变。
 
-当前 `createContentIntakeService` 保留旧内部 adapter 参数以兼容调用位置，但不调用它，也不能借它开启审批写入。新接收和显式修订产生 direct-v1 候选，发布与回退不创建审批包、实例、人工任务或审批事实。四个候选/回退审批写接口返回 `409 MODE_CONFLICT`，旧请求不会被伪装成通过；历史 GET 不触发外部 I/O。
+`createContentIntakeService` 仅留旧 adapter 参数兼容调用，不调用、不启用审批写。新接收和显式修订走 direct-v1。发布与回退不建审批包、实例、人工任务或审批事实。四个候选/回退审批写接口拒绝旧请求并返 `409 MODE_CONFLICT`。历史 GET 无外部 I/O。
 
-旧 approval-v1 候选、不可变谱系、审批证据及回执保留。旧未发布候选须显式修订或重新导入才进入 direct-v1；历史发布物的审批到期/撤销依然限制继承、查询与回退，不能借一次直发复活。测试使用明确的历史 fixture 建立旧资料，生产入口没有绕过策略的开关。[原审批验收](../evidence/qa/content-intake-p2-evidence/README.md)记录历史实现；[直发验收](../evidence/qa/intake-direct-publication/README.md)记录当前消费边界。
+保留 approval-v1 候选、不可变谱系、审批证据及回执。未发布旧稿仅可显式修订或重导转 direct-v1。历史审批过期或撤销仍限继承、查询与回退，直发不能复活。测试用历史 fixture 建旧资料，生产无绕过开关。[原审批验收](../evidence/qa/content-intake-p2-evidence/README.md) · [当前直发验收](../evidence/qa/intake-direct-publication/README.md)
 
 `ready` 不是发布回执。最终写入始终在锁内重新验证来源、质量、权限、事实、会话、范围和基线；不能信任早先 GET 或幂等回执中的 readiness。
 
 ## P1 测量含义与未验证范围
 
-探针分别运行 500 行与 5000 行（10 倍）样例各 10 次，均含六页、排除页合并单元格和八个图片引用；报告进程总延迟 p95/p99、子进程 maxRSS、Node 调用方事件循环 p99、取消到退出耗时、网络尝试数。n=10 的尾值相当于样本最大值，不是 SLA。5000 行不是同量真实内容的容量证明。
+500、5000 行（10 倍）各跑 10 次。样例含六页、排除页合并单元格及八个图片引用。报进程总延迟 p95/p99、子进程 maxRSS、Node 调用方事件循环 p99、取消至退出耗时及网络尝试数。两项尾值均为样本最大值，不能推算 SLA 或真实容量。
 
-唯一预算在 `src/policy.ts`。前置检查覆盖文件字节、ZIP 数量/重复路径/实际展开量、宏/外部关系/XML、坐标/共享字符串/单值与媒体预算。所选页媒体尚未支持就明确阻断；未选页内容不入规范结果，但仍经过资源安全检查。只传有限字节和固定 context 给子进程，不传会话环境。进程取消/超时等待退出后再收新任务。
+`src/policy.ts` 统一预算。预检文件字节、ZIP 数量/重复路径/实际展开量、宏/外部关系/XML、坐标/共享字符串/单值和媒体。所选页不支持媒体则阻断。未选页仍验资源安全，不入结果。子进程只收有界字节和固定 context，隔离会话环境。取消或超时须退出后再接任务。
 
-另对选中页实际读取文本累计设置 300 万 UTF-16 单元预算（`normalizedTextChars`），重复共享字符串按每次引用计数。它在结果序列化前拒绝放大输入，保留 JSON 转义、重复行字段和元数据的输出空间；单格、行数、ZIP 和输出预算须同时满足，不能把各上限相乘当作保证容量。
+选中页实际读取文本限 300 万 UTF-16 单元（`normalizedTextChars`），共享字符串逐次计。序列化前拒绝放大输入，预留 JSON 转义、重复行字段和元数据空间。单格、行数、ZIP 和输出限额同时生效，不能相乘推算容量。
 
-P1 探针本身未验证：CSV 规范入口、SOP 图与媒体导入、商品/场景词项存在性、正式稳定版本分配、来源先后事实、持久 candidate/幂等/PG 竞态、真实飞书人工审批/附件和多客户端、Electron utilityProcess 打包、Windows/Linux/真实 Main 延迟、OS 级内存与出站限制。网络入口观测为零不能证明 OS 无网络能力；`--max-old-space-size` 不限制全部 RSS/Buffer。DB 查询量为 0，是本探针不调用数据库，不能替代 10 倍存量的 PG 查询计划验证。
+P1 未验 CSV 入口、SOP 图和媒体、商品/场景词项存在性、正式稳定版本分配、来源先后、持久候选/幂等/PG 竞态、真实飞书审批/附件和多客户端、Electron utilityProcess 打包、Windows/Linux/真实 Main 延迟及 OS 内存和出站限制。零网络尝试不能证明系统断网。`--max-old-space-size` 不限全部 RSS/Buffer。P1 不查库，10 倍存量 PG 查询计划另验。
 
-依赖审计单列新增生产依赖与全仓已有项。ExcelJS 只使用 uuid.v4，锁到仍提供 CommonJS 的 uuid 11.1.1；minimatch 的 brace-expansion 按兼容 major 锁修复版。新增包沿用现有 Vitest 3.2.7，未启动它的 UI/browser 服务；既有工具链公告不代表本轮已修复。
+新增生产依赖与既有项分别审计。ExcelJS 仅用 uuid.v4，锁 CommonJS 兼容版 uuid 11.1.1。minimatch 的 brace-expansion 按兼容 major 锁修复版。沿用 Vitest 3.2.7，未启 UI/browser 服务，既有公告另处置。
 
 P2 已覆盖的词项、版本、候选与 PG 场景见[事务验收](../evidence/qa/content-intake-p2-transactions/README.md)，不沿用 P1 的零数据库查询结论。
 
@@ -94,173 +94,168 @@ P2 已覆盖的词项、版本、候选与 PG 场景见[事务验收](../evidenc
 
 ## P2 旧发布入口共存门
 
-追加产品迁移 0022 在既有 SQL 发布/回退入口内统一取得 `backend_review.lock_content()`，再进入原发布锁和既有门禁。旧请求只有域，因此按整个绑定域的全部登记来源判定；与 active 或当前新谱系相交时拒绝。不同域发布必须在同一事务继承新目录、统一空 SOP/media 及原审批谱系，不能丢失目录。旧全量回退没有 P2 审批计划，触及新目录或 active 来源时拒绝。
+0022 让旧 SQL 发布和回退先取 `backend_review.lock_content()` 再走原锁和门禁。按整个绑定域的登记来源判断。触及 active 或新谱系拒绝，旧全量回退无 P2 审批计划也拒绝冲突。异域发布同事务继承新目录、统一空 SOP/media 及原审批谱系。
 
-该门没有开放新 schema 的应用权限，也没有提供生产 mode 设置或候选发布接口。现有旧 API 返回 409 冲突；P2 合成桌面的失败恢复与管理入口见下文，生产 mode 设置仍未接入。来源 mode 与目录由隔离测试 fixture 登记，测试成功不代表真实 active 放行。
+旧 API 冲突返 409。0022 不开放新 schema 应用权限、生产 mode 或候选发布。来源 mode 和目录均为隔离 fixture，不放行真实 active。合成管理和恢复见下文。
 
 ```sh
 CUSTOMER_AGENT_PG15_BIN=/absolute/path/to/postgresql15/bin pnpm --filter @customer-agent/database test:integration
 CUSTOMER_AGENT_PG15_BIN=/absolute/path/to/postgresql15/bin CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/content-release.integration.test.ts
 ```
 
-执行 API 实库命令前，按已有 `test:intake:transactions` 配方构建 contracts/database/content-intake runtime。数据库检查覆盖从 21 段账本追加、前序定义漂移拒绝和 ACL；API 检查实际消费者及两会话锁序。逐条谱系继承、后续审批撤销传播沿用 `test:intake:transactions`。证据与剩余发布依赖见[旧写共存验收](../evidence/qa/content-intake-p2-legacy-fence/README.md)。
+API 实库先按 `test:intake:transactions` 构建 contracts/database/content-intake runtime。数据库验从 21 段追加、拒定义漂移及 ACL。API 验消费者和双会话锁序。逐条继承、审批撤销传播仍用该事务命令。见[旧写共存验收](../evidence/qa/content-intake-p2-legacy-fence/README.md)。
 
-旧 owner 上传会在 enqueue 前修改来源指纹，因此 0022 同时保护 `advance_source_snapshots` / `restore_source_snapshots`，并修正 actor admission 与组织审核 worker 的首锁。存在未完成的旧 snapshot reservation 时，来源不能进入 active；先取消并恢复后才可继续。此存储门不代替未来正式启用 API 的批准、base CAS 或使用资格检查。
+旧 owner 上传入队前改来源指纹，0022 保护 `advance_source_snapshots` 和 `restore_source_snapshots`，修正 actor admission 及组织审核 worker 首锁。旧 snapshot reservation 须取消并恢复才能转 active，仍需正式启用 API 批准、base CAS 和使用资格。
 
-批量取消与上传都由 SQL 入口先取内容锁、再取 actor admission 锁；API 不单独取得次级锁。并发回归在 `content-import.integration.test.ts`，验证取消完成后下一次上传成功，并检查阻塞期间的实际 PG 锁集合。
+上传和批量取消的 SQL 先锁内容再锁 actor admission。API 不取次锁。`content-import.integration.test.ts` 验阻塞时 PG 锁集合和取消后再上传。
 
 ## P2 候选质量预览与 SQL 消费探针
 
-`test:intake:transactions` 同时验证内部 `qualityPreview(actor,key)`。它只读冻结材料，每次按 `review` 动作重验资格、完整键、来源、base 与候选状态；不会缓存权限或写质量/发布回执。普通稿复用既有 `qualityTargets`，数据库继续拥有 population 摘要和 `sha256-ranked-v1` 选样。关键稿所有启用条目进入强制复核集合。稳定 ID 由来源和业务 ID 共同生成；完整候选摘要绑定问法、词项、说明和显式停用，避免旧 population 忽略停用时丢失材料身份。
+`test:intake:transactions` 验内部只读 `qualityPreview(actor,key)`。每次按 `review` 重验资格、完整键、来源、base 和候选状态，读冻结材料，不缓存权限或写回执。普通稿用 `qualityTargets`，数据库算 population 摘要和 `sha256-ranked-v1` 样本，关键稿必审全部启用项。稳定 ID 取来源和业务 ID。候选摘要另绑问法、词项、说明与显式停用，补旧 population 对停用的遗漏。
 
-该结果明确标注 `synthetic-quality-preview`，不是持久冻结的质量计划，也不是质量通过证据。`population[].content_hash` 只是抽样投影摘要，不能写进要求 governance hash 的旧 staging。`has_conflict=false` 用于抽样分组，不证明跨来源业务冲突已排除；正式发布还须独立校验。当前预览允许发布前检查材料，不能据此签发发布票据。
+`synthetic-quality-preview` 仅预览，不能当作冻结计划或通过证据，不能签发布票。`population[].content_hash` 是抽样摘要，禁写要求 governance hash 的旧 staging。`has_conflict=false` 仅分组，发布须另核跨来源冲突。
 
-实库测试单独创建合成旧批次和 worker lease，将预览原样送入 `freeze_content_quality_review_plan`，回读冻结的目标数量、population/selection hash；再调用 `record_content_quality_review_evidence` 验证缺扩样、伪造通过、关键稿漏审的拒绝和合法结论落盘。这个消费探针只存在于测试；不会在产品服务中创建旧批次或伪造 owner/dual-review。
+实库测试建合成旧批次和 worker lease，将预览原样交 `freeze_content_quality_review_plan`，回读目标数、population/selection hash。`record_content_quality_review_evidence` 验缺扩样、伪通过、关键稿漏审均拒绝及合法结论落盘。产品不建旧批次或伪造 owner/dual-review。
 
-旧 `OwnerAcceptanceRecord` 只允许 `g1a_offline_only`，原生人工审批不可转换成该记录。实库验证人工审批已通过、质量结论通过仍不能调用未登记的 owner 承接。完整字段差集与下一步验收见[合同交接](reference-content-intake-p2-contract-handoff.md#候选到发布底座的映射差集)。
+旧 `OwnerAcceptanceRecord` 限 `g1a_offline_only`。原生人工审批不可转换。实库验证审批和质量通过仍拒未登记 owner 承接。见[合同交接](reference-content-intake-p2-contract-handoff.md#候选到发布底座的映射差集)。
 
 ### P2 冻结质量计划与逐条检查
 
-在现有隔离 PG / 合成执行器中，先 `freezeQuality(actor,{operationId,key})` 冻结，再 `quality(actor,key)` 读回计划，按返回的精确 `initialScriptIds` 提交 `checkQuality(actor,{operationId,key,phase:'initial',checks})`。每条检查是 `{scriptId,contentHash,defect,reason}`；缺陷必须填写原因，不接受汇总计数或调用方结论。常规稿可自检，关键稿须未参与材料的有权人员。
+合成 PG 用 `freezeQuality(actor,{operationId,key})` 冻结，`quality(actor,key)` 读计划，按 `initialScriptIds` 原样提交 `checkQuality(actor,{operationId,key,phase:'initial',checks})`。逐项交 `{scriptId,contentHash,defect,reason}`，缺陷须填原因，拒汇总或自定结论。常规可自检，关键稿须未参与材料的有权人员。
 
-每轮一次原子提交完整集合；`expansion_required` 时用 `expandedScriptIds` 提交 expanded，包含原初样且其内容和结果保持不变。任一缺陷最终要求整批新版本修订；`passed` 仅表示质量门通过，不取代来源确认、当前权限与事实、负责人承接或最终发布门。使用原 operation 可恢复未知 COMMIT 的历史回执；当前资格与状态要重新读取，不以历史回执发布。
+每轮原子提交全集。`expansion_required` 按 `expandedScriptIds` 交 expanded，原初样内容和结果不得变。缺陷须整批修订。`passed` 仅过质量门，仍验来源、权限、事实、负责人和发布门。未知 COMMIT 用原 operation 取历史回执，重读资格及状态后才能发布。
 
-`0023_intake_quality` 是产品内部封闭存储，不改变正式 wire / 旧质量函数；两张表只追加，旧迁移保持原字节。状态函数从逐条检查计算结论，没有第二个可写的 passed 指针。生产应用角色仍不能访问。实库测试扩展原 `content-intake.integration.test.ts` 与数据库 `postgres.integration.test.ts`，使用上文同一命令与合成输入。
+`0023_intake_quality` 两张私表只追加，生产应用角色禁用。逐条结果决定状态，无可写 passed 指针。保留 wire、旧质量函数和旧迁移。实库覆盖 `content-intake.integration.test.ts` 和 `postgres.integration.test.ts`，沿用上文合成命令。
 
 
 ## P2 原生候选原子发布
 
-同一个 `test:intake:transactions` 命令覆盖实际 XLSX → 来源确认 → 质量 → 原生确认直发 → 按谱系回读材料。只有测试执行器显式建立的原生目录基线可以接续；服务不 bootstrap、不自动迁移旧同域数据；显式同题覆盖由 0028 完整目录守卫在提交点检查。
+`test:intake:transactions` 从 XLSX 经来源确认、质检、确认直发到谱系回读。仅接续测试执行器显式建立的原生基线。服务不建基线或自动迁移旧同域数据。0028 在提交点验同题覆盖及完整目录。
 
-在来源与候选质量通过后，用 `publish(actor,{operationId,key,baseReleaseId,sourceEvidenceVersion,confirmed:true,title,summary})`；旧 approvalEvidenceVersion 或缺少确认均拒绝。发布动作有独立业务授权，不隐含要求 content-manage/review。私有 SQL 在内容锁/发布锁下核对当前门，以数据库时钟记录确认并消费至多 60 秒的票据；候选合法地从等待证据推进到 ready 再 publishing。目录、公告、单 current、永久关联及原 operation 回执一起提交，COMMIT 前再次校验最终截止。direct-v1 不生成 reviewRequest/审批事实；混合谱系中原 approval-v1 的审批期限和继承 owner 记录期限仍有效。
+来源及质检通过后调 `publish(actor,{operationId,key,baseReleaseId,sourceEvidenceVersion,confirmed:true,title,summary})`，拒绝旧 approvalEvidenceVersion 或缺确认。发布单独授权，无需 content-manage/review。私有 SQL 持内容和发布锁重验，按库钟记录确认、消费最长 60 秒票据，候选从等证据经 ready 到 publishing。目录、公告、唯一 current、永久关联和回执同事务，COMMIT 前复验截止。direct-v1 不建 reviewRequest 或审批事实。混合谱系仍验旧审批和继承 owner 期限。
 
-发生 `COMMIT_UNKNOWN` 时，用原 operationId 调 `operationReceipt(actor,operationId,'publish')`，或重试原 direct-v1 publish 请求；成功提交后的历史回执不再触发远程观察，不产生第二个 release。相同键换载荷拒绝；新操作键不能重复发布同一候选。历史回执不代替当前使用资格。隔离管理 HTTP 对应 `GET /v1/intake/operations/{operationId}?action=publish`；取消用 `action=cancel`，两者与当前主体共同限定命名空间。
+`COMMIT_UNKNOWN` 用原 operationId 调 `operationReceipt(actor,operationId,'publish')` 或原样重试 direct-v1。已提交不重复远程观察或发布。拒绝同键换载荷或换键重发同一候选。回执不授权。隔离管理 HTTP `GET /v1/intake/operations/{operationId}?action=publish` 按当前主体和动作隔离，取消用 `action=cancel`。
 
 旧审批格式的未知发布/回退只读原回执，不改写为 confirmed=true 或换键重试。
 
-新字段保留在不可变材料，release_lineage 绑定完整候选及来源内条目；缺行继承、显式停用保留版本历史。不同来源谱系和不同域旧成员完整复制，并按各自 publicationPolicy 重新核对来源/owner 门及历史审批门。内部说明仍只供管理审核；封闭坐席白名单读模型及合成桌面接线见下节，正式生产接入尚未放行。未支持媒体的解析规则保持阻断，非空附件说明不能被本发布入口绕过。具体映射、限制和下一切片验收见[合同交接](reference-content-intake-p2-contract-handoff.md#候选到发布底座的映射差集)。
+不可变材料保留新字段。release_lineage 绑定完整候选及来源内条目。缺行继承，停用保留版本。跨源跨域完整复制旧成员，按 publicationPolicy 重验来源、owner 和历史审批。内部说明限管理审核。未支持媒体和非空附件说明仍阻断。坐席只读白名单见下文，正式接入另批。映射及限制见上文合同交接。
 
 
 ## P2 纠正回退与同题覆盖验证
 
-在 FAQ 工作台提供当前版本和它的上一已发布版本，读取实际影响后由 Main 原生弹窗确认，默认取消。回退生成新的发布版本、公告和永久回执；不直接恢复旧指针，新 direct-v1 回退不创建或复用审批证据。范围不完整时只能走完整纠正稿，目标内容或审批失效时拒绝回退。结果未知须恢复原操作，不能换编号重发。旧审批版本的历史证据见[回退验收](../evidence/qa/content-intake-p2-rollback/README.md)；当前确认直发/回退的实际 Electron→HTTP→PG15 结果见[直发验收](../evidence/qa/intake-direct-publication/README.md)。
+FAQ 工作台列当前和前一发布，读影响后 Main 弹窗确认，默认取消。回退新建版本、公告和永久回执，不恢复旧指针。direct-v1 不建或复用审批证据。范围不全须完整纠正稿，目标内容或审批失效拒绝。未知结果恢复原操作，禁止换号。见[旧审批回退](../evidence/qa/content-intake-p2-rollback/README.md)和[直发与回退整链](../evidence/qa/intake-direct-publication/README.md)。
 
 ```sh
 pnpm test:intake:desktop
 node scripts/probe-intake-family-sql.mjs --output .gstack/family-sql-check.json
 ```
 
-第一条构建并运行原生上传和回退的实际栈用例，需要 Node 24、Electron 和 PG15。第二条使用临时 PG15 验证家族守卫、选择语义及查询计划，并写出可再次消费的 JSON；输出使用本次自有路径，存在时会被替换。其局部目录性能结果不代表完整十倍候选、审批、回执和对象历史存量验收。已有[同题覆盖证据](../evidence/qa/content-intake-p2-family/README.md)保留过一次全量 PG 超时及修后受影响项复测，不将其改写为一次全量通过。
-
-## P2 使用资格与按店目录
-
-受控合成执行器调用 `issueEntitlement(actor,request)` 和 `snapshot(actor,{entitlementId,cursor?,limit?})`。OpenAPI 1.17.0 的 request 显式包含 shopId/contextGeneration/productIds/scenarioIds/releaseId；身份与私有会话引用来自认证模块。API 将选择及会话绑定原子保存到 0025 的不可变上下文，每页从数据库复原选择并锁定核验当前会话，调用方不能补传 sessionId 或分页选择。请求与返回用当前正式 validator，分页 limit 为 1–100，默认 50；整页去重词项最多 100，必要时提前分页。启用单条引用合计超限在冻结/发布前返回 FILE_LIMIT，须拆分业务条件；不截断词项，历史超限条目仍可显式停用。
-
-同一资格分页须沿用相同会话和选择；换店、重新登录或改变选择后重签。新资格只能签 current，可指定 releaseId 作 CAS。普通新发布时旧页保持自己的 release；若希望展示新版，重新取资格并完成全部页面后整体替换，不能把新旧页合并。实际空目录必须能替换旧目录。游标只定位，不授予权限；每页均重验，不能把回执/旧资格/hash 当权限。
-
-查询窗口复制前重新读取目标所在页并核对资格、条目和词项；断网或核对失败时不写剪贴板。资格到期时清空结果；组织事实不可用通过受限的 `facts-expired` 失效事件提示稍后重试。失效事件带查询关联标识，窗口只处理当前查询的通知；该标识不授予权限。服务端响应和本机剪贴板写入之间不能形成跨机器原子操作，已经复制的内容也无法撤回。
-
-资格失败按 reason 恢复：SCOPE_DENIED/PERMISSION_CHANGED 核对登录及范围；ORG_FACTS_UNAVAILABLE 刷新组织事实；APPROVAL_UNAVAILABLE/APPROVAL_REVOKED 表示历史 approval-v1 依据失效，停止使用并核对历史资料；LEASE_EXPIRED 重签；BASE_CHANGED 重新取 current；MODE_CONFLICT 处理尚未支持的目录模式。Main 的 `ContentIntakeUsage` 已拥有完整分页、当前店/选择、迟到回调、原文复制与失效通知；单资格自然到期和精确 FORBIDDEN/LEASE_EXPIRED 只影响该资格，其他有效句柄仍受自己的原截止约束，真正会话/权限/审批失效才清除全部句柄。失败不会复活或延长资格。根级合成 HTTP 探针现在通过实际 `ProductHttp` / `ProductSession` 消费该模块；凭据仅驻留隔离进程内存，测试替换本机员工显示名读取，不读取用户 profile。合成 profile 的 Main factory、白名单 IPC 和 renderer 已接线；生产 factory 与未覆盖设备项仍待验收；此前持久化和最终复审见[使用资格上下文验收](../evidence/qa/content-intake-p2-usage-context/README.md)。
-
-封闭路由适配器 `apps/api/src/content-intake/usage-http.ts` 只由隔离合成宿主注册六个正式路径：`GET /v1/intake/authorization`、`GET /v1/intake/sources`、`GET /v1/intake/sources/{sourceId}/vocabulary`、`GET /v1/intake/shop-directory`、`POST /v1/intake/entitlements` 与 `GET /v1/intake/snapshot`。复用当前产品认证，原样保留私有 actor 引用；不接受额外身份/选择字段，重复查询参数不覆盖，错误统一为 `IntakeError` 并返回 `no-store`。生产 app/server 工厂未注册它。
-
-`ProductHttp` 默认响应上限仍为 1 MiB；Main 的目录请求显式传入 32 MiB 总预算的剩余额度，每次 HTTP 读取也受同一剩余额度限制。合法 100 条长话术页可超过旧默认上限；没有截断或自动重试。错误诊断只写 HTTP 状态、已知错误类型/errno 和耗时，路径、游标、资格 ID、凭据与上游消息不进入日志。
-
-本机定向验证：`CUSTOMER_AGENT_PG15_BIN=<PG15 bin> pnpm --filter @customer-agent/api test:intake:transactions`。使用临时 Unix socket PG，不读业务数据库；原生 Windows 不能直接运行此 PG harness，WSL 可提供 Linux 后端证据。远端需独立无特权目录并遮蔽生产路径；按 [远端测试流程](how-to-remote-development-and-deployment.md) 从已审阅 Git SHA 导出，不能把它变成生产发布。
-
-
-## P2 授权店铺与来源发现
-
-合成宿主调用 `authorizations(actor,{cursor?,limit?})` 与 `sources(actor,{cursor?,limit?})`，HTTP 使用上面的两个 GET 路径。身份只能来自产品认证对象及其私有会话；每页持有内容锁和会话锁，读取新鲜组织事实、正式业务授权谓词与分配资格。具体来源的 `actions`、`mayAllocate`、`mayDelegate` 分开投影，不能互相推断。范围内多个重叠凭据保守取有效截止；零权限返回空集合，不等于连接失败。
-
-游标由服务端签名，绑定会话、列表类型、完整投影和最早截止；列表变更或服务重启后返回 `PERMISSION_CHANGED`，从第一页重读。每次最多 100 条，全部有权来源超过 5000 时返回 `FILE_LIMIT`，不截断。此分页不会创建业务回执或续期使用资格。`0026_intake_discovery_index` 用来源在动作之前的非撤销授权索引支撑每页即时复核；不缓存授权结果，不改变正式谓词，0001–0025 字节保持不变。同一来源的重叠授权先按动作/种类聚合，业务谓词每组只计算一次，避免逐条授权重复扫描。
-
-Main `loadIntakeAccess(session,signal?)` 收齐两张列表并再次完整核对权限，返回 `{validUntil,shops,sources,capabilities}`；只作过期即失效的选择提示，不能拿它查询/复制。复读核对可见的权限变化，并非跨 HTTP 原子快照；来源独立更新及读完后的变更由后续资格签发重新核验。沿用 `ContentIntakeUsage.select/refresh` 签发当前店资格。发现读取最多每张表 50 页、三次列表读取合计 8 MiB；达到预算显式失败，不保证所有字段均取最大长度时可容纳 5000 个来源。取消、会话变更、重复分页、错范围和读间撤权均不输出部分菜单。品牌通用范围不是可选店，未获 query 资格的分配者也不会获得可查询店铺。
-
-该早期发现合同没有店铺展示名；当前已接入 0033 的名称目录，Main 仍以稳定店铺 ID 作为授权依据，名称只用于显示。生产工厂仍未注册新能力；仅下述显式 loopback 合成 profile 接入了 Main/renderer。实库及实际桌面会话消费通过既有 `test:intake:transactions` 入口运行，详见[本轮验收](../evidence/qa/content-intake-p2-discovery/README.md)及下方[正式用途合同贯穿合成 HTTP 与本机 Electron](#正式用途合同贯穿合成-http-与本机-electron)。
+Node 24、Electron、PG15 运行首条构建及上传回退联调。第二条用临时 PG15 验家族守卫和 `usage-sql.ts`，独立枚举条件、覆盖、最早截止，含空页、未来生效及被覆盖稿。JSON 会覆盖，限自有路径。局部性能不代表十倍候选、审批、回执与对象历史。[同题覆盖证据](../evidence/qa/content-intake-p2-family/README.md)含全量 PG 超时和修后局部复测，未全量通过。
 
 ## P2 桌面 Query 合成入口
 
-该切片连接“合成会话 → 授权店铺/商品/场景 → 已发布适用 FAQ → 原文复制”。开发态设置 `CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE=faq-v2`，同时提供不同端口的 `CUSTOMER_AGENT_DESKTOP_API_ORIGIN` 与 `CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN`（只能是 `http://127.0.0.1:<port>`）。然后运行 `pnpm dev`。未配置 flag 维持既有行为；flag 拼错、缺 origin 或使用远程 origin 都拒绝启动。
+`pnpm dev` 设 `CUSTOMER_AGENT_DESKTOP_CONTENT_INTAKE=faq-v2`，`CUSTOMER_AGENT_DESKTOP_API_ORIGIN` 和 `CUSTOMER_AGENT_DESKTOP_IDENTITY_ORIGIN` 用 `http://127.0.0.1:<port>`，身份端口为 API 加一，避开生产端口。缺 flag 走旧入口，错配拒启。打包在 `synthetic-stack.json` 的 `synthetic-local` 设 `"contentIntake":"faq-v2"`。标准栈缺路由，须隔离合成宿主、已登记来源权限与发布物、获批会话。
 
-打包配置解析器支持在 `synthetic-stack.json` 的 `synthetic-local` 对象中添加 `"contentIntake":"faq-v2"`，指定版本已有 Windows 打包态验收，见[杭州记录](../evidence/qa/content-intake-p2-hangzhou/README.md)；不能推断后续回退/同题覆盖已在该包验收。标准 synthetic-stack 服务尚未注册上述五条使用路由，不能只加 flag 就声称完整服务可用；需要已经登记合成来源/权限/发布物的隔离宿主和已批准会话入口。可复现原生验收用下述仓库测试，它自己创建两个 loopback 合成 wire 服务与独立 userData，退出清理，不访问生产服务：
+正常 API 在产品认证及 `intakeDependencies` 齐备时注册 `apps/api/src/content-intake/usage-http.ts`，隔离合成宿主也复用此插件。见[运行接入](#运行接入准备与并行边界)。Query 在 `/v1/intake` 下使用 GET `/authorization`、`/sources`、`/sources/{sourceId}/vocabulary`、`/shop-directory`、`/snapshot`，POST `/entitlements`。复用认证原 actor 和私有会话。拒绝额外身份、选择字段及重复查询参数，统一 `IntakeError` 和 `no-store`。
 
-```sh
-pnpm --filter @customer-agent/desktop build
-pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/content-intake-query.spec.ts
-```
+### P2 授权店铺与来源发现
 
-Main `ContentIntakeQuery` 从授权发现组合选店，查询时通过 `ContentIntakeUsage` 重新取得完整资格快照。词项从冻结的 `GET /v1/intake/sources/{sourceId}/vocabulary` 完整分页读取，按授权店铺/品牌/域校验，最多 5000 词项、8 MiB；改名、撤权或分页内容变化要求重读。结果区的商品/场景支持多选与清除，空维度不增加该维度过滤，仍受店铺与来源授权限制。Main 校验菜单成员后把稳定 ID 交给原使用资格；换店清选择，换条件撤旧结果与复制、保留问题、等待手动查询。胶囊只留“筛选”入口。检索复用 retrieval-core，标题/启用问法权重 3，正文 1，固定 BM25 k1=1.2、b=0.75；按快照顺序稳定破同分。这条检索链只产出 FAQ 结果。独立 SOP 运行时的 profile 与验收见[桌面 SOP 验证](how-to-verify-sop-continuation.md#桌面正常后端联合验证)。最多 5000 条、2 MiB 检索字段输入；超限整次返回 LIMIT，不交付截断结果。计算后让出事件循环，再复核原资格，不能把计算期间到期的正文投影出来。
+`authorizations`、`sources` 每页持内容和会话锁，重验组织事实、业务权限与分配资格。`actions`、`mayAllocate`、`mayDelegate` 独立。重叠取保守截止，无权返空。签名游标绑定会话、列表类型、完整投影和最早截止。列表变化或重启报 `PERMISSION_CHANGED`，重读首页。每页 100，有权来源超 5000 报 `FILE_LIMIT`。0026 按来源索引未撤授权，按动作、种类聚合。发现不缓存授权、不写回执、不续期。
 
-各 profile 的装配和旧检索入口见[桌面查询与工作台装配](reference-project-architecture.md#桌面查询与工作台装配)。本节步骤验证 loopback 合成入口。
+Main `loadIntakeAccess` 复核两表后投影 `{validUntil,shops,sources,capabilities}` 限时选店。跨 HTTP 非原子，签发重验。每表 50 页，三次共 8 MiB，可少于 5000 项。超限、取消、换会话、重页、越界或撤权拒整份。品牌通用和无 query 不可选。0033 名称仅展示，失败留授权 ID。
 
-`cancel` 停止查询及在途复制；独立店铺发现由后一次发现、会话改变或窗口销毁取消。复制只接受当前展示的 key：资格 owner 使用装配快照时保存的原始页游标，以原资格重新请求目标所在页（最多 100 条），由服务端复核授权、父链、发布依赖、该页词项和数据库时钟截止。Main 确认目标来源、业务编号、版本和完整条目与展示时一致，再核对会话、选择和展示句柄，才写原文；目标缺失或不一致时失败关闭。撤权和到期通知界面清除结果；网络不可用或 5 秒超时不写剪贴板、提示重试，已完成的离线快照仍只保留至原本地截止。超时同时检查本机墙钟和单调时钟的请求前后差值，任一超限或倒退均拒绝。取消、切换或迟到响应不能复制，也不能撤销新的上下文。服务端完成核验到本机写入之间仍有网络和调度间隔，不承诺与撤权提交原子同步。FAQ 查询和复制沿用自己的授权快照。原生菜单、托盘与 Dock 可进入 FAQ 专用资料审核页，页面按资料管理权限显示可用入口。FAQ 正文展示和复制均保留原换行。
+`ContentIntakeQuery` 读齐冻结词项，验店、品牌及域，限 5000 项、8 MiB。改名、撤权或分页变化重读。「筛选」可多选、清空商品和场景，空维度仍受店及来源授权。Main 验菜单 ID 后调用 `ContentIntakeUsage.select/refresh`。换店清条件，切条件撤结果及复制，留问题手动查。
 
-上述两项原生测试使用冻结合同 wire double；真实 API/PG 与桌面整链入口见下方独立合成联调章节，此前封闭 PG → HTTP → Main 探针证据独立保留。新上传/校验管理入口已接通。商品/场景筛选已完成本组合成验证；店铺名称目录已接到查询选择器；名称异常保留编号，剩余平台人工验收仍待完成；已有设备结果按版本复用，不重新列为全未做。窗口与合成测试通过不代表真实飞书/数据、生产 factory/ACL/activation 放行。
+### P2 使用资格与按店目录
 
-## P2 管理候选与人工质量检查
+`issueEntitlement(actor,request)` 按 OpenAPI 1.17.0 验 `shopId/contextGeneration/productIds/scenarioIds/releaseId`，0025 原子绑定会话及选择。换店、条件或重登须重签。仅签 current，可用 releaseId 作 CAS。`snapshot(actor,{entitlementId,cursor?,limit?})` 每页锁内复核，不收会话和选择。普通发布后旧资格仍读原 release。新版含空目录均收齐后整份替换。
 
-同一显式 FAQ 合成 profile 的工作台支持候选分页、材料及差异、冻结抽样、逐条人工判断和原操作回执恢复。列表使用实际来源权限，不按旧 coach/owner 名称授予权限。每页最多显示 20 条检查；未保存的编辑阻止翻页/提交，未提交草稿需明确放弃才能切候选。回执是历史记录，提交后重新读取检查状态。退出登录清空内存；关闭窗口或应用会提示正在处理/结果不明及尚未提交判断。强制关闭不是撤销服务端操作。
+每页 1–100 条，默认 50，去重词项上限 100，必要时提前分页。单条超限冻结或发布前报 `FILE_LIMIT`，须拆条件或显式停用旧条目。Main 逐页用 32 MiB 总余额，可超 `ProductHttp` 默认 1 MiB。不截断或自动重试，仅记 HTTP 状态、已知错误或 errno、耗时。
+
+`SCOPE_DENIED` 或 `PERMISSION_CHANGED` 核对登录与范围。`ORG_FACTS_UNAVAILABLE` 刷新组织事实。`APPROVAL_UNAVAILABLE` 或 `APPROVAL_REVOKED` 停用并核对历史 approval-v1。`LEASE_EXPIRED` 重签，`BASE_CHANGED` 重取 current，`MODE_CONFLICT` 核对不支持的目录模式。
+
+### 检索与复制复核
+
+每次重取完整资格快照。FAQ 用 retrieval-core BM25，标题及启用问法权重 3、正文 1，k1=1.2、b=0.75，同分按快照顺序。超 5000 条或 2 MiB 字段报 `LIMIT`。计算后让出事件循环，重验原资格再投影。见[选款、弃权及装配](reference-project-architecture.md#桌面查询与工作台装配)和[独立 SOP](how-to-verify-sop-continuation.md#桌面正常后端联合验证)。
+
+Main 仅收当前展示 key，按原资格及游标重读目标页。API 验授权、父链、发布依赖、页词项和数据库截止。Main 验来源、编号、版本、完整条目、会话、选择及展示句柄才写原文，保留换行。缺失、不符、双钟超限或倒退均拒写。断网或超 5 秒拒写并提示重试。复核到写入有网络调度间隔，已复制不可撤回。
+
+`cancel` 停查询及在途复制。新发现、换会话或销毁取消发现。迟到响应不能复制或撤销新上下文。到期清结果，自然到期或 `FORBIDDEN/LEASE_EXPIRED` 仅废当前资格。会话、权限或历史审批失效清所有句柄。断网或失败不续期，快照最多保留至原截止。`facts-expired` 提示稍后重试。窗口只认当前查询通知，关联标识不授权。
+
+### 验收与证据范围
+
+原生 Query 使用冻结合同替身、相邻回环端口及临时 userData，结束清理。与管理联调一起运行。
 
 ```sh
 pnpm --filter @customer-agent/desktop build
 pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/content-intake-real-stack.spec.ts tests/e2e/content-intake-query.spec.ts
 ```
 
-当前冻结合同下，新候选支持来源确认、人工质量检查和原生确认直发；历史审批只读。Main 从已读取材料和候选冻结摘要、基线、来源证据版本、confirmed 和操作编号，renderer 只提交用户意图与表单。取消弹窗不发 HTTP、不建立未知操作；确认后重新核对会话、权限与取消代际。来源丢响应重放原 POST，direct-v1 发布可查询原回执或重试完全相同的请求；旧审批 wire 的未知操作只查回执。已确认发布后读取失败不会回退为未知写入。
+实库探针用临时 Unix socket PG、`ProductHttp` 和 `ProductSession`。替换显示名读取，不读用户 profile，凭据仅驻隔离进程内存。Windows 用 WSL 验后端。远端用已审 SHA、无特权独立目录并遮蔽生产路径。见[远端测试](how-to-remote-development-and-deployment.md)。
 
-未保存质量判断与工作流表单互斥。退出登录或强制关闭会丢弃内存恢复信息，界面/原生关闭提示不等于服务端撤销，也不承诺跨重启恢复。质量 passed 不代替发布授权；常规自检、关键稿独立质量判断沿现有规则保留，取消的是组织审批流程。
+```sh
+CUSTOMER_AGENT_PG15_BIN=<PG15 bin> pnpm --filter @customer-agent/api test:intake:transactions
+```
 
-新上传不能默认空基线或从登录 userId 推断 principalId。最小管理上下文已按 OpenAPI1.19.0 / schema.v1.21 冻结接收，隔离 API 和 Main 实际会话探针已消费；参与人目录复用 1.16 已冻结的 `GET /v1/intake/principals`，本轮隔离宿主和 Main 合成探针已实现消费，不另建一份目录。
+PG → HTTP → Main 历史探针覆盖撤权与空目录替换。见[资格验收](../evidence/qa/content-intake-p2-usage-context/README.md)与[发现验收](../evidence/qa/content-intake-p2-discovery/README.md)。整链见[独立合成联调](#p2-独立-apipg-与桌面合成联调)及[正式用途合同联调](#正式用途合同贯穿合成-http-与本机-electron)。
+
+合成验证覆盖筛选及上传。菜单、托盘、Dock 按资料管理权限开放审核。[杭州 Windows 证据](../evidence/qa/content-intake-p2-hangzhou/README.md)限记录版本，回退、同题覆盖及其余设备另验。真实飞书、数据、环境 ACL 和 activation 另批。
+
+## P2 管理候选与人工质量检查
+
+FAQ 合成工作台按来源权限展示候选、材料、差异及冻结抽样。检查每页 20 条，未保存禁翻页或提交。换候选须放弃草稿。判断与表单互斥。提交后重读状态，回执只反映历史。关闭提示未交判断、处理中及未知结果。退出或强关丢失内存恢复信息，服务端操作继续。
+
+命令见[验收与证据范围](#验收与证据范围)。
+
+来源确认、人工质检、原生确认直发由 Main 冻结摘要、基线、来源证据版本、confirmed 和操作编号。renderer 交意图和表单。取消不发请求，确认重验会话、权限和取消代次。丢响应后来源重放原 POST，direct-v1 查回执或原样重试，历史审批只查回执。发布后读取失败保留已确认状态。
+
+常规自检、关键稿独立判断保留。质检通过仍须发布授权。
+
+新上传读最小管理上下文（OpenAPI 1.19.0 / schema.v1.21）和 1.16 参与人目录。
 
 ### P2 已确认参与人目录
 
-现有隔离宿主已接入 `GET /v1/intake/principals?sourceId=source-a&purpose=contributor&limit=50`。contributor 要求当前来源 import；grant-recipient 要求分配资格。只返回同 tenant/app 的已登记主键、显式合成标签和事实版本/有效期/启用状态。不会从登录 userId 或显示名推断 actor，也不要求首次授权对象先有业务 grant。已禁用或事实过期的已确认贡献人仍可被声明；其旧事实不构成当前授权。
+`GET /v1/intake/principals?sourceId=source-a&purpose=contributor&limit=50` 按用途验来源 import 或 grant-recipient 分配资格。返回同租户应用的登记 ID、合成标签和事实版本、期限、状态。禁从账号或姓名推定主体。首次授权不要求已有 grant。贡献人禁用或过期仍可声明，不授予权限。
 
-每页最多扫描 limit 个身份（另加1条后续判断），排序使用 ASCII，筛选后可空页但仍有 nextCursor。调用方必须跟到 nextCursor=null，不能把空页当结束。游标绑定会话、来源、用途、limit、调用者权限及截止；变化后从第一页重读。响应上限262,144字节，标签缺失或无效整页失败，不截断或回退到账号。最终授权写入仍按 factsVersion CAS 重验。
+ASCII 排序，每页扫描 limit 项加一项判断续页。空页也读到 nextCursor=null。会话、来源、用途、limit、权限或截止变化重读第一页。上限 262,144 字节，标签无效整页失败，不截断或改用账号。授权写重验 factsVersion CAS。
 
-运行上文 `test:intake:transactions` 可验证完整实库矩阵；仅目录用例使用 `CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/content-intake.integration.test.ts -t 'principals:'`。其中根桥接器实际调用 Desktop ProductHttp/ProductSession，验证分页、取消及注销后迟到响应；普通根 test 中该外部宿主用例会跳过，不能将跳过写成通过。合成宿主引用 API 的构建产物，源码接口变化后先 `pnpm build:services` 再运行 typecheck 或宿主，避免旧 dist 类型/实现被消费。
+`test:intake:transactions` 覆盖实库。目录单测用 `CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/content-intake.integration.test.ts -t 'principals:'`。桥接器通过 Desktop ProductHttp/ProductSession 验分页、取消及注销迟到响应，普通 test 跳过。API 改后先 `pnpm build:services`，再做类型检查或启动宿主。
 
-目录最初交付不包含 Dashboard 控件；下述原生上传现在同时消费该目录与已接收的最小管理上下文。详见[目录验收](../evidence/qa/content-intake-p2-principals/README.md)。
+原生上传使用[已确认参与人目录](../evidence/qa/content-intake-p2-principals/README.md)及下述上下文。
 
 
 ## P2 管理上下文与新接收输入
 
-`GET /v1/intake/sources/{sourceId}/management-context` 在有效产品会话和当前来源 import 权限下，返回 `sourceId/sourceVersion/baseReleaseId/principalId/factsVersion/validUntil` 六字段。只有数据库确实尚未发布时 base 才为 null；principal 来自认证的组织主体，不能使用登录 userId 替代。读操作不创建回执、候选、租约或 ACK，未知/跨范围/无 import 的来源统一不可见；不接受 query、body 或 HEAD。
+`GET /v1/intake/sources/{sourceId}/management-context` 验产品会话和来源 import 权限，返回 `sourceId/sourceVersion/baseReleaseId/principalId/factsVersion/validUntil`。无发布才用 null 基线。principal 来自组织认证，禁用登录 userId 代替。未知、越界、未授权来源不可见。不收 query、body、HEAD，不建回执、候选、租约或 ACK。
 
-API 在既有内容事务及发布锁内取得同一时点的来源和基线，并在结束前复核会话、事实与 import 的最早截止。返回后变化仍可能发生；receive 必须重新验权和 CAS，`BASE_CHANGED` 或 `SOURCE_MISMATCH` 要求重新读上下文并让用户重新核对，不能以 null 或新编号静默重试。现有合成宿主路由允许合同规定的128字符 ID，超长值仍拒绝。
+内容事务持发布锁读来源及基线，结束前复核会话、事实及 import 截止。receive 重验权限和 CAS。`BASE_CHANGED` 或 `SOURCE_MISMATCH` 要重读并请用户核对，禁用 null 或新编号静默重试。合成宿主限 128 字符 ID。
 
-Main 探针通过实际 ProductSession/ProductHttp 读取上下文、提交已有合成对象、等待解析并读取候选，同时验证取消和注销迟到响应。该探针独立验证接口；下述原生上传 UI 复用同一真实输入。专项使用 `CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/content-intake.integration.test.ts -t 'management context:'`，需要 PG15；完整入口仍为 `test:intake:transactions`。结果与限制见[管理上下文验收](../evidence/qa/content-intake-p2-management-context/README.md)。
+Main 经 ProductSession/ProductHttp 读上下文、提交合成对象、等解析、读候选并验取消和注销迟到响应。原生上传复用该输入。PG15 跑 `test:intake:transactions` 或 `CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/content-intake.integration.test.ts -t 'management context:'`。见[管理上下文验收](../evidence/qa/content-intake-p2-management-context/README.md)。
 
 ## P2 独立 API/PG 与桌面合成联调
 
-运行入口使用全新临时 PostgreSQL 15、冻结迁移、实际身份/资料 HTTP 模块和三条合成多行 FAQ；不读取 `api.env`、`content.env`、`feishu.env` 或已有业务库。仅两个随机 loopback 端口。临时来源、身份、空发布基线只由 test-support 引导，不注册生产 factory，不放开应用 ACL。手动宿主默认执行上传/接收/解析准备已有候选；原生上传 E2E 明确以空候选宿主启动，再从工作台选择文件贯穿整条链路。
-
-需要 Node 24、锁定 pnpm、可用 PG15 和已安装的 Electron。Mac 可运行完整桌面；WSL 可运行后端专项，Windows 原生窗口/安装包仍须分别实测。
+Node 24、锁定 pnpm、PG15、Electron。Mac 验桌面，WSL 只验后端。宿主用临时 PG、冻结迁移、两个随机 loopback 端口、身份及资料 HTTP 和三条合成多行 FAQ。不读旧库及 `api.env`、`content.env`、`feishu.env`。test-support 建来源、身份和空发布基线，不改生产注册或应用 ACL。
 
 ```sh
 pnpm build
 pnpm dev:intake:synthetic
 ```
 
-保持此终端前台运行，另一个终端执行 READY 输出中的桌面启动命令。它指定独立 userData 和本次随机 API/身份端口，不修改日常开发配置。
+宿主前台运行并预上传、接收、解析候选。另开终端按 READY 启桌面，端口及 userData 独立。
 
-1. 以初始 enabler 合成身份登录（固定测试 ID，实际岗位为 lead），从菜单打开资料管理，选择已有候选、查看材料并确认来源版本。
-2. 读取初检、冻结抽样、逐条保存人工判断并提交；有问题时先整批修订。
-3. 刷新候选状态，填写发布标题/摘要，点击发布；原生弹窗默认取消，确认后按 direct-v1 发布。无需终端审批命令。
-4. 终端输入 `identity agent`，桌面退出后重新登录。选择 shop-a、查询「洁面」，核对新发布多行原文与复制结果。切换只影响下一次登录。
+1. 用初始 enabler（固定 ID、岗位 lead）登录。菜单进入资料管理，选候选、查材料、确认来源版本。
+2. 查初检、冻结抽样，逐条保存判断并提交。有问题先整批修订。
+3. 刷新状态，填标题摘要后发布。弹窗默认取消，确认即 direct-v1，无终端审批。
+4. 输入 `identity agent` 后重新登录，选 shop-a，查「洁面」并核对多行原文及复制。换身份仅影响下次登录。
 
-`status` 输出合成状态；`quit`、EOF、退出信号或约5分钟事实到期会停止宿主。宿主只清理自己创建的 PG/对象目录；另起 Electron 的 userData 在独立目录，退出 Electron 后按输出路径手动清理。不要延长事实 TTL 绕过到期检查。杭州机器需按本仓说明独立准备运行环境。这组本机命令本身不证明远程部署或 Windows/WSL 结果；已完成的指定版本远端和原生验收见[杭州分层证据](../evidence/qa/content-intake-p2-hangzhou/README.md)，不覆盖后续回退/同题家族。
-
-专项验收：
+`status` 查状态。`quit`、EOF、退出信号或约 5 分钟事实到期即停，仅清自建 PG 和对象目录。退出 Electron 后按输出路径清专属 userData。禁延长 TTL。远端另备环境。
 
 ```sh
 pnpm test:intake:synthetic
 pnpm test:intake:desktop
 ```
 
-前者包含真实 HTTP/PG 产物消费及 CLI 子进程的启动、固定命令、EOF 和清理边界；后者需要 Mac 图形桌面，使用空候选宿主验证原生选择坏 XLSX → renderer/preload/Main → HTTP/PG解析失败 → 完整报告落盘并由 ExcelJS 回读 → 整批更正重传 → 检查与确认直发 → 换坐席查询并复制。OS 文件对话框使用受控路径、确认框使用受控取消/确认响应，其余链路实际执行。截图保存在 ignored `.gstack/intake-synthetic/`。这些是合成联调证据，真实组织接入、生产激活、安装包、Windows 合成器和 macOS 人工窗口体验仍分别验收。
-
+前者验 HTTP/PG 产物及 CLI 子进程启动、固定命令、EOF 和清理。后者在 Mac 图形桌面从空候选经 renderer/preload/Main 上传坏 XLSX，验 HTTP/PG 失败报告落盘和 ExcelJS 回读，整批重传、检查、确认直发、换坐席查询及复制。仅文件框路径与确认/取消受控，截图在忽略目录 `.gstack/intake-synthetic/`。真实组织、上线、安装包、Windows 合成器及 Mac 人工体验另验。
 
 ### 核验产品 FAQ 的 AI 改稿与初审
 
@@ -316,19 +311,14 @@ Main 保留原始字节、服务端对象、parse job 和上传/接收的原操�
 
 ## 运行接入准备与并行边界
 
-本节记录合成链路之外的接入输入和拒启条件，不代表生产接入已经实现或获准。逐字段、历史协议、用途权限与旧目录认领的具体交接见[第三组运行接入交接](reference-content-intake-p2-contract-handoff.md#7-第三组运行接入交接2026-10-08候选未激活)。当前范围与批准依赖仍由[实施计划 §0.53](plans/2026-10-03-content-intake-requirements.md#053-角色上限与直发候选2026-10-08)拥有；真实组织、运行 ACL 和 `v2-active` 须绑定对应获准环境。
+同题家族和直发已合成验证。真实组织、账号 ACL、认领和 `v2-active` 须绑定获批环境。见[实施计划 §0.53](plans/2026-10-03-content-intake-requirements.md#053-角色上限与直发候选2026-10-08)和[第三组交接](reference-content-intake-p2-contract-handoff.md#7-第三组运行接入交接2026-10-08候选未激活)。
 
-| 接入环节 | 现有消费边界 | 接入前必须提供或实现；缺失时的处理 |
-| --- | --- | --- |
-| 组织事实 | [现有飞书身份 provider](../apps/api/src/feishu-identity-provider.ts)取得登录身份；[事务所有者](../apps/api/src/content-intake/transaction.ts)另读 `principals/principal_facts/role_rules`，按部门 ID 与精确岗位匹配，并检查事实有效期和产品会话 | 职位来源已完成单次受控只读可行性核对，见[字段映射](reference-content-intake-p2-contract-handoff.md#职位来源与登录授权的当前映射2026-10-08)；仍须明确 tenant/app、登录身份到 principal 的归一依据、批准部门/岗位规则、人工店铺范围、事实刷新/版本发布与离职撤权来源及维护人。生产组织事实写入者尚未接线；缺字段、禁用、过期或刷新失败不能授予新使用/写入资格，不以登录角色替代，不延长五分钟事实窗口 |
-| 历史审批兼容 | 新 direct-v1 不依赖审批 transport；旧 approval-v1 的材料与有效性只读保留 | 正式目录含旧审批谱系时，明确其有效性维护来源；不可伪造通过或绕过到期/撤销。缺有效依据时相应旧资料拒绝使用/继承/回退，不把接新审批流程列成本期目标 |
-| 生产 factory | [管理 HTTP 插件](../apps/api/src/content-intake/management-http.ts)保留 auth/pool/store/principalLabels 与强制产品会话校验；[启动入口](../apps/api/src/server.ts)尚未装配 intake | 明确受控配置所有者、专用受限连接池、对象目录、真实组织依赖、启动后验与关闭清理。环境/配置/ACL/目录基线不满足不得启用；不得复制合成宿主管理员 pool、固定身份或测试标签 |
-| 应用 ACL | [P2 基础迁移](../packages/database/migrations/0021_content_intake_v1_20.sql)及后续迁移保持应用角色对 intake 私有表/函数的权限封闭；业务事务还需锁定产品会话并写永久回执 | 按组织同步、业务事务、解析 worker、使用读取分别列出所需表/函数操作及角色；验证允许操作与越权拒绝，不能仅授 schema USAGE 或沿用管理员权限。用途 ACL 已按冻结 1.23 在 0033 接收并完成合成验证，生产账号与真实配置仍未装配；权限比预期更宽或必要操作不可用时拒绝启用，不修改既有 migration 来补权限 |
-| 初始目录与旧内容认领 | [发布执行器](../packages/database/migrations/0024_intake_publication.sql)要求明确原生 catalog 基线；[合成 seed](../apps/api/tests/support/intake-synthetic-seed.ts)只为临时库建立空目录，不是正式承接工具 | 提供原发布基线、旧键到登记来源/稳定编号的映射、未归属清单、B1 维护人确认、来源范围和模式切换/回退条件。初始承接执行器仍需独立实现验收；未认领旧内容保留，缺基线、未迁移同域成员或范围冲突时拒绝发布，不以空目录、正文去重或自动归属绕过 |
+- **正常服务装配。** `intakeRoutes` 按产品会话和私有配置装配同库异账号三池及对象库。`createApiApp` 凭 `intakeDependencies` 和产品认证注册 usage、SOP continuation 及管理。管理插件验会话，使用认证、business/worker 池、对象库和标签。生产要求来源声明。失败或关闭时清池。API 不迁移，`intake-compat` 在 `/ready` 验当前整版目录。配置责任人、组织依赖及后验须明确。环境、配置、ACL、基线不符禁启。禁用合成管理员池、固定身份和测试标签作为正式输入。见[入口](../apps/api/src/server.ts)、[装配](../apps/api/src/app.ts)、[管理 HTTP](../apps/api/src/content-intake/management-http.ts)和[启动配置](reference-api-runtime-config.md)。
+- **用途权限。** 0021 隔离旧应用角色，0033 接收 1.23 用途能力。验证组织、业务、worker、usage 各表及函数的允许操作与越权拒绝。超权、缺权均拒绝，不得仅授 schema USAGE、沿用管理员权限或改旧迁移补齐。`runtime-pool.ts` 借连接时切 NOLOGIN 角色并验 `assert_purpose`。事务锁会话，业务写永久回执。失败收尾借 worker `terminalPool`，COMMIT 未知不回滚、不释占用。见[P2 基础迁移](../packages/database/migrations/0021_content_intake_v1_20.sql)。
+- **组织输入。** 身份 provider 登录，事务用 `principals/principal_facts/role_rules` 验精确部门 ID 和岗位、事实期限及会话。须明确 tenant/app 与 principal 绑定、获批部门岗位、人工店铺范围、刷新/版本发布、离职撤权来源及维护人。缺字段、禁用、过期或刷新失败拒绝签发和写入。禁用登录角色替代事实或延长五分钟期限。受控只读职位观察未进入合成输入。见[登录](../apps/api/src/feishu-identity-provider.ts)、[事务边界](../apps/api/src/content-intake/transaction.ts)与[字段映射](reference-content-intake-p2-contract-handoff.md#职位来源与登录授权的当前映射2026-10-08)。
+- **旧资料与保留。** direct-v1 无需审批 transport。旧 approval-v1 只读，缺依据、到期或撤销即拒绝使用、继承及回退，禁伪造通过。认领需原基线、旧键到登记来源及稳定编号的映射、未归属清单、B1 维护人确认、范围及切换/回退条件。执行器另验，未认领项保留。缺基线、同域未迁或范围冲突拒发布，禁用空目录、正文去重或自动归属绕过。保留期未批禁删历史。见[发布执行器](../packages/database/migrations/0024_intake_publication.sql)和[合成空目录 seed](../apps/api/tests/support/intake-synthetic-seed.ts)。
 
-显式同题家族与确认直发的合成闭环已完成。真实运行接入继续使用既有事项：组织可信观察/刷新、受限用途权限与运行装配、初始范围与旧内容认领；保留期未批准不删除历史。组织刷新与会话锁离线实验不等于生产装配。用户单独授权的只读职位观察没有进入这些验证链路，本指南命令始终只消费合成输入。历史审批失败映射保留用于旧资料兼容，不新增本期审批 transport 待办。
-
-同题家族的材料、发布冲突、使用选择和数据库迁移由该功能所有者串行集成。运行接入准备不得并行改写发布指针、catalog/lineage、共享合同或新增 migration 序号；初始目录承接后续复用同一范围与家族校验，不另建规则。`content-intake.integration.test.ts`、合成 seed/host 是共用验证输入，改动须与集成负责人协调，避免组织有效期、谱系策略或基线变化使另一工作线的证据失效。
+家族所有者串行集成材料、发布冲突、选择及迁移。并行接入禁改发布指针、catalog/lineage、共享合同及迁移序号。认领复用范围和家族校验。修改共用 `content-intake.integration.test.ts`、合成 seed/host 时协调负责人，复核事实期限、谱系和基线证据。
 
 ## 容量核对与历史保留（第二组）
 
@@ -348,14 +338,9 @@ node scripts/content-retention.ts --group intake-objects --dsn "$SYNTHETIC_DATAB
 pnpm --filter @customer-agent/api test:intake:organization
 ```
 
-该命令构建已有运行依赖，覆盖原生观察、writer PG、回环 HTTP、共享令牌生命周期、版本化登记/provenance 与原子撤销测试；当前数量及结果以[本轮补齐证据](../evidence/qa/intake-parallel-recovery/runtime-completion/README.md)为准，需要 Node 24 和现有 PG15 harness。单一写入器位于 `apps/api/src/content-intake/organization/facts-writer.ts`，与观察及登记刷新一起进入可构建模块；仅显式合成宿主装配，不注册生产 HTTP、不查询飞书或读取环境凭据。临时非 owner 账号只负责已登记主体的事实追加与版本/代际推进；实际登录、岗位/业务授权及使用资格消费者沿用现有实现。正式迁移0033已安装用途能力，环境运行账号仍只在合成宿主内创建。
+Node 24、PG15 构建并验证合成原生形状、精确职位、回环 HTTP、共享令牌生命周期、版本登记/provenance、受限写入、原子撤权及资格消费。src 管观察、刷新和唯一 writer `apps/api/src/content-intake/organization/facts-writer.ts`。非 owner 只为已登记主体追加事实、推进版本及代际。登录、岗位授权和资格仍沿用原消费者。见[补齐证据](../evidence/qa/intake-parallel-recovery/runtime-completion/README.md)。
 
-输入要求、提交未知恢复、验证证据与缺口见[组织刷新验收](../evidence/qa/intake-organization/README.md)。这里的 snapshot 是可信观察方提供的内部实验输入，不是飞书原始响应，也不是允许 renderer 调用的接口。重试须保留原快照和 expectedFactsVersion，历史成功不表示当前权限有效；没有观察到新事实时不能人为修改时间延长有效期。
-
-
-该入口现同时覆盖原生形状合成响应 → 精确职务映射 → 既有受限写入器 → 当前使用资格消费者。观察模块与 writer 由 src 单一所有者提供，回环 transport 仍在实验目录；失败不产出可写快照，未知写入必须重试成功观察时保留的原快照。该命令不读取真实通讯录，不能证明生产认证、限流、上游缓存/原子快照或即时离职事件。具体边界见[组织观察交接](reference-content-intake-p2-contract-handoff.md#原生组织观察离线切片2026-10-08)及[本轮证据](../evidence/qa/intake-organization/native-observer/README.md)。
-
-新增 `http-transport.ts` 仅接受固定 `http://127.0.0.1:端口`，令牌由合成调用方注入并只在内存短期缓存；禁止重定向、隐式重试和环境凭据。请求/响应预算、限流、取消及异常释放由 transport 拥有；正式飞书 origin/认证装配保持关闭。早期四项 PG 证据使用过 harness 管理池；本轮正式用途消费另有新证据，不能把旧结果冒充新装配。证据及修复见[HTTP 观察验收](../evidence/qa/intake-organization/http-transport/README.md)与[回收记录](../evidence/qa/intake-parallel-recovery/README.md)。
+writer 只收可信内部快照，禁飞书原文或 renderer 输入。观察失败无快照。未知提交重试原快照及 `expectedFactsVersion`。历史回执不作现时授权，无新事实禁延时。实验 `http-transport.ts` 仅固定 `http://127.0.0.1:<port>`，令牌由合成方注入，短期驻内存。它管请求/响应预算、限流、取消、释放，禁重定向、隐式重试和环境凭据。生产组织刷新未接。证据限于合成观察，真实认证、限流、上游缓存、原子快照及即时离职另验。早期四项 PG 用管理池，用途池另有证据。见[组织刷新验收](../evidence/qa/intake-organization/README.md)、[观察交接](reference-content-intake-p2-contract-handoff.md#原生组织观察离线切片2026-10-08)、[原生观察证据](../evidence/qa/intake-organization/native-observer/README.md)、[HTTP 观察验收](../evidence/qa/intake-organization/http-transport/README.md)及[回收记录](../evidence/qa/intake-parallel-recovery/README.md)。
 
 ## 历史会话锁离线实验
 
@@ -363,33 +348,32 @@ pnpm --filter @customer-agent/api test:intake:organization
 CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/intake-runtime-boundary.integration.test.ts
 ```
 
-使用现有 PG15 harness 新建隔离集群，只装载合成身份/空目录。测试固定旧32段基线，先证明历史会话锁 SELECT-only 拒绝，以及为锁授予身份安全列 UPDATE 的风险，再安装 experiments 中的窄函数并以非 owner 账号验证取锁/截止/撤销/权限；测试结束关闭临时集群。SQL 仅是候选，不得复制到已有数据库或生产 migration。通过不代表完整受限用途账号或生产 factory 已具备，详细结论见[证据](../evidence/qa/intake-runtime-boundary/README.md)。
+旧 32 段隔离 PG15 用合成身份、空目录，退出关闭集群。实证 SELECT-only 拒绝旧锁、身份安全列 UPDATE 有风险，另验窄函数的非 owner 取锁、截止、撤销及权限。候选 SQL 禁入已有库或生产迁移。见[会话锁证据](../evidence/qa/intake-runtime-boundary/README.md)。
 
 ## 用途权限与装配依赖离线检查
 
-先构建运行产物，再在一次性 PG15 上执行本专项；依赖和锁文件未变化时不安装。
+依赖及锁文件未变时直接构建，用一次性 PG15。
 
 ```sh
 pnpm build:services
 CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/intake-runtime-assembly.test.ts tests/intake-runtime-assembly.integration.test.ts
 ```
 
-`purpose-acl.sql` 仅由测试安装四用途 LOGIN 与 NOLOGIN 函数属主，不是 migration 或生产 bootstrap。`createIntakeRuntimeAssembly` 检查 parser/权限/来源模式/目录等依赖；缺认领仅返回 `checked-not-activated`、`ready:false`，没有启动服务。检查中关闭/取消拒绝迟到结果，并发启动拒绝；连接由调用方借入并负责关闭，本模块不能中止已发出的 DB 查询。
+同一历史基线上，测试用 `purpose-acl.sql` 建四用途 LOGIN 和 NOLOGIN 属主，`createPurposePrivilegeProbe` 留旧 SQL 探针，禁作迁移或生产 bootstrap。`createIntakeRuntimeAssembly` 验 parser、权限、来源模式和目录。缺认领只返回 `checked-not-activated`、`ready:false`。拒绝并发启动和取消或关闭后的迟到结果。调用方借还并关闭池，检查不能中止已发 SQL。见[补齐证据](../evidence/qa/intake-parallel-recovery/runtime-completion/README.md)及[实验接线](../apps/api/experiments/intake-runtime/INTEGRATION.md)。
 
-`createPurposePrivilegeProbe` 保留旧 SQL 探针证据，实验测试显式使用旧32段基线。正式实际消费者现在使用 `src/content-intake/runtime-pool.ts`，不改写SQL，直接消费0033。业务/usage借独立用途池，失败收尾借worker `terminalPool`；COMMIT未知不回滚或释放占用。下列专项覆盖原service，HTTP/剪贴板由后述宿主和Electron验收补齐，生产HTTP仍不注册。
+service 专项依现行完整迁移及用途池，HTTP、剪贴板见下节。
+
 ```sh
 CUSTOMER_AGENT_API_PG15_INTEGRATION=1 pnpm --filter @customer-agent/api exec vitest run tests/intake-runtime-consumers.integration.test.ts
 ```
 
-验证与剩余条件见[本轮补齐](../evidence/qa/intake-parallel-recovery/runtime-completion/README.md)及[实验接线说明](../apps/api/experiments/intake-runtime/INTEGRATION.md)。
-
 ## 正式用途合同贯穿合成 HTTP 与本机 Electron
 
-显式 `purpose-runtime` 使用当前完整的35段迁移；四个环境LOGIN只借各自NOLOGIN能力，每次取连接都经过 `assert_purpose`。组织池实际完成合成绑定登记、双扫描观察及带provenance事实写入；业务/usage/worker复用原service。旧候选安装器和SQL改写桥不在这条运行链上，生产app/server不注册新路径。
+`purpose-runtime` 应用现行完整目录，历史复跑为 35 段。四个合成低权 LOGIN 独立。组织池登记、双扫描并写带 provenance 的事实，原 business/usage/worker 消费。使用正式迁移、窄锁，旧安装器和 SQL 改写桥仅供实验。真实维护及登记范围、密钥托管、生产账号、实时飞书另验。
 
 ```sh
 pnpm build
 CUSTOMER_AGENT_INTAKE_SYNTHETIC_E2E=1 CUSTOMER_AGENT_INTAKE_PURPOSE_RUNTIME=1 pnpm --filter @customer-agent/desktop exec playwright test tests/e2e/content-intake-real-stack.spec.ts tests/e2e/content-intake-rollback-real-stack.spec.ts tests/e2e/content-intake-permissions-real-stack.spec.ts tests/e2e/content-intake-shop-directory-real-stack.spec.ts tests/e2e/content-intake-workspace-real-stack.spec.ts
 ```
 
-名称目录仅服务查询可见性。Main完整读取所有页，核对 shopId 与已授权店铺集合一致后展示名称；同名附编号，更名/失效重新加载，失败保留编号并提示。名录不会新增授权，也不延长查询资格。当前五规格组合的 Mac 合成复跑为 8/8，通过日志见[五规格复跑](../evidence/qa/intake-unified-workspace/electron-five-spec-rerun-2026-10-09.log)；原专项的数量、日志和失败边界仍见[正式合同合成接入](../evidence/qa/intake-parallel-recovery/runtime-formal/README.md)。真实维护/登记范围、密钥托管、生产账号与实时飞书仍不在这些合成命令内。
+Main 收齐名录后核对 shopId 集合等于授权店铺，同名附编号，更名或失效重读，失败提示并保留编号。名录仅显示，不增权或续期。历史 Mac 合成复跑五规格 8/8，见[复跑日志](../evidence/qa/intake-unified-workspace/electron-five-spec-rerun-2026-10-09.log)。专项数量、失败边界和日志见[合同合成接入证据](../evidence/qa/intake-parallel-recovery/runtime-formal/README.md)。

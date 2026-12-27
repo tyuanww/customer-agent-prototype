@@ -2,11 +2,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Pool, type QueryResultRow } from 'pg';
 import { parseContractSchema } from '@customer-agent/contracts';
 import { bearerToken, type ProductAuthService, type MockCredentials, type AuthenticatedUser } from './auth-service.js';
-import { isFeishuOpenId } from './feishu-admit.js';
+import { feishuUserId } from './feishu-admit.js';
 import { establishFeishuLogin } from './feishu-login-link.js';
 import { bindSessionSubject } from './feishu-job-snapshot.js';
 import { takeOperatorDisplayName } from './operator-display-names.js';
 import type { ApiDatabaseBootstrapConfig, AuthMode } from './runtime-config.js';
+import { apiPoolOptions, type StackDatabaseGeneration } from './database-pool.js';
 
 export class IdentityFailure extends Error {
   constructor(readonly reason: 'LOGIN_INVALID' | 'LOGIN_EXPIRED' | 'LOGIN_CONSUMED' | 'SESSION_INVALID' | 'CAPABILITY_DENIED' | 'DEPENDENCY_UNAVAILABLE' | 'RATE_LIMITED' | 'REQUEST_INVALID') {
@@ -14,10 +15,10 @@ export class IdentityFailure extends Error {
   }
 }
 
-/** A trusted synthetic provider owns code consumption; client inputs never select a DB role. */
+/** A string is an existing binding. Only verified Feishu exchanges supply an openId. */
 export type SyntheticIdentityProvider = Readonly<{
   authorizeUrl: (state: string) => string;
-  exchange: (code: string) => Promise<string>;
+  exchange: (code: string) => Promise<string | Readonly<{ openId: string }>>;
   close: () => void;
 }>;
 
@@ -62,11 +63,10 @@ export async function createProductAuthService(
   /** Runs after a controlled password binding is accepted. Seat and master-account facts are
    *  renewed here from the current database post; the password contributes no facts. */
   afterPasswordLogin?: (bindingId: string) => Promise<void>,
+  generation?: StackDatabaseGeneration,
 ): Promise<ProductAuthService> {
   const pool = new Pool({
-    connectionString: config.connectionString,
-    max: config.poolMax,
-    connectionTimeoutMillis: config.connectionTimeoutMs,
+    ...apiPoolOptions(config, generation),
     statement_timeout: 3_000,
     query_timeout: 3_500,
     idle_in_transaction_session_timeout: 10_000,
@@ -85,7 +85,7 @@ export async function createProductAuthService(
       let failed = false;
       try {
         await client.query('BEGIN');
-        const admission = await client.query<{ allowed: boolean }>(`SELECT
+        const admission = await client.query<{ allowed: boolean }>({ name: 'product-auth-admission', text: `SELECT
           login.rolcanlogin AND NOT login.rolsuper AND NOT login.rolcreatedb
           AND NOT login.rolcreaterole AND NOT login.rolreplication AND NOT login.rolbypassrls
           AND NOT capability.rolcanlogin AND NOT capability.rolsuper
@@ -95,7 +95,7 @@ export async function createProductAuthService(
           AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=login.oid AND m.roleid<>capability.oid)
           AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=capability.oid)
           AS allowed FROM pg_roles login CROSS JOIN pg_roles capability
-          WHERE login.rolname=current_user AND capability.rolname='app_backend_auth'`);
+          WHERE login.rolname=current_user AND capability.rolname='app_backend_auth'` });
         if (admission.rows[0]?.allowed !== true) throw new IdentityFailure('DEPENDENCY_UNAVAILABLE');
         await client.query('SET LOCAL ROLE app_backend_auth');
         const result = await client.query<Row>(sql, values);
@@ -147,13 +147,15 @@ export async function createProductAuthService(
       let feishuOpenId: string | null = null;
       let providerFailure: IdentityFailure | undefined;
       if (code !== undefined) {
-        try { binding = await provider.exchange(code); } catch (error) { providerFailure = identityFailure(error); }
+        try {
+          const identity = await provider.exchange(code);
+          if (typeof identity === 'string') binding = identity;
+          else feishuOpenId = identity.openId;
+        } catch (error) { providerFailure = identityFailure(error); }
       }
-      if (binding !== null && isFeishuOpenId(binding)) {
-        const openId = binding;
-        feishuOpenId = openId;
-        binding = await establishFeishuLogin(query, loginId, openId);
-        const displayName = takeOperatorDisplayName(`usr_${openId}`.slice(0, 128));
+      if (feishuOpenId !== null) {
+        binding = await establishFeishuLogin(query, loginId, feishuOpenId);
+        const displayName = takeOperatorDisplayName(feishuUserId(feishuOpenId));
         if (displayName) {
           try {
             await query(
@@ -181,21 +183,13 @@ export async function createProductAuthService(
         throw providerFailure;
       }
       if (binding === null) throw new IdentityFailure('LOGIN_INVALID');
-      if (afterLogin && feishuOpenId !== null) {
-        try { await afterLogin(feishuOpenId); }
-        catch (error) {
-          const name = error instanceof Error ? error.name : 'unknown';
-          console.info(`[api] roster projection failed: ${name}`);
-        }
-      } else if (afterPasswordLogin && feishuOpenId === null) {
-        // A failure here must not fail the login: the exchange already succeeded and the session
-        // exists. The seat then has no live facts, which the next request reports as an ordinary
-        // authorization refusal rather than a broken session.
-        try { await afterPasswordLogin(binding); }
-        catch (error) {
-          const name = error instanceof Error ? error.name : 'unknown';
-          console.info(`[api] seat projection failed: ${name}`);
-        }
+      try {
+        if (feishuOpenId === null) await afterPasswordLogin?.(binding);
+        else await afterLogin?.(feishuOpenId);
+      } catch (error) {
+        const name = error instanceof Error ? error.name : 'unknown';
+        const kind = feishuOpenId === null ? 'seat' : 'roster';
+        console.info(`[api] ${kind} projection failed: ${name}`);
       }
     },
     async exchange(loginId: string, verifier: string) {

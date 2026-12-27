@@ -9,10 +9,12 @@ import {
   sendInternalError,
   sendNotFound,
   sendOverloaded,
+  sendRateLimited,
   sendSourceGateNotReady,
   sendUnauthorized,
   sendValidationError,
 } from './contract-http-errors.js';
+import { createOperationRateLimiter } from './route-rate-limit.js';
 
 export type AnnounceRouteDependencies = Readonly<{
   service: AnnounceService;
@@ -47,31 +49,12 @@ function sendAnnounceFailure(reply: FastifyReply, result: AnnounceFailure): Fast
   return sendInternalError(reply);
 }
 
-function sendRateLimited(reply: FastifyReply): FastifyReply {
-  reply.header('cache-control', 'no-store');
-  reply.header('retry-after', '1');
-  return reply.code(429).send(parseContractSchema('RateLimitedErrorEnvelope', {
-    error: {
-      code: 'RATE_LIMITED',
-      message: '请求过于频繁，请稍后重试',
-      details: { retry_after_sec: 1 },
-    },
-  }));
-}
-
 export function registerAnnounceRoutes(
   app: FastifyInstance,
   authService: AuthService,
   dependencies?: AnnounceRouteDependencies,
 ): void {
-  const windows = new Map<string, { start: number; count: number }>();
-  function limit(operation: string, maximum: number): boolean {
-    const now = performance.now();
-    const prior = windows.get(operation);
-    const window = prior && now - prior.start < 60_000 ? prior : { start: now, count: 0 };
-    windows.set(operation, window);
-    return ++window.count <= maximum;
-  }
+  const limit = createOperationRateLimiter();
 
   app.get('/v1/announce/current', async (request, reply) => {
     reply.header('cache-control', 'no-store');

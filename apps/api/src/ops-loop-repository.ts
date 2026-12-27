@@ -5,6 +5,8 @@ import type { AuthenticatedUser } from './auth-service.js';
 import { mapDatabaseContractError } from './database-contract-errors.js';
 import { OWN_USAGE_SQL, type OwnUsageEvent } from './own-usage.js';
 import type { PreparedIdempotencyHashes } from './idempotency.js';
+import { claimIdempotency } from './repository/idempotency.js';
+import { asIso } from './repository/timestamp.js';
 import type { OperationResult } from './operation-result.js';
 import {
   createApiRuntimeDiagnostic,
@@ -123,26 +125,11 @@ export type OpsLoopRepository = Readonly<{
 
 type OpsPool = Pick<Pool, 'connect'>;
 
-interface IdempotencyRow extends QueryResultRow {
-  action: 'miss' | 'proceed' | 'replay' | 'conflict';
-  status_code: number | null;
-  response_body: unknown;
-  detail: string;
-  lease_version?: string | number;
-}
-
-type ClaimedIdempotency =
-  | Readonly<{ action: 'proceed'; leaseVersion: string | number }>
-  | Readonly<{ action: 'replay'; responseBody: unknown }>
-  | Readonly<{ action: 'conflict' }>
-  | Readonly<{ action: 'failure'; code: 'INTERNAL' | 'OVERLOADED' }>;
-
 const INACCURACY_SCOPE = '/v1/inaccuracy-reports';
 const SOP_IMPORT_SCOPE = '/v1/sop/import';
 const SOP_PATCH_SCOPE = '/v1/sop/nodes/patch';
 const SOP_DELETE_SCOPE = '/v1/sop/nodes/delete';
 const SCRIPT_MUTATE_SCOPE = '/v1/content/scripts/mutate';
-const IDEMPOTENCY_LEASE_SECONDS = 60;
 
 function failure(code: Exclude<OperationResult<never>, { ok: true }>['code']) {
   return Object.freeze({ ok: false as const, code });
@@ -155,12 +142,6 @@ async function rollback(client: PoolClient): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function asIso(value: Date | string): string {
-  const timestamp = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(timestamp.valueOf())) throw new Error('TIMESTAMP_INVALID');
-  return timestamp.toISOString();
 }
 
 function toSopNode(row: QueryResultRow): SopNode {
@@ -197,60 +178,6 @@ function replaySchema<Name extends 'InaccuracyReportResponse' | 'SopImportAccept
   }
 }
 
-async function claimIdempotency(
-  client: PoolClient,
-  scope: string,
-  key: string,
-  userId: string,
-  hashes: PreparedIdempotencyHashes,
-  leaseOwner: string,
-): Promise<ClaimedIdempotency> {
-  const versionResult = await client.query<{ version: string | null }>(
-    'SELECT public.idempotency_request_hash_version($1, $2, $3) AS version',
-    [scope, key, userId],
-  );
-  const version = versionResult.rows[0]?.version ?? hashes.currentVersion;
-  const requestHash = hashes.hashes[version];
-  if (requestHash === undefined) return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-  const lookup = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_lookup($1, $2, $3, $4, $5)',
-    [scope, key, userId, requestHash, version],
-  );
-  const lookupRow = lookup.rows[0];
-  if (lookupRow?.action === 'replay') {
-    return Object.freeze({ action: 'replay', responseBody: lookupRow.response_body });
-  }
-  if (lookupRow?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-  const claimed = await client.query<IdempotencyRow>(
-    'SELECT * FROM public.idempotency_claim($1, $2, $3, $4, $5, $6, $7)',
-    [scope, key, userId, requestHash, version, leaseOwner, IDEMPOTENCY_LEASE_SECONDS],
-  );
-  const row = claimed.rows[0];
-  if (row?.action === 'replay') {
-    return Object.freeze({ action: 'replay', responseBody: row.response_body });
-  }
-  if (row?.action === 'conflict') return Object.freeze({ action: 'conflict' });
-  if (row?.action !== 'proceed' || row.lease_version === undefined) {
-    return Object.freeze({ action: 'failure', code: 'INTERNAL' });
-  }
-  return Object.freeze({ action: 'proceed', leaseVersion: row.lease_version });
-}
-
-async function completeIdempotency(
-  client: PoolClient,
-  scope: string,
-  key: string,
-  leaseOwner: string,
-  leaseVersion: string | number,
-  statusCode: number,
-  response: unknown,
-): Promise<void> {
-  await client.query(
-    'SELECT public.idempotency_complete($1, $2, $3, $4, $5, $6::jsonb, TRUE)',
-    [scope, key, leaseOwner, leaseVersion, statusCode, JSON.stringify(response)],
-  );
-}
-
 export function createOpsLoopRepository(
   pool: OpsPool,
   leaseOwner = `api_${randomUUID().replaceAll('-', '')}`,
@@ -269,7 +196,7 @@ export function createOpsLoopRepository(
     actorId: string,
     hashes: PreparedIdempotencyHashes,
     idempotencyKey: string,
-    statusCode: number,
+    statusCode: 200 | 202,
     replay: (body: unknown) => T | null,
     execute: (client: PoolClient) => Promise<T>,
   ): Promise<OperationResult<T>> {
@@ -293,7 +220,7 @@ export function createOpsLoopRepository(
         return failure(claim.code);
       }
       const response = await execute(client);
-      await completeIdempotency(client, scope, idempotencyKey, leaseOwner, claim.leaseVersion, statusCode, response);
+      await claim.complete(statusCode, response);
       await client.query('COMMIT');
       return Object.freeze({ ok: true, response });
     } catch (error: unknown) {

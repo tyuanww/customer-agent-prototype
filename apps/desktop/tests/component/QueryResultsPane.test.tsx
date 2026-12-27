@@ -9,8 +9,10 @@ import {
   SCRIPT_INACCURACY_ACTION_LABEL,
   SCRIPT_INACCURACY_RECORDED_STATUS,
 } from '../../src/renderer/features/search/query-view';
-import type { QueryResult, RankedScript } from '../../src/renderer/features/search/types';
+import type { RankedScript } from '../../src/renderer/features/search/types';
 import type { IntakeQueryRow, IntakeSopCandidatesEvent } from '../../src/shared/content-intake-query';
+
+const { getByTestId, queryByTestId, getByRole, queryByRole, getByText, queryByText } = screen;
 
 function rankedScript(overrides: Partial<RankedScript> = {}): RankedScript {
   return {
@@ -31,27 +33,17 @@ function rankedScript(overrides: Partial<RankedScript> = {}): RankedScript {
   };
 }
 
-function renderResults(input: {
-  results?: RankedScript[];
-  copiedRank?: 1 | 2 | 3 | null;
-  onCopy?: (script: QueryResult, trigger: HTMLElement | null) => void;
-} = {}) {
-  const onCopy = input.onCopy ?? vi.fn();
-  render(
-    <QueryResultsPane
-      phase="RESULTS"
-      resultPaneRef={null}
-      statusBannerRef={null}
-      resultContentRef={null}
-      errorMessage=""
-      results={input.results ?? [rankedScript()]}
-      copying={false}
-      copiedRank={input.copiedRank ?? null}
-      onRetry={() => {}}
-      onCopy={onCopy}
-    />,
-  );
-  return { onCopy };
+function paneProps() {
+  return {
+    phase: 'EMPTY', resultPaneRef: null, statusBannerRef: null, resultContentRef: null,
+    errorMessage: '', results: [], copying: false, copiedRank: null, onCopy: vi.fn(),
+  } satisfies ComponentProps<typeof QueryResultsPane>;
+}
+
+function renderResults(...results: RankedScript[]) {
+  const props = { ...paneProps(), results, onRetry: vi.fn() };
+  const { rerender } = render(<QueryResultsPane {...props} phase="RESULTS" />);
+  return { props, rerender };
 }
 
 describe('FAQ manual Feishu contact guidance', () => {
@@ -65,12 +57,11 @@ describe('FAQ manual Feishu contact guidance', () => {
 
   function intakeProps(event: IntakeSopCandidatesEvent | null = null) {
     return {
-      phase: 'EMPTY', resultPaneRef: null, statusBannerRef: null, resultContentRef: null,
+      ...paneProps(), onOpenHelp: vi.fn(),
       intake: {
-        contextId: 'fixture', event, manualEntry: <button type="button">手动打开流程</button>,
+        contextId: 'fixture', event, emptyScope: false, manualEntry: <button type="button">手动打开流程</button>,
         onEditQuestion: vi.fn(), onLayoutChange: vi.fn(),
       },
-      errorMessage: '', results: [], copying: false, copiedRank: null, onCopy: vi.fn(), onOpenHelp: vi.fn(),
     } satisfies ComponentProps<typeof QueryResultsPane>;
   }
 
@@ -79,15 +70,15 @@ describe('FAQ manual Feishu contact guidance', () => {
     const props = intakeProps();
     render(<QueryResultsPane {...props} />);
 
-    expect(screen.getByText(message)).not.toBeVisible();
-    expect(screen.getByRole('button', { name: '手动打开流程' })).toBeVisible();
-    const contact = screen.getByText(emptyContactLabel, { exact: true });
+    expect(getByText(message)).not.toBeVisible();
+    expect(getByRole('button', { name: '手动打开流程' })).toBeVisible();
+    const contact = getByText(emptyContactLabel, { exact: true });
     await user.click(contact);
-    expect(screen.getByText(message)).toBeVisible();
+    expect(getByText(message)).toBeVisible();
     expect(contact).toHaveFocus();
     await waitFor(() => expect(props.intake.onLayoutChange).toHaveBeenCalled());
-    expect(screen.queryByRole('link')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '修改问句' }));
+    expect(queryByRole('link')).not.toBeInTheDocument();
+    await user.click(getByRole('button', { name: '修改问句' }));
     expect(props.intake.onEditQuestion).toHaveBeenCalledOnce();
     expect(props.onOpenHelp).not.toHaveBeenCalled();
   });
@@ -98,8 +89,8 @@ describe('FAQ manual Feishu contact guidance', () => {
   ])('keeps the FAQ contact action available while SOP discovery runs or finds a process', event => {
     render(<QueryResultsPane {...intakeProps(event)} />);
 
-    expect(screen.getByText(emptyContactLabel, { exact: true })).toBeVisible();
-    expect(screen.getByRole('button', { name: '手动打开流程' })).toBeVisible();
+    expect(getByText(emptyContactLabel, { exact: true })).toBeVisible();
+    expect(getByRole('button', { name: '手动打开流程' })).toBeVisible();
   });
 
   it('lets agents decline all candidates without affecting copy and resets for the next query', async () => {
@@ -107,140 +98,96 @@ describe('FAQ manual Feishu contact guidance', () => {
     const props = intakeProps();
     const { rerender } = render(<QueryResultsPane {...props} phase="RESULTS" results={[result]} />);
 
-    expect(screen.getByText(message)).not.toBeVisible();
-    await user.click(screen.getByText(resultsContactLabel, { exact: true }));
-    expect(screen.getByText(message)).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '复制话术' }));
+    expect(getByText(message)).not.toBeVisible();
+    await user.click(getByText(resultsContactLabel, { exact: true }));
+    expect(getByText(message)).toBeVisible();
+    await user.click(getByRole('button', { name: '复制话术' }));
     expect(props.onCopy).toHaveBeenCalledExactlyOnceWith(result, expect.any(HTMLButtonElement));
     expect(props.onOpenHelp).not.toHaveBeenCalled();
 
     rerender(<QueryResultsPane {...props} intake={{ ...props.intake, contextId: 'next' }} phase="RESULTS" results={[result]} />);
-    expect(screen.getByText(message)).not.toBeVisible();
+    expect(getByText(message)).not.toBeVisible();
   });
 
   it.each(['SEARCH_INPUT', 'RESULTS', 'ERROR', 'COPIED'] as const)('withholds the new contact action in %s without a current successful result', phase => {
     render(<QueryResultsPane {...intakeProps()} phase={phase}
       results={phase === 'COPIED' || phase === 'ERROR' ? [result] : []} />);
 
-    expect(screen.queryByText(emptyContactLabel, { exact: true })).not.toBeInTheDocument();
-    expect(screen.queryByText(resultsContactLabel, { exact: true })).not.toBeInTheDocument();
-    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    expect(queryByText(emptyContactLabel, { exact: true })).not.toBeInTheDocument();
+    expect(queryByText(resultsContactLabel, { exact: true })).not.toBeInTheDocument();
+    expect(queryByText(message)).not.toBeInTheDocument();
   });
 
   it('keeps the old help entry in the legacy no-hit state', () => {
     render(<QueryResultsPane {...intakeProps()} intake={undefined} />);
 
-    expect(screen.getByRole('button', { name: '打开求助入口' })).toBeVisible();
-    expect(screen.queryByText(emptyContactLabel, { exact: true })).not.toBeInTheDocument();
+    expect(getByRole('button', { name: '打开求助入口' })).toBeVisible();
+    expect(queryByText(emptyContactLabel, { exact: true })).not.toBeInTheDocument();
   });
 });
 
 describe('QueryResultsPane script inaccuracy report', () => {
-  it('does not show the inaccuracy control on empty results', () => {
-    render(
-      <QueryResultsPane
-        phase="EMPTY"
-        resultPaneRef={null}
-        statusBannerRef={null}
-        resultContentRef={null}
-        errorMessage=""
-        results={[]}
-        copying={false}
-        copiedRank={null}
-        onRetry={() => {}}
-        onCopy={vi.fn()}
-        onCopyContact={() => {}}
-        onOpenHelp={() => {}}
-        onLeaveNoHit={() => {}}
-      />,
-    );
+  function expectReportRecorded() {
+    expect(getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
+  }
 
-    expect(screen.getByTestId('no-hit')).toBeInTheDocument();
-    expect(screen.queryByTestId('report-inaccuracy-button-1')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('copy-button-1')).not.toBeInTheDocument();
+  function expectNoProcessingClaim() {
+    for (const phrase of FORBIDDEN_INACCURACY_STATUS_PHRASES) {
+      expect(getByTestId('result-content').textContent).not.toContain(phrase);
+    }
+  }
+
+  it('does not show the inaccuracy control on empty results', () => {
+    render(<QueryResultsPane {...paneProps()} onRetry={vi.fn()} onCopyContact={vi.fn()}
+      onOpenHelp={vi.fn()} onLeaveNoHit={vi.fn()} />);
+
+    expect(getByTestId('no-hit')).toBeInTheDocument();
+    expect(queryByTestId('report-inaccuracy-button-1')).not.toBeInTheDocument();
+    expect(queryByTestId('copy-button-1')).not.toBeInTheDocument();
   });
 
   it('shows a hairline report control on result cards, including high-risk scripts', () => {
-    renderResults({
-      results: [
-        rankedScript({ rank: 1, scriptId: 'syn-after-002', riskLevel: 'high' }),
-        rankedScript({ rank: 2, scriptId: 'syn-prod-001', riskLevel: 'low' }),
-      ],
-    });
+    renderResults(rankedScript({ scriptId: 'syn-after-002', riskLevel: 'high' }), rankedScript({ rank: 2 }));
 
-    const leadReport = screen.getByTestId('report-inaccuracy-button-1');
+    const leadReport = getByTestId('report-inaccuracy-button-1');
     expect(leadReport).toHaveTextContent(SCRIPT_INACCURACY_ACTION_LABEL);
     expect(leadReport).toHaveClass('retry-btn');
     expect(leadReport).not.toHaveClass('copy-btn');
-    expect(screen.getByTestId('report-inaccuracy-button-2')).toHaveClass('retry-btn');
-    expect(screen.getByTestId('risk-1')).toHaveTextContent('高风险');
-    expect(screen.getByTestId('copy-button-1')).toHaveClass('copy-btn');
-    expect(screen.getByTestId('copy-button-1')).toHaveTextContent('复制话术');
-    expect(screen.queryByTestId('report-status-1')).not.toBeInTheDocument();
+    expect(getByTestId('report-inaccuracy-button-2')).toHaveClass('retry-btn');
+    expect(getByTestId('risk-1')).toHaveTextContent('高风险');
+    expect(getByTestId('copy-button-1')).toHaveClass('copy-btn');
+    expect(getByTestId('copy-button-1')).toHaveTextContent('复制话术');
+    expect(queryByTestId('report-status-1')).not.toBeInTheDocument();
   });
 
   it('records a local inaccuracy report without claiming it was processed or sent', async () => {
     const user = userEvent.setup();
-    const { onCopy } = renderResults({
-      results: [rankedScript({ rank: 1, scriptId: 'syn-after-002', riskLevel: 'high' })],
-    });
+    const { props } = renderResults(rankedScript({ scriptId: 'syn-after-002', riskLevel: 'high' }));
 
-    await user.click(screen.getByTestId('report-inaccuracy-button-1'));
+    await user.click(getByTestId('report-inaccuracy-button-1'));
 
-    expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
-    expect(screen.getByTestId('report-inaccuracy-button-1')).toBeDisabled();
-    expect(onCopy).not.toHaveBeenCalled();
-    expect(screen.queryByTestId('toast')).not.toBeInTheDocument();
-    for (const phrase of FORBIDDEN_INACCURACY_STATUS_PHRASES) {
-      expect(screen.getByTestId('result-content').textContent).not.toContain(phrase);
-    }
+    expectReportRecorded();
+    expect(getByTestId('report-inaccuracy-button-1')).toBeDisabled();
+    expect(props.onCopy).not.toHaveBeenCalled();
+    expect(queryByTestId('toast')).not.toBeInTheDocument();
+    expectNoProcessingClaim();
   });
 
   it('keeps copy success as 已复制 after an inaccuracy report', async () => {
     const user = userEvent.setup();
-    const onCopy = vi.fn();
     const script = rankedScript();
-    const { rerender } = render(
-      <QueryResultsPane
-        phase="RESULTS"
-        resultPaneRef={null}
-        statusBannerRef={null}
-        resultContentRef={null}
-        errorMessage=""
-        results={[script]}
-        copying={false}
-        copiedRank={null}
-        onRetry={() => {}}
-        onCopy={onCopy}
-      />,
-    );
+    const { props, rerender } = renderResults(script);
 
-    await user.click(screen.getByTestId('report-inaccuracy-button-1'));
-    expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
-    await user.click(screen.getByTestId('copy-button-1'));
-    expect(onCopy).toHaveBeenCalledTimes(1);
-    expect(onCopy).toHaveBeenCalledWith(script, expect.any(HTMLButtonElement));
+    await user.click(getByTestId('report-inaccuracy-button-1'));
+    expectReportRecorded();
+    await user.click(getByTestId('copy-button-1'));
+    expect(props.onCopy).toHaveBeenCalledExactlyOnceWith(script, expect.any(HTMLButtonElement));
 
-    rerender(
-      <QueryResultsPane
-        phase="COPIED"
-        resultPaneRef={null}
-        statusBannerRef={null}
-        resultContentRef={null}
-        errorMessage=""
-        results={[script]}
-        copying
-        copiedRank={1}
-        onRetry={() => {}}
-        onCopy={onCopy}
-      />,
-    );
+    rerender(<QueryResultsPane {...props} phase="COPIED" copying copiedRank={1} />);
 
-    expect(screen.getByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
-    expect(screen.getByTestId('copy-button-1')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
-    expect(screen.getByTestId('report-status-1')).toHaveTextContent(SCRIPT_INACCURACY_RECORDED_STATUS);
-    for (const phrase of FORBIDDEN_INACCURACY_STATUS_PHRASES) {
-      expect(screen.getByTestId('result-content').textContent).not.toContain(phrase);
-    }
+    expect(getByTestId('toast')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
+    expect(getByTestId('copy-button-1')).toHaveTextContent(COPY_SUCCESS_MESSAGE);
+    expectReportRecorded();
+    expectNoProcessingClaim();
   });
 });

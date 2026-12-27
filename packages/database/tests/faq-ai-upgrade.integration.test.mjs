@@ -25,6 +25,7 @@ async function ledger(client) {
 
 describe.runIf(process.env.CUSTOMER_AGENT_DB_PG15_INTEGRATION === '1')('ordered FAQ AI PostgreSQL 15 upgrade', () => {
   let applyDatabaseMigrations;
+  let applyMigrationPrefix;
   let verifyDatabaseMigrations;
   let verifyAppliedDatabaseMigrations;
   let installFaqAiContractForSyntheticPg15;
@@ -32,7 +33,7 @@ describe.runIf(process.env.CUSTOMER_AGENT_DB_PG15_INTEGRATION === '1')('ordered 
   let harness;
   let client;
   beforeAll(async () => {
-    ({ applyDatabaseMigrations, verifyDatabaseMigrations, verifyAppliedDatabaseMigrations } = await import('../dist/index.js'));
+    ({ applyDatabaseMigrations, applyMigrationPrefix, verifyDatabaseMigrations, verifyAppliedDatabaseMigrations } = await import('../dist/index.js'));
     ({ Pg15Harness } = await import('../dist/testkit/index.js'));
     ({ installFaqAiContractForSyntheticPg15 } = await import('../candidates/faq_ai/install.test-only.mjs'));
   });
@@ -46,17 +47,18 @@ describe.runIf(process.env.CUSTOMER_AGENT_DB_PG15_INTEGRATION === '1')('ordered 
     }
   }, 60_000);
 
-  async function openBaseline(name) {
+  async function openBaseline(name, position = 94) {
     harness = new Pg15Harness();
     harness.start();
     client = await harness.connect(harness.createDatabase(name).config);
-    await applyDatabaseMigrations(client);
+    if (position === 92) await applyMigrationPrefix(client, 92);
+    else await applyDatabaseMigrations(client);
     return client;
   }
 
   async function verifyBoth(client, inventory) {
     const result = await verifyDatabaseMigrations(client);
-    expect(result).toMatchObject({ status: 'PASS', migrationCount: 92, inventory });
+    expect(result).toMatchObject({ status: 'PASS', migrationCount: 94, inventory });
     expect(await verifyAppliedDatabaseMigrations(client)).toEqual(result);
     return result;
   }
@@ -69,13 +71,25 @@ describe.runIf(process.env.CUSTOMER_AGENT_DB_PG15_INTEGRATION === '1')('ordered 
 
   const installedInventory = { tables: 142, views: 7, functions: 387 };
 
+  test('upgrades an already installed FAQ catalogue without rewriting its publication function', async () => {
+    const client = await openBaseline('faq_ai_access_plans', 92);
+    for (const sql of readVerifiedFaqAiUpgrade()) await client.query(sql);
+    expect(await verifyAppliedDatabaseMigrations(client)).toMatchObject({ migrationCount: 92, inventory: installedInventory });
+    const before = await functionState(client, publication);
+    const prefix = await ledger(client);
+    expect((await applyDatabaseMigrations(client)).applied.map(m => m.position)).toEqual([93, 94]);
+    expect((await ledger(client)).slice(0, 92)).toEqual(prefix);
+    expect(await functionState(client, publication)).toEqual(before);
+    await verifyBoth(client, installedInventory);
+  }, 60_000);
+
   test('installs the exact two files without changing the base ledger or publication privileges', async () => {
     const client = await openBaseline('faq_ai_frozen_upgrade');
     const before = await functionState(client, publication);
     const beforeLedger = await ledger(client);
     expect(before).toMatchObject({ sha: predecessorSha, owner: 'intake_runtime_fn_owner',
       configuration: ['search_path=pg_catalog'], definer: true });
-    expect(beforeLedger).toHaveLength(92);
+    expect(beforeLedger).toHaveLength(94);
     await verifyBoth(client, { tables: 137, views: 7, functions: 383 });
 
     await installFaqAiContractForSyntheticPg15(client, harness);

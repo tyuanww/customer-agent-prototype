@@ -6,6 +6,7 @@ import {
   type AuthService,
 } from './auth-service.js';
 import { requestActor } from './access/context.js';
+import { hasExactKeys } from './request-boundary.js';
 import {
   sendOverloaded,
   sendUnauthorized,
@@ -13,14 +14,6 @@ import {
 } from './contract-http-errors.js';
 import { jobForToken } from './feishu-job-snapshot.js';
 import { composeRosterJob, NO_AUTHORIZATION_ACTIONS, type AuthorizationActions, type RosterJobResponse, type StoredRosterPermission } from './project-roster-login.js';
-
-function hasExactKeys(value: unknown, expected: readonly string[]): boolean {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const keys = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return keys.length === sortedExpected.length
-    && keys.every((key, index) => key === sortedExpected[index]);
-}
 
 export function registerAuthRoutes(
   app: FastifyInstance,

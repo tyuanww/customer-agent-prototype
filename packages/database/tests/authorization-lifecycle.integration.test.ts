@@ -415,9 +415,50 @@ describe.skipIf(!enabled).sequential('authorization lifecycle on PostgreSQL 15',
     return client;
   }
 
-  it('checks every ancestor before a parented business grant authorizes', async () => {
-    const client = await migratedClient('lifecycle_grandparent');
+  it('preserves the exact revision for mixed active and revoked grants across 0094', async () => {
+    const client = await harness.connect(harness.createDatabase('revision_history').config);
     try {
+      await applyMigrationPrefix(client, 93);
+      const world = await seedWorld(client, [
+        { id: 'director', role: 'director' },
+        { id: 'issuer', role: 'engineer' },
+        { id: 'reader', role: 'agent' },
+      ]);
+      const principals = { allocator: 'director', delegator: 'issuer', issuer: 'issuer', reader: 'reader' };
+      await client.query("SET TIME ZONE 'Asia/Kathmandu'");
+      const read = async () => {
+        const { rows: [row] } = await client.query<{
+          snapshot: { revisionSeed: string; allowedSources: unknown[]; evidence: { revokedGrant: boolean } };
+        }>("SELECT content_intake.access_snapshot('user-reader', $1) AS snapshot", [world.at]);
+        if (!row) throw new Error('Missing reader snapshot');
+        return row.snapshot;
+      };
+      expect((await read()).revisionSeed).toBe(sha256('[]'));
+      const live = await chainIds(client, world, 'middle', principals, false);
+      const single = await read();
+      for (const id of ['z-last', 'a-first']) {
+        const past = await chainIds(client, world, id, principals, false);
+        await revokeGrant(client, past.businessId, world.at);
+      }
+      const before = await read();
+      expect(before.revisionSeed).not.toBe(single.revisionSeed);
+      expect(before.evidence.revokedGrant).toBe(true);
+      expect(before.allowedSources).toHaveLength(1);
+      expect((await applyDatabaseMigrations(client)).applied.map(m => m.position)).toEqual([94]);
+      expect(await read()).toEqual(before);
+      await revokeGrant(client, live.businessId, world.at);
+      const after = await read();
+      expect(after.revisionSeed).not.toBe(before.revisionSeed);
+      expect(after.allowedSources).toEqual([]);
+    } finally {
+      await client.end();
+    }
+  }, 120_000);
+
+  it('checks every ancestor before a parented business grant authorizes', async () => {
+    const client = await harness.connect(harness.createDatabase('lifecycle_grandparent').config);
+    try {
+      await applyMigrationPrefix(client, 92);
       const world = await seedWorld(client, [
         { id: 'chain-allocator', role: 'director' },
         { id: 'chain-delegator', role: 'manager' },
@@ -431,11 +472,28 @@ describe.skipIf(!enabled).sequential('authorization lifecycle on PostgreSQL 15',
         reader: 'chain-reader',
       }, true);
       await expectSourcePresent(client, 'chain-reader', 'query', SOURCE, world.at);
+      const snapshot = async (user: string, actions: string[] | null) => (
+        await client.query('SELECT content_intake.access_snapshot($1, $2, $3) AS acl', [user, world.at, actions])
+      ).rows[0].acl;
+      const before = await snapshot('user-chain-reader', ['query']);
+      const all = await snapshot('user-chain-allocator', null);
+      expect(before.allowedSources).toHaveLength(1);
+      expect((await applyMigrationPrefix(client, 93)).applied.map(m => m.position)).toEqual([93]);
+      expect(await snapshot('user-chain-reader', ['query'])).toEqual(before);
+      const empty = await snapshot('missing', null);
+      expect((await applyDatabaseMigrations(client)).applied.map(m => m.position)).toEqual([94]);
+      expect(await snapshot('missing', null)).toEqual(empty);
+      expect(await snapshot('user-chain-allocator', null)).toEqual(all);
+      expect(await snapshot('user-chain-reader', ['query'])).toEqual(before);
+      expect((await snapshot('missing', ['query'])).allowedSources).toEqual([]);
+      expect((await snapshot('user-chain-reader', [])).allowedSources).toEqual([]);
+      expect(await snapshot('user-chain-reader', ['query'])).toEqual(before);
 
       await constrainedTransaction(client, async () => {
         await revokeGrant(client, chain.allocationId, new Date(world.at.getTime() - 1_000));
       });
       await expectRejected(client, 'chain-reader', 'query', SOURCE, world.at);
+      expect((await snapshot('user-chain-reader', ['query'])).allowedSources).toEqual([]);
     } finally {
       await client.end();
     }

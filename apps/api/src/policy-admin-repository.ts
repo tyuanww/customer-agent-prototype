@@ -6,6 +6,7 @@ import {
   type ApiRuntimeDiagnosticSink,
 } from './runtime-diagnostics.js';
 import type { ApiDatabaseBootstrapConfig } from './runtime-config.js';
+import { apiPoolOptions, type StackDatabaseGeneration } from './database-pool.js';
 
 type UserClaims = components['schemas']['UserClaims'];
 type PolicyFlagUpdateRequest = components['schemas']['PolicyFlagUpdateRequest'];
@@ -293,11 +294,10 @@ class PostgresPolicyAdminRepository implements PolicyAdminRepository {
 export function createPolicyAdminRepository(
   config: ApiDatabaseBootstrapConfig,
   diagnosticSink: ApiRuntimeDiagnosticSink = reportApiRuntimeDiagnostic,
+  generation?: StackDatabaseGeneration,
 ): PolicyAdminRepository {
   return createPolicyAdminRepositoryForPool(new Pool({
-    connectionString: config.connectionString,
-    max: config.poolMax,
-    connectionTimeoutMillis: config.connectionTimeoutMs,
+    ...apiPoolOptions(config, generation),
     query_timeout: 30_000,
     statement_timeout: 30_000,
     idle_in_transaction_session_timeout: 10_000,

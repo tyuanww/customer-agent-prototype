@@ -32,7 +32,7 @@ it.skipIf(!context?.family)('consumes qualified family choices through HTTP, Mai
       expect(snapshot.faq.every(row => !('internalNote' in row.entry))).toBe(true);
       await query.access(item.shopId);
       if (oldKey) await expect(query.copy(oldKey)).rejects.toMatchObject({ code: 'STALE' });
-      const results = await query.search('合成');
+      const { rows: results } = await query.search('合成');
       expect(results.map(row => row.answerText).sort()).toEqual([...item.answers].sort());
       for (const result of results) {
         expect(result.releaseId).toBe(releaseId);

@@ -3,7 +3,7 @@ import type { QueryResultRow } from 'pg';
 import { withExclusiveDatabaseClient } from './client.js';
 import { databaseDiagnostic, DatabaseMigrationError } from './errors.js';
 import { generatedMigrationCatalogue } from './generated/migrations.generated.js';
-import { inspectMigrationCatalogue } from './planner.js';
+import { catalogueSuccessorAt, inspectMigrationCatalogue } from './planner.js';
 import type { DatabaseClient, DatabaseQueryClient, DatabaseVerificationReport, ExecutableMigrationCatalogue } from './types.js';
 
 interface InventoryRow extends QueryResultRow {
@@ -281,11 +281,12 @@ async function verifyCatalogueState(
   const faqAiInstalled = (await verifyQuery<{ installed: boolean }>(client, `
     SELECT EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname = 'intake_faq_ai') AS installed
   `)).rows[0]?.installed;
-  if (faqAiInstalled === undefined || (faqAiInstalled && migrationStatus.applied.length !== FAQ_AI_FROZEN_BASELINE)) {
+  const faqInventory = FAQ_AI_INVENTORY_BY_LENGTH.get(migrationStatus.applied.length);
+  if (faqAiInstalled === undefined || (faqAiInstalled && !faqInventory)) {
     throw new DatabaseMigrationError('MIGRATION_VERIFY_FAILED', 'FAQ AI catalogue requires the approved product migration prefix');
   }
   const expectedAcl = faqAiInstalled ? FAQ_AI_FROZEN_ACL : baselineAcl;
-  const expectedInventory = faqAiInstalled ? FAQ_AI_FROZEN_INVENTORY : baselineInventory;
+  const expectedInventory = faqAiInstalled && faqInventory ? faqInventory : baselineInventory;
   const managedSchemas = `'public','backend_identity','backend_review','content_intake','intake_organization','intake_runtime'${faqAiInstalled ? ",'intake_faq_ai'" : ''}`;
   const aclSchemas = `${managedSchemas},'customer_agent_meta'`;
 
@@ -1237,10 +1238,6 @@ export function verifyRepairPredecessor(client: DatabaseQueryClient, catalogue: 
  * this post-check proves the delta did not widen application authority or
  * leave any of the five invoker predicates executable by PUBLIC.
  */
-const OCCUPIED_DOMAIN_MIGRATION_ID = '0042_intake_occupied_domain_publish';
-const DEFAULT_TENANT_MIGRATION_ID = '0043_intake_publish_default_tenant';
-const ROLE_DEFAULT_MIGRATION_ID = '0044_intake_role_defaults';
-const FROZEN_OCCUPIED_SHA256 = 'c692968890cef90c1f72651901a326a8e816347992c7795d58f56cbcc31d6f37';
 const OCCUPIED_FUNCTION_SHA256 = '57466bc6aee6b73f01f8ba3afdddedf47be12da01b0c5cc1da33be87578c4663';
 const DEFAULT_TENANT_FUNCTION_SHA256 = 'b92de7433f8efba4373d3936032ff285796b45e92756e1b03fe65eac96fc946c';
 const ROLE_DEFAULT_FUNCTION_SHA256 = '65548958ec226c44b349c65657bade31590730cb7051341d89922bca85792ea3';
@@ -1254,59 +1251,17 @@ const ROSTER_PROJECTION_ACL_SHA256 = 'c754efe402f9b860a6962ca800ab4317525d99ff80
 const QUERY_SIGNER_OBJECT_SHA256 = 'a77e7e553551d0dbc8858dec34bc0dc15efac61a9f080b95e4a029e8d64d610e';
 const QUERY_SIGNER_FUNCTION_SHA256 = 'e6650197736d220fdad210d5d00652dcbccf65fcc69fc6ec38ac7d633c182fa3';
 const QUERY_SIGNER_ACL_SHA256 = '87f2fcf485dd05546eb9914d7a717b5a28f07da17cf35e25b9cdd73b1af611d8';
-const READINESS_SUFFIX = [
-  { length: 42, index: 41, id: OCCUPIED_DOMAIN_MIGRATION_ID, sha256: FROZEN_OCCUPIED_SHA256 },
-  { length: 43, index: 42, id: DEFAULT_TENANT_MIGRATION_ID },
-  { length: 44, index: 43, id: ROLE_DEFAULT_MIGRATION_ID },
-  { length: 45, index: 44, id: '0045_feishu_agent_admit' },
-  { length: 46, index: 45, id: '0046_project_feishu_roster' },
-  { length: 47, index: 46, id: '0047_roster_query_signer' },
-  { length: 48, index: 47, id: '0048_roster_store_set' },
-  { length: 49, index: 48, id: '0049_roster_lifecycle' },
-  { length: 50, index: 49, id: '0050_authorization_sources' },
-  { length: 51, index: 50, id: '0051_publish_source_set' },
-  { length: 52, index: 51, id: '0052_import_source_set' },
-  { length: 53, index: 52, id: '0053_search_source_set' },
-  { length: 54, index: 53, id: '0054_legacy_batch_owner_only' },
-  { length: 55, index: 54, id: '0055_grant_steward_required' },
-  { length: 56, index: 55, id: '0056_cancel_import_owner_only' },
-  { length: 57, index: 56, id: '0057_role_ceiling' },
-  { length: 58, index: 57, id: '0058_grant_steward_no_restore' },
-  { length: 59, index: 58, id: '0059_query_grant_restamp' },
-  { length: 60, index: 59, id: '0060_grant_issuer_authority' },
-  { length: 61, index: 60, id: '0061_sop_entry_code_identity' },
-  { length: 62, index: 61, id: '0062_store_set_authority_retention' },
-  { length: 63, index: 62, id: '0063_store_set_keep_members_boundary' },
-  { length: 64, index: 63, id: '0064_roster_query_requires_reader' },
-  { length: 65, index: 64, id: '0065_legacy_orphan_fk_not_valid' },
-  { length: 66, index: 65, id: '0066_policy_version_restamp' },
-  { length: 67, index: 66, id: '0067_inaccuracy_outcome' },
-  { length: 68, index: 67, id: '0068_seat_lifecycle' },
-  { length: 69, index: 68, id: '0069_feishu_login_link' },
-  { length: 70, index: 69, id: '0070_analytics_question_v1' },
-  { length: 71, index: 70, id: '0071_analytics_runtime_execute' },
-  { length: 72, index: 71, id: '0072_seat_post_grants' },
-  { length: 73, index: 72, id: '0073_feishu_query_grant' },
-  { length: 74, index: 73, id: '0074_authorization_deadline_engineer' },
-  { length: 75, index: 74, id: '0075_authorization_deadline_source_null' },
-  { length: 76, index: 75, id: '0076_authorization_decision' },
-  { length: 77, index: 76, id: '0077_manual_identity_grants' },
-  { length: 78, index: 77, id: '0078_seat_manual_grants' },
-  { length: 79, index: 78, id: '0079_directory_identity_activity' },
-  { length: 80, index: 79, id: '0080_bind_import_batch_tenant' },
-  { length: 81, index: 80, id: '0081_require_import_batch_principal' },
-  { length: 82, index: 81, id: '0082_access_evaluator' },
-  { length: 83, index: 82, id: '0083_sop_pipeline_projection' },
-  { length: 84, index: 83, id: '0084_sop_unified_storage' },
-  { length: 85, index: 84, id: '0085_sop_unified_lifecycle', sha256: 'ff92a37c4a960cb2deb1e6b5060a896c2df6ebd6c29166a0ab8c05ea35327b88' },
-  { length: 86, index: 85, id: '0086_sop_unified_query', sha256: '1c2b58176f55aee09ca3d507a76094908db7ae71f00c41b93e1cba5205f152cc' },
-  { length: 87, index: 86, id: '0087_sop_unified_continuation', sha256: '112136a8bd99270cc2494720338fc9955cca4143a3ff8deb6320c91748d50665' },
-  { length: 88, index: 87, id: '0088_sop_resource_lifecycle', sha256: '1ad88eab6fb5eeb22552471838f10f14b701430d8f8c913c50df71baee53488e' },
-  { length: 89, index: 88, id: '0089_seat_display_projection' },
-  { length: 90, index: 89, id: '0090_owner_reviewed_sop_query_facts' },
-  { length: 91, index: 90, id: '0091_sop_entry_stop_batch', sha256: '3ecb09121caed12f3b23d2ab8ee055b876638e1f4194d128296e25f250eec187' },
-  { length: 92, index: 91, id: '0092_production_admin_query_policy', sha256: '82f419cfa6f3c4ba81da44d15c7546ed7aaf030e0ba543a48d0dcdb949b80ab3' },
-] as const;
+const READINESS_CHECKSUMS = new Map([
+  [42, 'c692968890cef90c1f72651901a326a8e816347992c7795d58f56cbcc31d6f37'],
+  [85, 'ff92a37c4a960cb2deb1e6b5060a896c2df6ebd6c29166a0ab8c05ea35327b88'],
+  [86, '1c2b58176f55aee09ca3d507a76094908db7ae71f00c41b93e1cba5205f152cc'],
+  [87, '112136a8bd99270cc2494720338fc9955cca4143a3ff8deb6320c91748d50665'],
+  [88, '1ad88eab6fb5eeb22552471838f10f14b701430d8f8c913c50df71baee53488e'],
+  [91, '3ecb09121caed12f3b23d2ab8ee055b876638e1f4194d128296e25f250eec187'],
+  [92, '82f419cfa6f3c4ba81da44d15c7546ed7aaf030e0ba543a48d0dcdb949b80ab3'],
+  [93, 'b4591e61337212aca1befb7c494e563ab2d658b7582220d533f807d259d1215e'],
+  [94, 'a4e2cbb779bef14aeaf15b8b46a671445e32ba79ce2615f570c3f4c0c405cb8f'],
+]);
 const READINESS_INVENTORY_BY_LENGTH: Partial<Record<number, {
   tables?: number;
   functions?: number;
@@ -1392,6 +1347,8 @@ const READINESS_INVENTORY_BY_LENGTH: Partial<Record<number, {
   90: { tables: 137, functions: 382, objectEntries: 4277, objectSha256: '3fed11d7372192516aedaf6309ffae0e9fefd4ae838667fb0f53b900d6c9b011', functionEntries: 382, functionSha256: '9d2652192dd74fe6dd3212529b413208c19c4d453c76b9dcb6a5f59fe9b52a54', triggerEntries: 151, triggerSha256: '62f61ac4d0a99f8f1deda75dc4ac0649ee78e44d02bb01ceb63e251e3d7b1784' },
   91: { tables: 137, functions: 382, objectEntries: 4277, objectSha256: '3fed11d7372192516aedaf6309ffae0e9fefd4ae838667fb0f53b900d6c9b011', functionEntries: 382, functionSha256: '06dc787e6c33c527ddfac125dd7da6a21df7a5b9603b2ca2c9c16ebad9c870fe', triggerEntries: 151, triggerSha256: SOP_ENTRY_STOP_BATCH_TRIGGER_SHA256 },
   92: { tables: 137, functions: 383, objectEntries: 4278, objectSha256: 'b65c6e3a4b358f78d24a6a7a1053cbb94a19abcf1b19f12578c50a7b0ade696f', functionEntries: 383, functionSha256: '4b3f6a5360be74d162876956b5dae8639f27b834ff0ee5edc9c6840f083be6aa', triggerEntries: 151, triggerSha256: SOP_ENTRY_STOP_BATCH_TRIGGER_SHA256 },
+  93: { tables: 137, functions: 383, objectEntries: 4278, objectSha256: 'b65c6e3a4b358f78d24a6a7a1053cbb94a19abcf1b19f12578c50a7b0ade696f', functionEntries: 383, functionSha256: '74e474b341a292e3429354f2cc79a8fa2a79445b0ec4431a6ca7a861939ee91f', triggerEntries: 151, triggerSha256: SOP_ENTRY_STOP_BATCH_TRIGGER_SHA256 },
+  94: { tables: 137, functions: 383, objectEntries: 4278, objectSha256: 'b65c6e3a4b358f78d24a6a7a1053cbb94a19abcf1b19f12578c50a7b0ade696f', functionEntries: 383, functionSha256: '0c67f9c903a1f5531693f06eb3f5c20d0be45b0cbe33e753a8675085db88abd5', triggerEntries: 151, triggerSha256: SOP_ENTRY_STOP_BATCH_TRIGGER_SHA256 },
   88: { tables: 136, functions: 381, objectEntries: 4254, objectSha256: '4e8911be0a35b4a68c440a833a144d7e3ac7d06448fef6d5ef732f5eef918c47', functionEntries: 381, functionSha256: '6af5c95321f4b3f01617f86d5b254f36868429eac721168b41e42fa84fa85617', triggerEntries: 150, triggerSha256: '5f9474bf8d214fcf1d54b5bd9f5783af1b0a0b07acf403c53d290f1365b44435' },
 };
 const READINESS_ACL_BY_LENGTH: Partial<Record<number, { entries: number; sha256: string }>> = {
@@ -1456,11 +1413,12 @@ const READINESS_ACL_BY_LENGTH: Partial<Record<number, { entries: number; sha256:
   90: { entries: 697, sha256: '7f65c20e4ffb652da1f688862538f743e9f6bc8090a8e5317ea9de814b140415' },
   91: { entries: 697, sha256: '7f65c20e4ffb652da1f688862538f743e9f6bc8090a8e5317ea9de814b140415' },
   92: { entries: 698, sha256: '121cda19b9838907c5b04d9dce7d964fb68ed5bfc86673a6bfb9f4d782f5dafa' },
+  93: { entries: 698, sha256: '121cda19b9838907c5b04d9dce7d964fb68ed5bfc86673a6bfb9f4d782f5dafa' },
+  94: { entries: 698, sha256: '121cda19b9838907c5b04d9dce7d964fb68ed5bfc86673a6bfb9f4d782f5dafa' },
   88: { entries: 696, sha256: 'b5dc769a700ba6d583242c9828344a8f1794a6c811c3c71146128c2fd86b8056' },
 };
 
 // schema.v1.37 installs two ordered SQL members over 0092 without adding a ledger row.
-const FAQ_AI_FROZEN_BASELINE = 92;
 const FAQ_AI_FROZEN_ACL = { entries: 720, sha256: '610573cfe27ed8c685fb156e7c307bb41ae75911de88432817a65f789cd1ca89' };
 const FAQ_AI_FROZEN_INVENTORY = {
   tables: 142, functions: 387,
@@ -1469,17 +1427,23 @@ const FAQ_AI_FROZEN_INVENTORY = {
   triggerEntries: 208, triggerSha256: '9e06ce9083b45438fa0d1179984fe21a36c15c7a2b5f9f9622936ba964523b08',
 };
 
+const FAQ_AI_INVENTORY_BY_LENGTH = new Map([
+  [92, FAQ_AI_FROZEN_INVENTORY],
+  [93, { ...FAQ_AI_FROZEN_INVENTORY, functionSha256: '0e8fb35b086416488ab69c0445642cd7ef067ed6edbc685ac0f58b764f74dbfb' }],
+  [94, { ...FAQ_AI_FROZEN_INVENTORY, functionSha256: '3aba6c9e9ec1e19d82aa2d5d190f464a1b2d07e8b2e22fceb8c618075419bdaa' }],
+]);
+
 export async function verifyReadinessSuccessor(
   client: DatabaseQueryClient,
   catalogue: ExecutableMigrationCatalogue,
 ): Promise<DatabaseVerificationReport> {
   const length = catalogue.migrations.length;
-  const suffixOk = READINESS_SUFFIX.filter((step) => step.length <= length).every((step) => {
-    const migration = catalogue.migrations[step.index];
-    return migration?.id === step.id && (!('sha256' in step) || migration.sha256 === step.sha256);
+  const suffixOk = catalogue.migrations.every((migration, index) => {
+    if (index < 41) return true;
+    const checksum = READINESS_CHECKSUMS.get(index + 1);
+    return migration.id === catalogueSuccessorAt(index) && (checksum === undefined || migration.sha256 === checksum);
   });
-  const knownLength = length === 41 || READINESS_SUFFIX.some((step) => step.length === length);
-  if (!knownLength || !suffixOk
+  if (length < 41 || !suffixOk
     || catalogue.migrations[40]?.id !== '0041_intake_readiness_v1_29'
     || catalogue.compatibility.readinessSuccessor?.sourceSchemaSha256 !== '04b30ed1c5f9c01d99fd2a4912d809aa66a7c7764b0a2f3a0bb060c535804771') {
     throw new DatabaseMigrationError('MIGRATION_CATALOGUE_INVALID', 'Exact approved readiness successor required');
